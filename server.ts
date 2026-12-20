@@ -1771,6 +1771,7 @@ app.get('/api/main-tours', async (req, res) => {
     }
 
     const tours = await toursRepo.getAll({ all: showAll && isAdmin });
+    res.setHeader('Cache-Control', 'no-store');
     res.json(isAdmin ? tours : tours.map(projectPublicMainTour));
   } catch (error) {
     console.error('Error fetching main tours from database:', error);
@@ -2924,6 +2925,7 @@ app.get('/api/trips', async (req, res) => {
     const isAdmin = checkIsAdmin(req);
     const trips = await shareToursRepo.getAllTrips({ all: isAdmin });
     res.setHeader('X-Trips-Revision', '1');
+    res.setHeader('Cache-Control', 'no-store');
     if (isAdmin) {
       return res.json(trips);
     }
@@ -3173,6 +3175,7 @@ app.get('/api/batches', async (req, res) => {
     const activeBatches = includeArchived && isAdmin
       ? batches
       : batches.filter((b: any) => !b.isArchived && !b.isDeleted && b.status !== 'archived');
+    res.setHeader('Cache-Control', 'no-store');
     if (isAdmin) {
       return res.json(activeBatches);
     }
