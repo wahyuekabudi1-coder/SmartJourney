@@ -7,7 +7,7 @@ import '../env';
 import fs from 'fs';
 import path from 'path';
 import mysql from 'mysql2/promise';
-import initSqlJs, { Database as SqlJsDatabase } from 'sql.js';
+import type { Database as SqlJsDatabase } from 'sql.js';
 import { DatabaseClient } from './types';
 import { getDatabaseEnv } from '../env';
 
@@ -281,6 +281,8 @@ export async function getDB(): Promise<DatabaseClient> {
 
     // 3. Initialize SQL.js Engine for local development / Vercel Preview without MySQL
     try {
+      const sqlJsMod = await import('sql.js');
+      const initSqlJs = (sqlJsMod as any).default || sqlJsMod;
       const SQL = await initSqlJs();
       let db: SqlJsDatabase;
 

@@ -53,16 +53,51 @@ export function getDatabaseEnv() {
     ? rawConnectTimeout
     : 10000;
 
+  let host = (process.env.DB_HOST || '').trim();
+  let port = parseInt(process.env.DB_PORT || '3306', 10);
+  let database = (process.env.DB_NAME || '').trim();
+  let user = (process.env.DB_USER || '').trim();
+  let password = process.env.DB_PASSWORD || '';
+  let ssl = (process.env.DB_SSL || '').trim().toLowerCase() === 'true';
+
+  // Fallback: parse MYSQL_URL or DATABASE_URL (mysql://user:pass@host:port/db) when DB_HOST is not explicitly set
+  const rawUrl = (process.env.MYSQL_URL || process.env.DATABASE_URL || '').trim();
+  if (!host && rawUrl && /^mysql2?:\/\//i.test(rawUrl)) {
+    try {
+      const parsed = new URL(rawUrl.replace(/^mysql2:\/\//i, 'mysql://'));
+      host = parsed.hostname || '';
+      if (parsed.port) {
+        const parsedPort = parseInt(parsed.port, 10);
+        if (Number.isFinite(parsedPort) && parsedPort > 0) port = parsedPort;
+      }
+      if (!database) {
+        database = decodeURIComponent((parsed.pathname || '').replace(/^\/+/, ''));
+      }
+      if (!user) {
+        user = decodeURIComponent(parsed.username || '');
+      }
+      if (!password && parsed.password) {
+        password = decodeURIComponent(parsed.password);
+      }
+      const sslParam = (parsed.searchParams.get('ssl') || parsed.searchParams.get('ssl-mode') || '').toLowerCase();
+      if (!ssl && (sslParam === 'true' || sslParam === 'required' || sslParam === 'verify_ca' || sslParam === 'verify_identity')) {
+        ssl = true;
+      }
+    } catch {
+      // Ignore malformed URL; pool validation will emit a clear fatal error in production
+    }
+  }
+
   return {
     isProduction: isProd,
     isVercel: vercel,
     vercelEnv: (process.env.VERCEL_ENV || '').trim() || null,
-    host: (process.env.DB_HOST || '').trim(),
-    port: parseInt(process.env.DB_PORT || '3306', 10),
-    database: (process.env.DB_NAME || '').trim(),
-    user: (process.env.DB_USER || '').trim(),
-    password: process.env.DB_PASSWORD || '',
-    ssl: (process.env.DB_SSL || '').trim().toLowerCase() === 'true',
+    host,
+    port,
+    database,
+    user,
+    password,
+    ssl,
     sslRejectUnauthorized: (process.env.DB_SSL_REJECT_UNAUTHORIZED || 'true').trim().toLowerCase() !== 'false',
     poolLimit,
     connectTimeoutMs,

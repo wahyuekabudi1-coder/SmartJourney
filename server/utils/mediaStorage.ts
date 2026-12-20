@@ -7,7 +7,6 @@
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
-import sharp from 'sharp';
 
 const UPLOADS_DIR = path.resolve(process.cwd(), 'public', 'uploads');
 
@@ -105,7 +104,9 @@ export async function sanitizeAndPersistImage(imageStr?: string | null, prefix: 
         finalBuffer = rawBuffer;
         fileExt = 'svg';
       } else {
-        finalBuffer = await sharp(rawBuffer)
+        const sharpMod = await import('sharp');
+        const sharpFn = (sharpMod as any).default || sharpMod;
+        finalBuffer = await sharpFn(rawBuffer)
           .rotate() // Auto-orient based on EXIF
           .resize(1920, 1920, {
             fit: 'inside',
