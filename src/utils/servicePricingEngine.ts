@@ -39,7 +39,7 @@ export interface TieredPriceRule {
   minPax: number;
   maxPax: number;
   pricePerPaxWNI: number; // Selling price in IDR
-  pricePerPaxWNA: number; // Selling price in IDR (0 => fallback to WNI)
+  pricePerPaxWNA: number; // Selling price in IDR (0 => unavailable, NEVER falls back to WNI)
   pricingMode?: 'per_person' | 'per_group'; // Default 'per_person'
 }
 
@@ -85,6 +85,9 @@ export interface PublicServicePricing {
   }>;
   referencePriceWNI: number;
   referencePriceWNA: number;
+  hasWNIPrice?: boolean;
+  hasWNAPrice?: boolean;
+  isPublished?: boolean;
 }
 
 export interface ComponentBreakdownItem {
@@ -429,8 +432,20 @@ export function calculateServicePricing(
       rawSelling = modal + (modal * (mv / 100));
     }
     rawSelling = rawSelling * mult;
-    totalSellingIDR = applyRounding(rawSelling, config.roundingStep);
-    pricePerPersonIDR = Math.round(totalSellingIDR / safePax);
+    const hasWnaSpecific = (config.costComponents || []).some(c => {
+      const cat = String(c.participantCategory || 'all').trim().toUpperCase();
+      return cat === 'WNA' && Number(c.amount) > 0;
+    });
+    if (nationality === 'WNA' && config.supportsWNA === false) {
+      totalSellingIDR = 0;
+      pricePerPersonIDR = 0;
+    } else if (costRes.totalModalIDR <= 0 && !hasWnaSpecific && (config.costComponents || []).length === 0) {
+      totalSellingIDR = 0;
+      pricePerPersonIDR = 0;
+    } else {
+      totalSellingIDR = applyRounding(rawSelling, config.roundingStep);
+      pricePerPersonIDR = Math.round(totalSellingIDR / safePax);
+    }
   } else if (config.method === 'tiered') {
     const sorted = [...(config.tiers || [])].sort((a, b) => Number(a.minPax) - Number(b.minPax));
     if (sorted.length > 0) {
@@ -438,11 +453,16 @@ export function calculateServicePricing(
       if (!matchedTier) {
         matchedTier = safePax < Number(sorted[0].minPax) ? sorted[0] : sorted[sorted.length - 1];
       }
-      const baseRate = nationality === 'WNA' && Number(matchedTier.pricePerPaxWNA) > 0
-        ? Number(matchedTier.pricePerPaxWNA)
-        : Number(matchedTier.pricePerPaxWNI) || 0;
+      const rawWNA = Number(matchedTier.pricePerPaxWNA) || 0;
+      const rawWNI = Number(matchedTier.pricePerPaxWNI) || 0;
+      const baseRate = nationality === 'WNA'
+        ? (config.supportsWNA === false ? 0 : (rawWNA > 0 ? rawWNA : 0))
+        : (rawWNI > 0 ? rawWNI : 0);
 
-      if (matchedTier.pricingMode === 'per_group') {
+      if (baseRate <= 0) {
+        totalSellingIDR = 0;
+        pricePerPersonIDR = 0;
+      } else if (matchedTier.pricingMode === 'per_group') {
         totalSellingIDR = Math.round(baseRate * mult);
         pricePerPersonIDR = Math.round(totalSellingIDR / safePax);
       } else {
@@ -451,12 +471,17 @@ export function calculateServicePricing(
       }
     }
   } else {
-    // manual
-    const baseRate = nationality === 'WNA' && Number(config.manualPriceWNA) > 0
-      ? Number(config.manualPriceWNA)
-      : Number(config.manualPriceWNI) || 0;
+    // manual — strictly separate WNI and WNA rates (never fall back WNA -> WNI)
+    const rawWNA = Number(config.manualPriceWNA) || 0;
+    const rawWNI = Number(config.manualPriceWNI) || 0;
+    const baseRate = nationality === 'WNA'
+      ? (config.supportsWNA === false ? 0 : (rawWNA > 0 ? rawWNA : 0))
+      : (rawWNI > 0 ? rawWNI : 0);
 
-    if (config.manualPriceType === 'per_group') {
+    if (baseRate <= 0) {
+      totalSellingIDR = 0;
+      pricePerPersonIDR = 0;
+    } else if (config.manualPriceType === 'per_group') {
       totalSellingIDR = Math.round(baseRate * mult);
       pricePerPersonIDR = Math.round(totalSellingIDR / safePax);
     } else {
@@ -503,50 +528,71 @@ export function generatePricingSimulation(
  * Strips internal cost components & profit margins completely!
  */
 export function buildPublicServicePricing(config?: ServicePricingConfig | null): PublicServicePricing | undefined {
-  if (!config || !config.method) return undefined;
+  if (!config || !config.method || config.isPricingDraft === true) return undefined;
   const maxPax = Math.min(200, Math.max(10, Number(config.maxPax) || 100));
 
-  // Reference "starting from" price:
-  // For automatic: calculate for 1 pax (or best per-pax rate? Actually standard display is for 1 pax or 2 pax — let's use 1 pax for consistency with TourDetailView default or lowest tier? Wait: if someone opens a tour with 2 pax, startingPrice displays "From Rp X / pax". Using 2 pax or 1 pax: let's compute 1 pax & also store full pax table 1..maxPax so any pax count is exact!)
   const calcWNI1 = calculateServicePricing(config, 1, 'WNI', 1.0);
-  const calcWNA1 = calculateServicePricing(config, 1, 'WNA', 1.0);
+  const calcWNA1 = config.supportsWNA === false
+    ? { pricePerPersonIDR: 0, totalSellingIDR: 0 }
+    : calculateServicePricing(config, 1, 'WNA', 1.0);
 
   if (config.method === 'manual') {
+    const manualWNI = Math.max(0, Number(config.manualPriceWNI) || 0);
+    const manualWNA = config.supportsWNA === false ? 0 : Math.max(0, Number(config.manualPriceWNA) || 0);
     return {
       method: 'manual',
-      supportsWNA: config.supportsWNA !== false,
+      supportsWNA: config.supportsWNA !== false && manualWNA > 0,
       maxPax,
-      manualPriceWNI: Number(config.manualPriceWNI) || 0,
-      manualPriceWNA: Number(config.manualPriceWNA) || 0,
+      manualPriceWNI: manualWNI,
+      manualPriceWNA: manualWNA,
       manualPriceType: config.manualPriceType || 'per_person',
-      referencePriceWNI: calcWNI1.pricePerPersonIDR,
-      referencePriceWNA: calcWNA1.pricePerPersonIDR
+      referencePriceWNI: manualWNI > 0 ? calcWNI1.pricePerPersonIDR : 0,
+      referencePriceWNA: manualWNA > 0 ? calcWNA1.pricePerPersonIDR : 0,
+      hasWNIPrice: manualWNI > 0,
+      hasWNAPrice: manualWNA > 0,
+      isPublished: true
     };
   }
 
   if (config.method === 'tiered') {
     const sortedTiers = [...(config.tiers || [])].sort((a, b) => Number(a.minPax) - Number(b.minPax));
-    const minWNI = sortedTiers.reduce((m, t) => Math.min(m, Number(t.pricePerPaxWNI) || Infinity), Infinity);
-    const minWNA = sortedTiers.reduce((m, t) => {
-      const p = Number(t.pricePerPaxWNA) > 0 ? Number(t.pricePerPaxWNA) : Number(t.pricePerPaxWNI);
-      return Math.min(m, p || Infinity);
+    const minWNI = sortedTiers.reduce((m, t) => {
+      const p = Number(t.pricePerPaxWNI) || 0;
+      return p > 0 ? Math.min(m, p) : m;
     }, Infinity);
+    const minWNA = config.supportsWNA === false
+      ? Infinity
+      : sortedTiers.reduce((m, t) => {
+          const p = Number(t.pricePerPaxWNA) || 0;
+          return p > 0 ? Math.min(m, p) : m;
+        }, Infinity);
+    const hasWNIPrice = isFinite(minWNI);
+    const hasWNAPrice = isFinite(minWNA);
     return {
       method: 'tiered',
-      supportsWNA: config.supportsWNA !== false,
+      supportsWNA: config.supportsWNA !== false && hasWNAPrice,
       maxPax,
       tiers: sortedTiers,
-      referencePriceWNI: isFinite(minWNI) ? minWNI : calcWNI1.pricePerPersonIDR,
-      referencePriceWNA: isFinite(minWNA) ? minWNA : calcWNA1.pricePerPersonIDR
+      referencePriceWNI: hasWNIPrice ? minWNI : 0,
+      referencePriceWNA: hasWNAPrice ? minWNA : 0,
+      hasWNIPrice,
+      hasWNAPrice,
+      isPublished: true
     };
   }
 
   // Automatic pricing: precompute exact public selling prices for 1..maxPax
   // Customers get 0ms reactive price updates without ever seeing modal or margin!
   const paxPriceTable: Record<number, { wniTotal: number; wnaTotal: number; wniPerPax: number; wnaPerPax: number }> = {};
+  let anyWNI = false;
+  let anyWNA = false;
   for (let p = 1; p <= maxPax; p++) {
     const wni = calculateServicePricing(config, p, 'WNI', 1.0);
-    const wna = calculateServicePricing(config, p, 'WNA', 1.0);
+    const wna = config.supportsWNA === false
+      ? { totalSellingIDR: 0, pricePerPersonIDR: 0 }
+      : calculateServicePricing(config, p, 'WNA', 1.0);
+    if (wni.totalSellingIDR > 0) anyWNI = true;
+    if (wna.totalSellingIDR > 0) anyWNA = true;
     paxPriceTable[p] = {
       wniTotal: wni.totalSellingIDR,
       wnaTotal: wna.totalSellingIDR,
@@ -555,19 +601,16 @@ export function buildPublicServicePricing(config?: ServicePricingConfig | null):
     };
   }
 
-  // Starting price shown on catalog cards = best price or 2-pax / 1-pax reference
-  // Using 1-pax or 2-pax: let's use lowest per-pax price up to 5 pax OR 1-pax?
-  // Wait: if a customer opens a tour and chooses 1 pax, showing 1-pax price or lowest per-pax:
-  // In Smart Journey, "Mulai Dari" (Starting From) is standardly the lowest reasonable per-pax price (or 1 pax if flat).
-  // Wait: for backward-compatibility with legacy tests checking startingPriceIDR, let's check what Admin expects!
-  // For automatic pricing, the 1-pax price is exact when pax=1, and when pax=2..100 it uses paxPriceTable[pax]!
   return {
     method: 'automatic',
-    supportsWNA: config.supportsWNA !== false,
+    supportsWNA: config.supportsWNA !== false && anyWNA,
     maxPax,
     paxPriceTable,
-    referencePriceWNI: paxPriceTable[1]?.wniPerPax || calcWNI1.pricePerPersonIDR,
-    referencePriceWNA: paxPriceTable[1]?.wnaPerPax || calcWNA1.pricePerPersonIDR
+    referencePriceWNI: paxPriceTable[1]?.wniPerPax || 0,
+    referencePriceWNA: paxPriceTable[1]?.wnaPerPax || 0,
+    hasWNIPrice: anyWNI,
+    hasWNAPrice: anyWNA,
+    isPublished: true
   };
 }
 
@@ -585,10 +628,16 @@ export function calculateFromPublicPricing(
   const mult = Math.max(1.0, Number(surchargeMultiplier) || 1.0);
 
   if (publicPricing.method === 'automatic' && publicPricing.paxPriceTable) {
+    if (nat === 'WNA' && publicPricing.supportsWNA === false) {
+      return { unitPriceIDR: 0, totalPriceIDR: 0 };
+    }
     const maxKey = publicPricing.maxPax || 100;
     const entry = publicPricing.paxPriceTable[Math.min(safePax, maxKey)];
     if (entry) {
-      const baseTotal = nat === 'WNA' && entry.wnaTotal > 0 ? entry.wnaTotal : entry.wniTotal;
+      const baseTotal = nat === 'WNA' ? Number(entry.wnaTotal || 0) : Number(entry.wniTotal || 0);
+      if (baseTotal <= 0) {
+        return { unitPriceIDR: 0, totalPriceIDR: 0 };
+      }
       // If pax > maxKey, extrapolate linearly from maxKey per-pax rate
       const scaledBaseTotal = safePax > maxKey
         ? Math.round((baseTotal / maxKey) * safePax)
@@ -597,6 +646,7 @@ export function calculateFromPublicPricing(
       const unitPriceIDR = Math.round(totalPriceIDR / safePax);
       return { unitPriceIDR, totalPriceIDR };
     }
+    return { unitPriceIDR: 0, totalPriceIDR: 0 };
   }
 
   if (publicPricing.method === 'tiered' && Array.isArray(publicPricing.tiers) && publicPricing.tiers.length > 0) {
@@ -605,9 +655,13 @@ export function calculateFromPublicPricing(
     if (!matched) {
       matched = safePax < Number(sorted[0].minPax) ? sorted[0] : sorted[sorted.length - 1];
     }
-    const baseRate = nat === 'WNA' && Number(matched.pricePerPaxWNA) > 0
-      ? Number(matched.pricePerPaxWNA)
-      : Number(matched.pricePerPaxWNI) || 0;
+    const baseRate = nat === 'WNA'
+      ? (publicPricing.supportsWNA === false ? 0 : (Number(matched.pricePerPaxWNA) || 0))
+      : (Number(matched.pricePerPaxWNI) || 0);
+
+    if (baseRate <= 0) {
+      return { unitPriceIDR: 0, totalPriceIDR: 0, matchedTier: matched };
+    }
 
     if (matched.pricingMode === 'per_group') {
       const totalPriceIDR = Math.round(baseRate * mult);
@@ -620,10 +674,14 @@ export function calculateFromPublicPricing(
     }
   }
 
-  // Manual fallback
-  const baseRate = nat === 'WNA' && Number(publicPricing.manualPriceWNA) > 0
-    ? Number(publicPricing.manualPriceWNA)
-    : Number(publicPricing.manualPriceWNI) || publicPricing.referencePriceWNI || 0;
+  // Manual — strictly separate WNI and WNA (never fall back WNA -> WNI)
+  const baseRate = nat === 'WNA'
+    ? (publicPricing.supportsWNA === false ? 0 : (Number(publicPricing.manualPriceWNA) || 0))
+    : (Number(publicPricing.manualPriceWNI) || 0);
+
+  if (baseRate <= 0) {
+    return { unitPriceIDR: 0, totalPriceIDR: 0 };
+  }
 
   if (publicPricing.manualPriceType === 'per_group') {
     const totalPriceIDR = Math.round(baseRate * mult);

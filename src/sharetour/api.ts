@@ -301,7 +301,11 @@ export async function createBooking(
   });
   if (!res.ok) {
     const errData = await res.json().catch(() => ({ error: `Server error ${res.status}` }));
-    throw new Error(errData.error || `Failed to submit booking to server (Status ${res.status})`);
+    const err: any = new Error(errData.error || `Failed to submit booking to server (Status ${res.status})`);
+    err.status = res.status;
+    err.code = errData.code;
+    err.serverPricing = errData.serverPricing;
+    throw err;
   }
   const serverBooking: Booking = await res.json();
   return serverBooking;

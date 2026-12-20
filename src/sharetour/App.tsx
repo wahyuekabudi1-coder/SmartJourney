@@ -134,6 +134,10 @@ export default function App() {
 
   const [selectedBatchId, setSelectedBatchId] = useState<string>("");
   const [selectedNationality, setSelectedNationality] = useState<'WNI' | 'WNA' | 'WNA_CHINA' | 'WNA_EUROPE' | null>(null);
+  const [selectedWniCount, setSelectedWniCount] = useState<number>(0);
+  const [selectedWnaCount, setSelectedWnaCount] = useState<number>(0);
+  const [selectedWnaRegion, setSelectedWnaRegion] = useState<'WNA_CHINA' | 'WNA_EUROPE'>('WNA_EUROPE');
+  const [selectedExpectedTotalIDR, setSelectedExpectedTotalIDR] = useState<number | undefined>(undefined);
   const [recentlyBooked, setRecentlyBooked] = useState<Booking | null>(null);
 
   // Admin authentication state
@@ -434,9 +438,39 @@ export default function App() {
     }
   }, [activeTrip?.id, activeTrip?.slug]);
 
-  const handleSelectBatchToBook = (batchId: string, nationalityType?: 'WNI' | 'WNA' | 'WNA_CHINA' | 'WNA_EUROPE' | null) => {
+  const handleSelectBatchToBook = (
+    batchId: string,
+    selection?:
+      | {
+          wniCount: number;
+          wnaCount: number;
+          wnaRegion: 'WNA_CHINA' | 'WNA_EUROPE';
+          nationalityType: 'WNI' | 'WNA' | 'WNA_CHINA' | 'WNA_EUROPE' | 'MIXED';
+          expectedTotalPriceIDR: number;
+        }
+      | 'WNI'
+      | 'WNA'
+      | 'WNA_CHINA'
+      | 'WNA_EUROPE'
+      | null
+  ) => {
     setSelectedBatchId(batchId);
-    setSelectedNationality(nationalityType ?? null);
+    if (selection && typeof selection === 'object') {
+      setSelectedWniCount(selection.wniCount);
+      setSelectedWnaCount(selection.wnaCount);
+      setSelectedWnaRegion(selection.wnaRegion);
+      setSelectedExpectedTotalIDR(selection.expectedTotalPriceIDR);
+      setSelectedNationality(
+        selection.wnaCount > 0 ? selection.wnaRegion : 'WNI'
+      );
+    } else {
+      const legacyNat = selection ?? 'WNI';
+      setSelectedNationality(legacyNat);
+      setSelectedWniCount(legacyNat === 'WNI' ? 1 : 0);
+      setSelectedWnaCount(legacyNat === 'WNI' ? 0 : 1);
+      setSelectedWnaRegion(legacyNat === 'WNA_CHINA' ? 'WNA_CHINA' : 'WNA_EUROPE');
+      setSelectedExpectedTotalIDR(undefined);
+    }
     setCurrentView("book");
     window.scrollTo({ top: 0, behavior: "smooth" });
   };
@@ -585,6 +619,10 @@ export default function App() {
                   batch={activeBatch}
                   bookingType="shared"
                   tourBookingType="shared"
+                  initialWniCount={selectedWniCount}
+                  initialWnaCount={selectedWnaCount}
+                  initialWnaRegion={selectedWnaRegion}
+                  expectedTotalPriceIDR={selectedExpectedTotalIDR}
                   nationalityType={selectedNationality}
                   onBack={() => setCurrentView("trip-detail")}
                   onSuccess={handleBookingCompleted}

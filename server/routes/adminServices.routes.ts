@@ -6,7 +6,10 @@ import { transportRepo } from '../db/repositories/transport.repository';
 import { schedulesRepo } from '../db/repositories/schedules.repository';
 import { servicePricingRepo } from '../db/repositories/servicePricing.repository';
 import { gatheringRepo } from '../db/gatheringRepo';
-import { calculatePrivateTourPricing, calculateShareTourPricing } from '../../src/utils/pricingUtils';
+import {
+  calculateMixedPrivateTourPricing,
+  calculateMixedShareTourPricing
+} from '../../src/utils/pricingUtils';
 import {
   calculateServicePricing,
   generatePricingSimulation,
@@ -295,7 +298,7 @@ export function createAdminServicesRouter({
       const rawServiceType = String(req.body?.serviceType || 'private_tour').trim();
       const serviceTypeLower = rawServiceType.toLowerCase();
       const serviceId = String(req.body?.serviceId || '').trim();
-      const pax = Math.max(1, Math.min(200, Math.floor(Number(req.body?.pax) || 1)));
+      const batchId = req.body?.batchId ? String(req.body.batchId).trim() : '';
       const rawNat = String(req.body?.nationalityType || req.body?.category || 'WNI').trim().toUpperCase();
       const nationalityType: 'WNI' | 'WNA' | 'WNA_CHINA' | 'WNA_EUROPE' =
         rawNat === 'WNA_CHINA'
@@ -305,11 +308,32 @@ export function createAdminServicesRouter({
             : rawNat === 'WNA'
               ? 'WNA'
               : 'WNI';
+
+      const hasSplitCounts =
+        req.body?.wniCount !== undefined || req.body?.wnaCount !== undefined;
+      const legacyPax = Math.max(1, Math.min(200, Math.floor(Number(req.body?.pax) || 1)));
+      const wniCount = hasSplitCounts
+        ? Math.max(0, Math.min(200, Math.floor(Number(req.body?.wniCount) || 0)))
+        : (nationalityType === 'WNI' ? legacyPax : 0);
+      const wnaCount = hasSplitCounts
+        ? Math.max(0, Math.min(200, Math.floor(Number(req.body?.wnaCount) || 0)))
+        : (nationalityType === 'WNI' ? 0 : legacyPax);
+      const totalPax = wniCount + wnaCount;
+      const effectivePax = Math.max(1, totalPax);
+
       const selectedDate = String(req.body?.date || '').trim();
 
       if (!serviceId) {
         return res.status(400).json({ error: 'serviceId wajib diisi.' });
       }
+
+      const todayIso = (() => {
+        const now = new Date();
+        const y = now.getFullYear();
+        const m = String(now.getMonth() + 1).padStart(2, '0');
+        const d = String(now.getDate()).padStart(2, '0');
+        return `${y}-${m}-${d}`;
+      })();
 
       let surchargeMultiplier = 1.0;
       if (selectedDate && /^\d{4}-\d{2}-\d{2}$/.test(selectedDate)) {
@@ -337,39 +361,100 @@ export function createAdminServicesRouter({
         if (!tour || tour.status !== 'published' || tour.isArchived || tour.isDeleted) {
           return res.status(404).json({ error: 'Layanan tidak ditemukan.' });
         }
-        const pricing = calculatePrivateTourPricing(tour, nationalityType, pax, surchargeMultiplier);
+        const sanitizedTour = tour.pricingConfig?.isPricingDraft
+          ? { ...tour, pricingConfig: undefined }
+          : tour;
+        const mixed = calculateMixedPrivateTourPricing(
+          sanitizedTour,
+          wniCount,
+          wnaCount,
+          surchargeMultiplier
+        );
+        const legacyUnitIDR = nationalityType === 'WNI' ? mixed.wniUnitPriceIDR : mixed.wnaUnitPriceIDR;
         return res.json({
           serviceType: 'private_tour',
           serviceId: tour.id,
-          pax,
-          nationalityType,
-          surchargeMultiplier,
-          unitPriceIDR: pricing.unitPriceIDR,
-          unitPriceUSD: pricing.unitPriceUSD,
-          totalPriceIDR: pricing.totalPriceIDR,
-          totalPriceUSD: pricing.totalPriceUSD,
-          pricingMethod: pricing.pricingMethod,
-          matchedTierLabel: pricing.matchedTierLabel
+          pax: effectivePax,
+          nationalityType: wniCount > 0 && wnaCount > 0 ? 'MIXED' : nationalityType,
+          wniCount: mixed.wniCount,
+          wnaCount: mixed.wnaCount,
+          totalPax: mixed.totalPax,
+          wniAvailable: mixed.wniAvailable,
+          wnaAvailable: mixed.wnaAvailable,
+          wniUnitPriceIDR: mixed.wniUnitPriceIDR,
+          wnaUnitPriceIDR: mixed.wnaUnitPriceIDR,
+          wniSubtotalIDR: mixed.wniSubtotalIDR,
+          wnaSubtotalIDR: mixed.wnaSubtotalIDR,
+          unitPriceIDR: hasSplitCounts ? (mixed.wniCount > 0 && mixed.wnaCount === 0 ? mixed.wniUnitPriceIDR : mixed.wnaCount > 0 && mixed.wniCount === 0 ? mixed.wnaUnitPriceIDR : 0) : legacyUnitIDR,
+          unitPriceUSD: Math.round((hasSplitCounts ? (mixed.wniCount > 0 && mixed.wnaCount === 0 ? mixed.wniUnitPriceIDR : mixed.wnaCount > 0 && mixed.wniCount === 0 ? mixed.wnaUnitPriceIDR : 0) : legacyUnitIDR) / 16000),
+          totalPriceIDR: mixed.totalPriceIDR,
+          totalPriceUSD: mixed.totalPriceUSD,
+          surchargeMultiplier: mixed.surchargeMultiplier,
+          pricingMethod: mixed.pricingMethod,
+          pricingPublished: mixed.pricingPublished,
+          matchedTierLabel: mixed.matchedTierLabel,
+          hasTieredPricing: mixed.hasTieredPricing,
+          tierPreview: mixed.tierPreview,
+          unavailableReasons: mixed.unavailableReasons
         });
       }
 
       if (serviceTypeLower === 'share_tour' || serviceTypeLower === 'share-tour' || serviceTypeLower === 'open-trip' || serviceTypeLower === 'shared') {
         const trip = await shareToursRepo.getTripById(serviceId);
-        if (!trip || trip.status === 'archived' || (trip as any).isArchived) {
+        if (!trip || trip.status === 'archived' || trip.status === 'draft' || (trip as any).isArchived || (trip as any).isDeleted) {
           return res.status(404).json({ error: 'Open Trip tidak ditemukan.' });
         }
-        const pricing = calculateShareTourPricing(trip, null, nationalityType, pax);
+        let batch: any = null;
+        if (batchId) {
+          batch = await shareToursRepo.getBatchById(batchId);
+          if (
+            !batch ||
+            (batch.tripId !== trip.id && (!trip.slug || batch.tripId !== trip.slug)) ||
+            batch.isArchived ||
+            batch.isDeleted ||
+            String(batch.status || '').toLowerCase() !== 'open' ||
+            Number(batch.availableSeats || 0) <= 0 ||
+            (batch.departureDate && String(batch.departureDate).slice(0, 10) < todayIso)
+          ) {
+            return res.status(400).json({ error: 'Jadwal batch tidak tersedia atau sudah berakhir.', code: 'BATCH_UNAVAILABLE' });
+          }
+        }
+        const sanitizedTrip = trip.pricingConfig?.isPricingDraft
+          ? { ...trip, pricingConfig: undefined }
+          : trip;
+        const mixed = calculateMixedShareTourPricing(
+          sanitizedTrip,
+          batch,
+          wniCount,
+          wnaCount
+        );
+        const legacyUnitIDR = nationalityType === 'WNI' ? mixed.wniUnitPriceIDR : mixed.wnaUnitPriceIDR;
         return res.json({
           serviceType: 'share_tour',
           serviceId: trip.id,
-          pax,
-          nationalityType,
+          batchId: batch?.id || null,
+          pax: effectivePax,
+          nationalityType: wniCount > 0 && wnaCount > 0 ? 'MIXED' : nationalityType,
+          wniCount: mixed.wniCount,
+          wnaCount: mixed.wnaCount,
+          totalPax: mixed.totalPax,
+          wniAvailable: mixed.wniAvailable,
+          wnaAvailable: mixed.wnaAvailable,
+          wniUnitPriceIDR: mixed.wniUnitPriceIDR,
+          wnaUnitPriceIDR: mixed.wnaUnitPriceIDR,
+          wniSubtotalIDR: mixed.wniSubtotalIDR,
+          wnaSubtotalIDR: mixed.wnaSubtotalIDR,
+          unitPriceIDR: hasSplitCounts ? (mixed.wniCount > 0 && mixed.wnaCount === 0 ? mixed.wniUnitPriceIDR : mixed.wnaCount > 0 && mixed.wniCount === 0 ? mixed.wnaUnitPriceIDR : 0) : legacyUnitIDR,
+          unitPriceUSD: Math.round((hasSplitCounts ? (mixed.wniCount > 0 && mixed.wnaCount === 0 ? mixed.wniUnitPriceIDR : mixed.wnaCount > 0 && mixed.wniCount === 0 ? mixed.wnaUnitPriceIDR : 0) : legacyUnitIDR) / 16000),
+          totalPriceIDR: mixed.totalPriceIDR,
+          totalPriceUSD: mixed.totalPriceUSD,
           surchargeMultiplier: 1.0,
-          unitPriceIDR: pricing.unitPriceIDR,
-          unitPriceUSD: pricing.unitPriceUSD,
-          totalPriceIDR: pricing.totalPriceIDR,
-          totalPriceUSD: pricing.totalPriceUSD,
-          pricingMethod: pricing.pricingMethod
+          pricingMethod: mixed.pricingMethod,
+          pricingPublished: mixed.pricingPublished,
+          matchedTierLabel: mixed.matchedTierLabel,
+          hasTieredPricing: mixed.hasTieredPricing,
+          tierPreview: mixed.tierPreview,
+          unavailableReasons: mixed.unavailableReasons
         });
       }
 
@@ -381,17 +466,17 @@ export function createAdminServicesRouter({
         if (storedConfig) break;
       }
 
-      if (!storedConfig) {
-        return res.status(404).json({ error: 'Konfigurasi harga layanan tidak ditemukan.' });
+      if (!storedConfig || storedConfig.pricingConfig?.isPricingDraft) {
+        return res.status(404).json({ error: 'Konfigurasi harga layanan belum dipublikasikan atau tidak ditemukan.', pricingPublished: false });
       }
 
-      const calc = calculateServicePricing(storedConfig.pricingConfig, pax, nationalityType, surchargeMultiplier);
+      const calc = calculateServicePricing(storedConfig.pricingConfig, effectivePax, nationalityType, surchargeMultiplier);
       const unitPriceIDR = Math.round(calc.pricePerPersonIDR);
       const totalPriceIDR = Math.round(calc.totalSellingIDR);
       return res.json({
         serviceType: normalizeServiceTypeKey(rawServiceType),
         serviceId,
-        pax,
+        pax: effectivePax,
         nationalityType,
         surchargeMultiplier,
         unitPriceIDR,
@@ -399,6 +484,7 @@ export function createAdminServicesRouter({
         totalPriceIDR,
         totalPriceUSD: Math.round(totalPriceIDR / 16000),
         pricingMethod: calc.method,
+        pricingPublished: totalPriceIDR > 0,
         matchedTierLabel: calc.matchedTier ? `${calc.matchedTier.minPax}-${calc.matchedTier.maxPax} Pax` : undefined
       });
     } catch (error: any) {

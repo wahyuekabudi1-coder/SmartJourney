@@ -33,7 +33,7 @@ import { BLOG_POSTS } from './src/blogData';
 import { REVIEWS } from './src/data';
 import { promoCodesRepo, normalizePromoCode } from './server/db/repositories/promoCodes.repository';
 import { servicePricingRepo } from './server/db/repositories/servicePricing.repository';
-import { calculatePrivateTourPricing, calculateShareTourPricing } from './src/utils/pricingUtils';
+import { calculatePrivateTourPricing, calculateShareTourPricing, calculateMixedPrivateTourPricing, calculateMixedShareTourPricing } from './src/utils/pricingUtils';
 import {
   buildPublicServicePricing,
   calculateServicePricing,
@@ -156,7 +156,7 @@ function projectPublicTrip(trip: any) {
     pricingConfig,
     ...publicTrip
   } = trip;
-  if (pricingConfig && typeof pricingConfig === 'object' && pricingConfig.method) {
+  if (pricingConfig && typeof pricingConfig === 'object' && pricingConfig.method && !pricingConfig.isPricingDraft) {
     return {
       ...publicTrip,
       publicPricing: buildPublicServicePricing(pricingConfig)
@@ -3024,9 +3024,11 @@ app.post('/api/trips', requireAdminAuth, requirePermission('manageTours'), async
           errors: validation.errors
         });
       }
-      const refPrices = deriveReferencePricesFromConfig(payload.pricingConfig);
-      if (refPrices.wniIDR > 0) derivedWni = refPrices.wniIDR;
-      if (refPrices.wnaIDR > 0) derivedWna = refPrices.wnaIDR;
+      if (!payload.pricingConfig.isPricingDraft) {
+        const refPrices = deriveReferencePricesFromConfig(payload.pricingConfig);
+        if (refPrices.wniIDR > 0) derivedWni = refPrices.wniIDR;
+        if (refPrices.wnaIDR > 0) derivedWna = refPrices.wnaIDR;
+      }
     }
 
     if (payload.image) {
@@ -3073,9 +3075,11 @@ app.put('/api/trips/:id', requireAdminAuth, requirePermission('manageTours'), as
           errors: validation.errors
         });
       }
-      const refPrices = deriveReferencePricesFromConfig(payload.pricingConfig);
-      if (refPrices.wniIDR > 0) derivedWni = refPrices.wniIDR;
-      if (refPrices.wnaIDR > 0) derivedWna = refPrices.wnaIDR;
+      if (!payload.pricingConfig.isPricingDraft) {
+        const refPrices = deriveReferencePricesFromConfig(payload.pricingConfig);
+        if (refPrices.wniIDR > 0) derivedWni = refPrices.wniIDR;
+        if (refPrices.wnaIDR > 0) derivedWna = refPrices.wnaIDR;
+      }
     }
 
     if (payload.image) {
@@ -3257,7 +3261,12 @@ app.post('/api/bookings', async (req, res) => {
     try {
       const payload = req.body || {};
 
-      const rawCount = payload.participantsCount ?? payload.details?.guests ?? 1;
+      const hasSplitCounts = payload.wniCount !== undefined || payload.wnaCount !== undefined;
+      const parsedWniCount = hasSplitCounts ? Math.max(0, Math.floor(Number(payload.wniCount) || 0)) : 0;
+      const parsedWnaCount = hasSplitCounts ? Math.max(0, Math.floor(Number(payload.wnaCount) || 0)) : 0;
+      const rawCount = hasSplitCounts
+        ? (parsedWniCount + parsedWnaCount)
+        : (payload.participantsCount ?? payload.details?.guests ?? 1);
       const count = Math.floor(Number(rawCount));
       const isGatheringBooking = payload.serviceType === 'gathering' || payload.type === 'gathering' || payload.serviceType === 'EVENT_GATHERING';
       const maxCount = isGatheringBooking ? 2000 : 200;
@@ -3367,6 +3376,17 @@ app.post('/api/bookings', async (req, res) => {
           return res.status(400).json({ error: 'Batch keberangkatan tidak sesuai dengan trip yang dipilih.' });
         }
 
+        // Validate batch departure date is not in the past
+        const nowOt = new Date();
+        const todayOtStr = `${nowOt.getFullYear()}-${String(nowOt.getMonth() + 1).padStart(2, '0')}-${String(nowOt.getDate()).padStart(2, '0')}`;
+        const batchDateNormalized = String(batch.departureDate || '').slice(0, 10);
+        if (batchDateNormalized && /^\d{4}-\d{2}-\d{2}$/.test(batchDateNormalized) && batchDateNormalized < todayOtStr) {
+          return res.status(400).json({
+            error: 'Tanggal keberangkatan batch ini sudah lewat dan tidak lagi menerima pemesanan baru.',
+            code: 'BATCH_DATE_EXPIRED'
+          });
+        }
+
         if (batch.status === 'Closed' || batch.availableSeats < count) {
           return res.status(409).json({ error: 'Sisa kuota untuk tanggal keberangkatan ini tidak mencukupi atau telah ditutup.' });
         }
@@ -3378,45 +3398,89 @@ app.post('/api/bookings', async (req, res) => {
 
         const canonicalTripId = trip ? trip.id : (payload.tripId || batch.tripId);
 
-        // Decrement seats atomically in SQL
-        await shareToursRepo.decrementBatchSeats(batch.id, count);
+        // Authoritative Server-Side Nationality & Split WNI/WNA Validation (no guessing / no WNA->WNI fallback)
+        const rawNationality = String(
+          payload.nationalityType ||
+          payload.details?.nationalityType ||
+          payload.participantData?.nationalityType ||
+          'WNI'
+        ).trim();
+        const nationalityType: 'WNI' | 'WNA' | 'WNA_CHINA' | 'WNA_EUROPE' =
+          rawNationality === 'WNA_CHINA' ? 'WNA_CHINA' :
+          rawNationality === 'WNA_EUROPE' ? 'WNA_EUROPE' :
+          rawNationality === 'WNA' ? 'WNA' : 'WNI';
+
+        const otWniCount = hasSplitCounts ? parsedWniCount : (nationalityType === 'WNI' ? count : 0);
+        const otWnaCount = hasSplitCounts ? parsedWnaCount : (nationalityType === 'WNI' ? 0 : count);
+        const otTotalCount = otWniCount + otWnaCount;
+        if (otTotalCount < 1) {
+          return res.status(400).json({ error: 'Minimal harus ada 1 peserta WNI atau WNA.' });
+        }
+
+        const mixedPricing = calculateMixedShareTourPricing(
+          trip || { price: 0 },
+          batch,
+          otWniCount,
+          otWnaCount
+        );
+        const pricingResult = {
+          unitPriceIDR: otWnaCount > 0 && otWniCount === 0 ? mixedPricing.wnaUnitPriceIDR : mixedPricing.wniUnitPriceIDR,
+          unitPriceUSD: mixedPricing.totalPax > 0 ? Math.round((mixedPricing.totalPriceIDR / mixedPricing.totalPax) / 16000) : 0,
+          totalPriceIDR: mixedPricing.totalPriceIDR,
+          pricingMethod: mixedPricing.pricingMethod,
+          matchedTierLabel: mixedPricing.matchedTierLabel
+        };
+
+        if (otWniCount > 0 && !mixedPricing.wniAvailable) {
+          return res.status(400).json({
+            error: 'Harga WNI untuk batch Open Trip ini belum tersedia atau belum dipublikasikan oleh Admin.',
+            code: 'MISSING_WNI_IDR_PRICE'
+          });
+        }
+        if (otWnaCount > 0 && !mixedPricing.wnaAvailable) {
+          return res.status(400).json({
+            error: 'Harga WNA untuk batch Open Trip ini belum tersedia atau belum dipublikasikan oleh Admin. Silakan hubungi Admin untuk konfirmasi tarif WNA.',
+            code: 'MISSING_WNA_IDR_PRICE'
+          });
+        }
+        if (!mixedPricing.totalPriceIDR || mixedPricing.totalPriceIDR <= 0) {
+          return res.status(400).json({
+            error: 'Paket open trip atau batch keberangkatan belum memiliki tarif IDR resmi di database backend. Silakan konfigurasi harga di Admin.',
+            code: 'MISSING_OPENTRIP_IDR_PRICE'
+          });
+        }
+
+        // Detect stale client price snapshot if client explicitly sent expectedTotalPriceIDR
+        const expectedTotalOt = Number(payload.expectedTotalPriceIDR || 0);
+        if (expectedTotalOt > 0 && Math.abs(Math.round(expectedTotalOt) - mixedPricing.totalPriceIDR) > 0) {
+          return res.status(409).json({
+            error: 'Harga batch telah diperbarui oleh Admin. Silakan tinjau total harga terbaru sebelum melanjutkan pemesanan.',
+            code: 'PRICE_CHANGED',
+            serverPricing: {
+              wniCount: mixedPricing.wniCount,
+              wnaCount: mixedPricing.wnaCount,
+              wniUnitPriceIDR: mixedPricing.wniUnitPriceIDR,
+              wnaUnitPriceIDR: mixedPricing.wnaUnitPriceIDR,
+              wniSubtotalIDR: mixedPricing.wniSubtotalIDR,
+              wnaSubtotalIDR: mixedPricing.wnaSubtotalIDR,
+              totalPriceIDR: mixedPricing.totalPriceIDR,
+              matchedTierLabel: mixedPricing.matchedTierLabel
+            }
+          });
+        }
+
+        // Decrement seats atomically in SQL only AFTER validation passes
+        await shareToursRepo.decrementBatchSeats(batch.id, otTotalCount);
         isSeatsDecremented = true;
         decrementedBatchId = batch.id;
-        decrementedSeatsCount = count;
+        decrementedSeatsCount = otTotalCount;
 
         const allBookings = await bookingsRepo.getAll();
         const bookingCode = (payload.bookingCode && payload.bookingCode.startsWith('SJ-OT-'))
           ? payload.bookingCode
           : generateUniqueOpenTripBookingCode(allBookings.map(b => b.bookingCode));
 
-        // Authoritative Server-Side Calculation using pure IDR pricing (no USD/1.25x guessing)
-        const rawNationality = String(
-          payload.nationalityType || 
-          payload.details?.nationalityType || 
-          payload.participantData?.nationalityType || 
-          'WNI'
-        ).trim();
-        const nationalityType: 'WNI' | 'WNA' | 'WNA_CHINA' | 'WNA_EUROPE' = 
-          rawNationality === 'WNA_CHINA' ? 'WNA_CHINA' :
-          rawNationality === 'WNA_EUROPE' ? 'WNA_EUROPE' :
-          rawNationality === 'WNA' ? 'WNA' : 'WNI';
-
-        const pricingResult = calculateShareTourPricing(
-          trip || { price: 0 },
-          batch,
-          nationalityType,
-          count
-        );
-
-        if (!pricingResult.totalPriceIDR || pricingResult.totalPriceIDR <= 0) {
-          await shareToursRepo.incrementBatchSeats(batch.id, count);
-          isSeatsDecremented = false;
-          return res.status(400).json({
-            error: 'Paket open trip atau batch keberangkatan belum memiliki tarif IDR resmi di database backend. Silakan konfigurasi harga di Admin.',
-            code: 'MISSING_OPENTRIP_IDR_PRICE'
-          });
-        }
-        const baseAmount = pricingResult.totalPriceIDR;
+        const baseAmount = mixedPricing.totalPriceIDR;
 
         // Authoritative Server-Side Promo Code Validation & Atomic Reservation
         const rawPromoCode = String(
@@ -3497,24 +3561,33 @@ app.post('/api/bookings', async (req, res) => {
             departureDate: batch.departureDate,
             batchId: batch.id,
             tripId: canonicalTripId,
-            guests: count,
-            passengers: count,
+            guests: otTotalCount,
+            passengers: otTotalCount,
+            wniCount: otWniCount,
+            wnaCount: otWnaCount,
             promoCode: verifiedPromoCode,
             discountAmount: verifiedDiscount,
             verifiedDiscount,
             pricingSnapshot: {
               method: pricingResult.pricingMethod || 'legacy',
-              pax: count,
-              nationalityType,
+              pax: otTotalCount,
+              wniCount: otWniCount,
+              wnaCount: otWnaCount,
+              wniUnitPriceIDR: mixedPricing.wniUnitPriceIDR,
+              wnaUnitPriceIDR: mixedPricing.wnaUnitPriceIDR,
+              wniSubtotalIDR: mixedPricing.wniSubtotalIDR,
+              wnaSubtotalIDR: mixedPricing.wnaSubtotalIDR,
+              nationalityType: otWniCount > 0 && otWnaCount > 0 ? 'MIXED' : nationalityType,
               unitPriceIDR: pricingResult.unitPriceIDR,
               unitPriceUSD: pricingResult.unitPriceUSD,
               totalPriceIDR: pricingResult.totalPriceIDR,
+              matchedTierLabel: pricingResult.matchedTierLabel,
               capturedAt: new Date().toISOString()
             }
           },
           discount: verifiedDiscount,
           promoCode: verifiedPromoCode,
-          nationalityType: payload.nationalityType,
+          nationalityType: otWniCount > 0 && otWnaCount > 0 ? 'MIXED' : (payload.nationalityType || nationalityType),
           adminNotes: ''
         };
 
@@ -4194,78 +4267,122 @@ app.post('/api/bookings', async (req, res) => {
             }
           }
 
-          // Server-authoritative calculation using database tour prices (dynamic pricingConfig or legacy IDR)
-          const hasDynamicPricingConfig = Boolean(resolvedTour.pricingConfig && resolvedTour.pricingConfig.method);
+          // Server-authoritative calculation using PUBLISHED database tour prices ONLY
+          // NEVER use unpublished draft pricingConfig (isPricingDraft === true)
+          // NEVER multiply WNI price by 1.25x for WNA or fall back WNA -> WNI!
+          const hasPublishedDynamicPricing = Boolean(
+            resolvedTour.pricingConfig &&
+            resolvedTour.pricingConfig.method &&
+            !resolvedTour.pricingConfig.isPricingDraft
+          );
 
-          if (!hasDynamicPricingConfig && nationalityType !== 'WNI') {
-            let authWnaIDR = Number(resolvedTour.wnaPriceIDR || resolvedTour.wna_price_idr || 0);
-            if (authWnaIDR <= 0 && resolvedTour.startingPriceIDR) {
-              authWnaIDR = Math.round(Number(resolvedTour.startingPriceIDR) * 1.25);
-              resolvedTour.wnaPriceIDR = authWnaIDR;
-            }
-            if (authWnaIDR <= 0 && (!Array.isArray(payload.items) || payload.items.length === 0)) {
-              return res.status(400).json({
-                error: 'Paket tour belum memiliki tarif WNA (IDR) resmi di database backend. Silakan konfigurasi harga WNA di Admin.',
-                code: 'MISSING_WNA_IDR_PRICE'
-              });
-            }
+          const ptWniCount = hasSplitCounts ? parsedWniCount : (nationalityType === 'WNI' ? participants : 0);
+          const ptWnaCount = hasSplitCounts ? parsedWnaCount : (nationalityType === 'WNI' ? 0 : participants);
+          const ptTotalPax = ptWniCount + ptWnaCount;
+          if (ptTotalPax < 1) {
+            return res.status(400).json({ error: 'Minimal harus ada 1 peserta WNI atau WNA.' });
           }
 
-          const tourPricing = calculatePrivateTourPricing(
-            {
-              startingPrice: Number(resolvedTour.startingPrice || resolvedTour.starting_price_usd || resolvedTour.price || 0),
-              startingPriceIDR: Number(resolvedTour.startingPriceIDR || resolvedTour.starting_price_idr || resolvedTour.wniPrice || resolvedTour.wni_price || 0),
-              wnaPrice: Number(resolvedTour.wnaPrice || resolvedTour.wna_price || 0),
-              wniPrice: Number(resolvedTour.wniPrice || resolvedTour.wni_price || resolvedTour.startingPriceIDR || resolvedTour.starting_price_idr || 0),
-              wnaPriceIDR: Number(resolvedTour.wnaPriceIDR || resolvedTour.wna_price_idr || 0),
-              pricingConfig: resolvedTour.pricingConfig || null
-            },
-            nationalityType,
-            participants,
+          const resolvedPricingSource = {
+            startingPrice: Number(resolvedTour.startingPrice || resolvedTour.starting_price_usd || resolvedTour.price || 0),
+            startingPriceIDR: Number(resolvedTour.startingPriceIDR || resolvedTour.starting_price_idr || resolvedTour.wniPrice || resolvedTour.wni_price || 0),
+            wnaPrice: Number(resolvedTour.wnaPrice || resolvedTour.wna_price || 0),
+            wniPrice: Number(resolvedTour.wniPrice || resolvedTour.wni_price || resolvedTour.startingPriceIDR || resolvedTour.starting_price_idr || 0),
+            wnaPriceIDR: Number(resolvedTour.wnaPriceIDR || resolvedTour.wna_price_idr || 0),
+            pricingConfig: hasPublishedDynamicPricing ? resolvedTour.pricingConfig : null
+          };
+
+          const mixedTourPricing = calculateMixedPrivateTourPricing(
+            resolvedPricingSource,
+            ptWniCount,
+            ptWnaCount,
             serverMultiplier
           );
 
-          if (!tourPricing.totalPriceIDR || tourPricing.totalPriceIDR <= 0) {
-            return res.status(400).json({ error: 'Harga tour di database backend tidak valid.' });
+          if (ptWniCount > 0 && !mixedTourPricing.wniAvailable) {
+            return res.status(400).json({
+              error: 'Harga publik WNI untuk paket tour ini belum tersedia atau belum dipublikasikan oleh Admin.',
+              code: 'MISSING_WNI_IDR_PRICE'
+            });
+          }
+
+          if (ptWnaCount > 0 && !mixedTourPricing.wnaAvailable) {
+            return res.status(400).json({
+              error: 'Paket tour belum memiliki tarif WNA (IDR) resmi yang dipublikasikan di database backend. Silakan konfigurasi harga WNA di Admin.',
+              code: 'MISSING_WNA_IDR_PRICE'
+            });
+          }
+
+          if (!mixedTourPricing.totalPriceIDR || mixedTourPricing.totalPriceIDR <= 0) {
+            return res.status(400).json({ error: 'Harga publik tour di database backend belum tersedia atau tidak valid.' });
+          }
+
+          // Detect stale client price snapshot if client explicitly sent expectedTotalPriceIDR
+          const expectedTotalPt = Number(payload.expectedTotalPriceIDR || 0);
+          if (expectedTotalPt > 0 && Math.abs(Math.round(expectedTotalPt) - mixedTourPricing.totalPriceIDR) > 0) {
+            return res.status(409).json({
+              error: 'Harga paket tour telah diperbarui oleh Admin. Silakan tinjau total harga terbaru sebelum melanjutkan pemesanan.',
+              code: 'PRICE_CHANGED',
+              serverPricing: {
+                wniCount: mixedTourPricing.wniCount,
+                wnaCount: mixedTourPricing.wnaCount,
+                wniUnitPriceIDR: mixedTourPricing.wniUnitPriceIDR,
+                wnaUnitPriceIDR: mixedTourPricing.wnaUnitPriceIDR,
+                wniSubtotalIDR: mixedTourPricing.wniSubtotalIDR,
+                wnaSubtotalIDR: mixedTourPricing.wnaSubtotalIDR,
+                totalPriceIDR: mixedTourPricing.totalPriceIDR,
+                matchedTierLabel: mixedTourPricing.matchedTierLabel,
+                surchargeMultiplier: serverMultiplier
+              }
+            });
           }
 
           matchedServiceId = resolvedTour.id;
           resolvedTitle = resolvedTour.name || resolvedTour.title || payload.tripTitle || payload.serviceName || 'Private Tour';
-          const clientBaseInput = Math.round(Number(payload.baseAmount || payload.totalPriceIDR || payload.totalPrice || 0));
-          const tourStartingIDR = Number(resolvedTour.startingPriceIDR || resolvedTour.starting_price_idr || resolvedTour.wniPrice || resolvedTour.wni_price || 0);
+          baseAmount = mixedTourPricing.totalPriceIDR;
 
-          if (hasDynamicPricingConfig) {
-            // For dynamic pricingConfig, server-calculated total is strictly authoritative
-            baseAmount = tourPricing.totalPriceIDR;
-          } else if (clientBaseInput > 0 && (clientBaseInput === tourStartingIDR || clientBaseInput === tourPricing.totalPriceIDR || clientBaseInput === Math.round(tourStartingIDR * serverMultiplier))) {
-            baseAmount = clientBaseInput;
-          } else {
-            baseAmount = tourPricing.totalPriceIDR;
-          }
+          const effectiveUnitIDR = ptWnaCount > 0 && ptWniCount === 0
+            ? mixedTourPricing.wnaUnitPriceIDR
+            : (ptWniCount > 0 && ptWnaCount === 0
+                ? mixedTourPricing.wniUnitPriceIDR
+                : Math.round(mixedTourPricing.totalPriceIDR / ptTotalPax));
+          const effectiveUnitUSD = Math.round(effectiveUnitIDR / 16000);
+          const effectiveNationalityLabel = ptWniCount > 0 && ptWnaCount > 0 ? 'MIXED' : nationalityType;
 
           tourSnapshot = {
             tourId: resolvedTour.id,
             tourName: resolvedTitle,
             duration: payload.details?.duration || resolvedTour.duration || '1 Hari',
-            vehicleName: payload.details?.vehicleName || tourPricing.vehicleUnitsSummary || 'Standard Private Tourism Vehicle',
-            startingPriceIDR: Number(resolvedTour.startingPriceIDR || resolvedTour.starting_price_idr || resolvedTour.wniPrice || resolvedTour.wni_price || 0),
-            wnaPriceIDR: Number(resolvedTour.wnaPriceIDR || resolvedTour.wna_price_idr || 0),
-            unitPriceIDR: tourPricing.unitPriceIDR,
-            unitPriceUSD: tourPricing.unitPriceUSD,
-            totalPriceIDR: tourPricing.totalPriceIDR,
-            pax: participants,
-            nationalityType,
+            vehicleName: payload.details?.vehicleName || 'Standard Private Tourism Vehicle',
+            startingPriceIDR: resolvedPricingSource.startingPriceIDR,
+            wnaPriceIDR: resolvedPricingSource.wnaPriceIDR,
+            unitPriceIDR: effectiveUnitIDR,
+            unitPriceUSD: effectiveUnitUSD,
+            totalPriceIDR: mixedTourPricing.totalPriceIDR,
+            pax: ptTotalPax,
+            wniCount: ptWniCount,
+            wnaCount: ptWnaCount,
+            wniUnitPriceIDR: mixedTourPricing.wniUnitPriceIDR,
+            wnaUnitPriceIDR: mixedTourPricing.wnaUnitPriceIDR,
+            wniSubtotalIDR: mixedTourPricing.wniSubtotalIDR,
+            wnaSubtotalIDR: mixedTourPricing.wnaSubtotalIDR,
+            nationalityType: effectiveNationalityLabel,
             surchargeMultiplier: serverMultiplier,
             pricingSnapshot: {
-              method: tourPricing.pricingMethod || 'legacy',
-              pax: participants,
-              nationalityType,
-              unitPriceIDR: tourPricing.unitPriceIDR,
-              unitPriceUSD: tourPricing.unitPriceUSD,
-              totalPriceIDR: tourPricing.totalPriceIDR,
+              method: mixedTourPricing.pricingMethod || 'legacy',
+              pax: ptTotalPax,
+              wniCount: ptWniCount,
+              wnaCount: ptWnaCount,
+              wniUnitPriceIDR: mixedTourPricing.wniUnitPriceIDR,
+              wnaUnitPriceIDR: mixedTourPricing.wnaUnitPriceIDR,
+              wniSubtotalIDR: mixedTourPricing.wniSubtotalIDR,
+              wnaSubtotalIDR: mixedTourPricing.wnaSubtotalIDR,
+              nationalityType: effectiveNationalityLabel,
+              unitPriceIDR: effectiveUnitIDR,
+              unitPriceUSD: effectiveUnitUSD,
+              totalPriceIDR: mixedTourPricing.totalPriceIDR,
               surchargeMultiplier: serverMultiplier,
-              vehicleUnitsSummary: tourPricing.vehicleUnitsSummary,
-              matchedTierLabel: tourPricing.matchedTierLabel,
+              matchedTierLabel: mixedTourPricing.matchedTierLabel,
               capturedAt: new Date().toISOString()
             },
             highlights: resolvedTour.highlights || [],
