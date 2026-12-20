@@ -632,19 +632,25 @@ export default function TaxiView() {
       baseIDR = Math.round(baseIDR * mult);
     }
 
-    // Add Area Surcharges if applicable
-    const pickupSurcharge = (taxiAreaRules || []).find(r => r.area_id === pickupAreaId);
-    const destSurcharge = (taxiAreaRules || []).find(r => r.area_id === destAreaId);
+    // Add Area Surcharges if applicable (never double-charge same area, skip blackout rules)
+    const pickupSurcharge = (taxiAreaRules || []).find(r => r.area_id === pickupAreaId && !r.is_blackout);
+    const destSurcharge = destAreaId && destAreaId !== pickupAreaId
+      ? (taxiAreaRules || []).find(r => r.area_id === destAreaId && !r.is_blackout)
+      : undefined;
 
     if (pickupSurcharge) {
       const pIDR = Number(pickupSurcharge.surcharge_idr || 0);
-      baseIDR += pIDR;
-      baseUSD += Number(pickupSurcharge.surcharge_usd || Math.round(pIDR / 16000));
+      if (pIDR > 0) {
+        baseIDR += pIDR;
+        baseUSD += Math.round(pIDR / 16000);
+      }
     }
     if (destSurcharge) {
       const dIDR = Number(destSurcharge.surcharge_idr || 0);
-      baseIDR += dIDR;
-      baseUSD += Number(destSurcharge.surcharge_usd || Math.round(dIDR / 16000));
+      if (dIDR > 0) {
+        baseIDR += dIDR;
+        baseUSD += Math.round(dIDR / 16000);
+      }
     }
 
     return { usd: baseUSD, idr: baseIDR };

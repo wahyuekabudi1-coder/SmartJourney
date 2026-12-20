@@ -384,44 +384,80 @@ export default function ServicePricingModal({
                   </div>
 
                   {config.method === 'automatic' && (
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                      <div>
-                        <label className="text-xs font-semibold block mb-1">Jenis Keuntungan</label>
-                        <select
-                          value={config.marginType}
-                          onChange={(e) => setConfig((prev) => ({ ...prev, marginType: e.target.value as any }))}
-                          className={`w-full px-3 py-2 rounded-xl border text-xs ${inputCls}`}
-                        >
-                          <option value="percentage">Markup Persentase (% dari Modal)</option>
-                          <option value="fixed_per_booking">Tetap per Booking (Rp)</option>
-                          <option value="fixed_per_person">Tetap per Orang (Rp)</option>
-                        </select>
+                    <div className="space-y-3">
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                        <div>
+                          <label className="text-xs font-semibold block mb-1">Jenis Keuntungan</label>
+                          <select
+                            value={
+                              config.marginType === 'percentage' && config.marginCalculationBasis === 'gross_margin_on_selling_price'
+                                ? 'percentage_gross'
+                                : config.marginType
+                            }
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              if (val === 'percentage_gross') {
+                                setConfig((prev) => ({
+                                  ...prev,
+                                  marginType: 'percentage',
+                                  marginCalculationBasis: 'gross_margin_on_selling_price'
+                                }));
+                              } else if (val === 'percentage') {
+                                setConfig((prev) => ({
+                                  ...prev,
+                                  marginType: 'percentage',
+                                  marginCalculationBasis: 'markup_on_cost'
+                                }));
+                              } else {
+                                setConfig((prev) => ({
+                                  ...prev,
+                                  marginType: val as any
+                                }));
+                              }
+                            }}
+                            className={`w-full px-3 py-2 rounded-xl border text-xs ${inputCls}`}
+                          >
+                            <option value="percentage">Markup Persentase (% dari Modal)</option>
+                            <option value="percentage_gross">Gross Margin (% dari Harga Jual)</option>
+                            <option value="fixed_per_booking">Tetap per Booking (Rp)</option>
+                            <option value="fixed_per_person">Tetap per Orang (Rp)</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label className="text-xs font-semibold block mb-1">
+                            {config.marginType === 'percentage'
+                              ? config.marginCalculationBasis === 'gross_margin_on_selling_price'
+                                ? 'Target Gross Margin (% dari Harga Jual)'
+                                : 'Persentase Markup (% dari Modal)'
+                              : 'Nilai Keuntungan (Rp)'}
+                          </label>
+                          <input
+                            type="number"
+                            min={0}
+                            value={config.marginValue}
+                            onChange={(e) => setConfig((prev) => ({ ...prev, marginValue: Math.max(0, Number(e.target.value) || 0) }))}
+                            className={`w-full px-3 py-2 rounded-xl border text-xs tabular-nums ${inputCls}`}
+                          />
+                        </div>
+                        <div>
+                          <label className="text-xs font-semibold block mb-1">Pembulatan</label>
+                          <select
+                            value={config.roundingStep || 0}
+                            onChange={(e) => setConfig((prev) => ({ ...prev, roundingStep: Number(e.target.value) }))}
+                            className={`w-full px-3 py-2 rounded-xl border text-xs ${inputCls}`}
+                          >
+                            <option value={0}>Tepat</option>
+                            <option value={1000}>Rp 1.000</option>
+                            <option value={5000}>Rp 5.000</option>
+                            <option value={10000}>Rp 10.000</option>
+                          </select>
+                        </div>
                       </div>
-                      <div>
-                        <label className="text-xs font-semibold block mb-1">
-                          {config.marginType === 'percentage' ? 'Persentase Markup (% dari Modal)' : 'Nilai Keuntungan (Rp)'}
-                        </label>
-                        <input
-                          type="number"
-                          min={0}
-                          value={config.marginValue}
-                          onChange={(e) => setConfig((prev) => ({ ...prev, marginValue: Math.max(0, Number(e.target.value) || 0) }))}
-                          className={`w-full px-3 py-2 rounded-xl border text-xs tabular-nums ${inputCls}`}
-                        />
-                      </div>
-                      <div>
-                        <label className="text-xs font-semibold block mb-1">Pembulatan</label>
-                        <select
-                          value={config.roundingStep || 0}
-                          onChange={(e) => setConfig((prev) => ({ ...prev, roundingStep: Number(e.target.value) }))}
-                          className={`w-full px-3 py-2 rounded-xl border text-xs ${inputCls}`}
-                        >
-                          <option value={0}>Tepat</option>
-                          <option value={1000}>Rp 1.000</option>
-                          <option value={5000}>Rp 5.000</option>
-                          <option value={10000}>Rp 10.000</option>
-                        </select>
-                      </div>
+                      {config.marginType === 'percentage' && config.marginCalculationBasis === 'gross_margin_on_selling_price' && (
+                        <p className={`text-[11px] ${muted}`}>
+                          Basis perhitungan: <strong>Margin dihitung dari harga jual</strong> (bukan markup dari modal) — Harga Jual = Total Modal ÷ (1 − {config.marginValue}%).
+                        </p>
+                      )}
                     </div>
                   )}
 
@@ -619,10 +655,8 @@ export default function ServicePricingModal({
             </div>
             <div className={`text-[11px] tabular-nums ${muted}`}>
               Modal {formatIDR(sampleCalc.totalModalIDR)} · Untung {formatIDR(sampleCalc.profitIDR)} (Markup{' '}
-              {sampleCalc.totalModalIDR > 0
-                ? Math.round((sampleCalc.profitIDR / sampleCalc.totalModalIDR) * 1000) / 10
-                : 0}
-              % · Margin {sampleCalc.profitPercentageActual}%)
+              {sampleCalc.markupPercentageActual ?? 0}% · Gross Margin{' '}
+              {sampleCalc.grossMarginPercentageActual ?? sampleCalc.profitPercentageActual}%)
             </div>
           </div>
           <div className="flex items-center gap-2">

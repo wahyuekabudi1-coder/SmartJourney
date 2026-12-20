@@ -11,7 +11,8 @@ import {
   Minus,
   Plus,
   Receipt,
-  ShieldCheck
+  ShieldCheck,
+  X
 } from "lucide-react";
 import { createBooking } from "../api";
 import { useLanguageCurrency } from "../LanguageCurrencyContext";
@@ -19,8 +20,10 @@ import { processArtoPayPayment } from "../../lib/artopay";
 import {
   calculateMixedPrivateTourPricing,
   calculateMixedShareTourPricing,
+  fetchAuthoritativePricingQuote,
   idrToUSD,
-  formatCurrencyAmount
+  formatCurrencyAmount,
+  type MixedTourPricingResult
 } from "../../utils/pricingUtils";
 import PromoCodeInput, { PromoValidationResult } from "../../components/PromoCodeInput";
 
@@ -84,14 +87,15 @@ export default function BookingForm({
     ? Math.max(1, Math.min(100, Number(trip.publicPricing?.maxPax || trip.pricingConfig?.maxPax || 50)))
     : Math.max(1, Number(batch?.availableSeats || 1));
 
-  // Derive initial split counts cleanly (100% backward compatible with legacy callers)
+  // Derive initial single-category count cleanly (never allow mixed WNI + WNA)
   const initialSplit = (() => {
     const hasExplicit =
       initialWniCount !== undefined || initialWnaCount !== undefined;
     if (hasExplicit) {
       const wni = Math.max(0, Math.floor(Number(initialWniCount) || 0));
       const wna = Math.max(0, Math.floor(Number(initialWnaCount) || 0));
-      if (wni + wna > 0) return { wni, wna };
+      if (wni > 0) return { wni: Math.min(wni, maxSeatsAllowed), wna: 0 };
+      if (wna > 0) return { wni: 0, wna: Math.min(wna, maxSeatsAllowed) };
     }
     const safeTotal = Math.max(1, Math.min(initialParticipants, maxSeatsAllowed));
     const isLegacyWna =
@@ -104,6 +108,14 @@ export default function BookingForm({
   const [formStep, setFormStep] = useState<1 | 2 | 3>(1);
   const [wniCount, setWniCount] = useState<number>(initialSplit.wni);
   const [wnaCount, setWnaCount] = useState<number>(initialSplit.wna);
+  const [selectedCategory, setSelectedCategory] = useState<"WNI" | "WNA">(
+    initialSplit.wna > 0 ? "WNA" : "WNI"
+  );
+  const [pendingSwitch, setPendingSwitch] = useState<{
+    from: "WNI" | "WNA";
+    to: "WNI" | "WNA";
+    previousCount: number;
+  } | null>(null);
   const [wnaRegion, setWnaRegion] = useState<"WNA_CHINA" | "WNA_EUROPE">(
     nationalityType === "WNA_CHINA" ? "WNA_CHINA" : initialWnaRegion
   );
@@ -137,15 +149,41 @@ export default function BookingForm({
 
   const [summaryBooking, setSummaryBooking] = useState<any | null>(null);
   const [payLoading, setPayLoading] = useState(false);
+  const [serverQuote, setServerQuote] = useState<MixedTourPricingResult | null>(null);
+  const [isPricingLoading, setIsPricingLoading] = useState(false);
 
-  const totalPax = wniCount + wnaCount;
-  const requiresChinaFields = wnaCount > 0 && wnaRegion === "WNA_CHINA";
-  const resolvedNationalityPayload: "WNI" | "WNA_CHINA" | "WNA_EUROPE" | "MIXED" =
-    wniCount > 0 && wnaCount > 0
-      ? "MIXED"
-      : wnaCount > 0
-        ? wnaRegion
-        : "WNI";
+  const isWniActive = selectedCategory === "WNI";
+  const isWnaActive = selectedCategory === "WNA";
+  const totalPax = isWniActive ? wniCount : wnaCount;
+  const requiresChinaFields = isWnaActive && wnaCount > 0 && wnaRegion === "WNA_CHINA";
+  const resolvedNationalityPayload: "WNI" | "WNA_CHINA" | "WNA_EUROPE" =
+    isWnaActive ? wnaRegion : "WNI";
+
+  const applyCategorySwitch = (target: "WNI" | "WNA") => {
+    setSelectedCategory(target);
+    if (target === "WNI") {
+      setWnaCount(0);
+      setWniCount(mixedPricing.wniAvailable ? 1 : 0);
+    } else {
+      setWniCount(0);
+      setWnaCount(mixedPricing.wnaAvailable ? 1 : 0);
+    }
+    setPendingSwitch(null);
+  };
+
+  const handleRequestCategory = (target: "WNI" | "WNA") => {
+    if (selectedCategory === target) return;
+    const prevCount = selectedCategory === "WNI" ? wniCount : wnaCount;
+    if (prevCount > 0) {
+      setPendingSwitch({
+        from: selectedCategory,
+        to: target,
+        previousCount: prevCount
+      });
+      return;
+    }
+    applyCategorySwitch(target);
+  };
 
   // Keep companion array length synced with totalPax - 1
   useEffect(() => {
@@ -165,12 +203,53 @@ export default function BookingForm({
     return trip;
   }, [trip]);
 
+  useEffect(() => {
+    if (!sanitizedTrip?.id || totalPax <= 0) {
+      setServerQuote(null);
+      setIsPricingLoading(false);
+      return;
+    }
+    const controller = new AbortController();
+    let active = true;
+    setIsPricingLoading(true);
+
+    fetchAuthoritativePricingQuote(
+      {
+        serviceType: isPrivate ? "private_tour" : "share_tour",
+        serviceId: sanitizedTrip.id,
+        batchId: !isPrivate ? batch?.id : undefined,
+        date: selectedDepartureDate || undefined,
+        wniCount,
+        wnaCount
+      },
+      controller.signal
+    )
+      .then((quote) => {
+        if (!active) return;
+        setServerQuote(quote);
+        setIsPricingLoading(false);
+      })
+      .catch((err: any) => {
+        if (!active || err?.name === "AbortError") return;
+        setServerQuote(null);
+        setIsPricingLoading(false);
+      });
+
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [isPrivate, sanitizedTrip?.id, batch?.id, selectedDepartureDate, wniCount, wnaCount, totalPax]);
+
   const mixedPricing = useMemo(() => {
+    if (serverQuote && serverQuote.wniCount === wniCount && serverQuote.wnaCount === wnaCount) {
+      return serverQuote;
+    }
     if (isPrivate) {
       return calculateMixedPrivateTourPricing(sanitizedTrip, wniCount, wnaCount, surchargeMultiplier);
     }
     return calculateMixedShareTourPricing(sanitizedTrip, batch, wniCount, wnaCount);
-  }, [isPrivate, sanitizedTrip, batch, wniCount, wnaCount, surchargeMultiplier]);
+  }, [serverQuote, isPrivate, sanitizedTrip, batch, wniCount, wnaCount, surchargeMultiplier]);
 
   // Clear stale override when user edits counts
   useEffect(() => {
@@ -187,10 +266,12 @@ export default function BookingForm({
   };
 
   const hasInvalidPricing =
+    isPricingLoading ||
     totalPax === 0 ||
     mixedPricing.totalPriceIDR <= 0 ||
-    (wniCount > 0 && !mixedPricing.wniAvailable) ||
-    (wnaCount > 0 && !mixedPricing.wnaAvailable);
+    (wniCount > 0 && wnaCount > 0) ||
+    (isWniActive && !mixedPricing.wniAvailable) ||
+    (isWnaActive && !mixedPricing.wnaAvailable);
 
   const validateStep1 = (): boolean => {
     if (!name.trim() || !englishName.trim() || !city.trim() || !email.trim()) {
@@ -872,60 +953,151 @@ export default function BookingForm({
                   </div>
                 </div>
 
-                {/* Split WNI / WNA quick adjustment */}
+                {/* Mutually exclusive WNI / WNA selection */}
                 <div className="pt-4 border-t border-gray-100 space-y-3">
-                  <p className="text-xs font-bold text-gray-800">Penyesuaian Jumlah Peserta</p>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div className="rounded-xl border border-gray-200 p-3 flex items-center justify-between gap-2">
-                      <div>
-                        <p className="text-xs font-bold text-gray-900">WNI</p>
-                        <p className="text-[11px] text-gray-500 tabular-nums">
-                          {mixedPricing.wniAvailable ? `${formatIDR(mixedPricing.wniUnitPriceIDR)}/pax` : "Belum tersedia"}
-                        </p>
+                  <div>
+                    <p className="text-xs font-bold text-gray-800">Kategori &amp; Jumlah Peserta</p>
+                    <p className="text-[11px] text-gray-500 mt-0.5">
+                      Hanya satu kategori (WNI atau WNA) yang dapat aktif dalam satu pemesanan.
+                    </p>
+                  </div>
+                  <div role="radiogroup" aria-label="Pilih kategori peserta" className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    {/* WNI */}
+                    <div
+                      role="radio"
+                      aria-checked={isWniActive}
+                      tabIndex={0}
+                      onClick={() => handleRequestCategory("WNI")}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          handleRequestCategory("WNI");
+                        }
+                      }}
+                      className={`rounded-xl border-2 p-3 flex items-center justify-between gap-2 transition-all cursor-pointer ${
+                        isWniActive
+                          ? "border-[#315B4F] bg-[#F6FAF8]"
+                          : "border-gray-200 bg-gray-50/80 opacity-55 hover:opacity-80"
+                      }`}
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <span
+                          className={`w-4 h-4 rounded-full border-2 flex items-center justify-center shrink-0 ${
+                            isWniActive ? "border-[#315B4F] bg-white" : "border-gray-300 bg-white"
+                          }`}
+                        >
+                          {isWniActive && <span className="w-2 h-2 rounded-full bg-[#315B4F]" />}
+                        </span>
+                        <div className="min-w-0">
+                          <p className="text-xs font-bold text-gray-900">WNI</p>
+                          <p className="text-[11px] text-gray-500 tabular-nums truncate">
+                            {isWniActive && mixedPricing.wniAvailable && mixedPricing.wniUnitPriceIDR > 0
+                              ? `${formatIDR(mixedPricing.wniUnitPriceIDR)}/pax`
+                              : isWnaActive
+                                ? "Nonaktif"
+                                : mixedPricing.wniAvailable
+                                  ? "Tersedia"
+                                  : "Belum tersedia"}
+                          </p>
+                        </div>
                       </div>
-                      <div className="flex items-center gap-2">
+                      <div
+                        className={`flex items-center gap-2 ${!isWniActive ? "pointer-events-none" : ""}`}
+                        onClick={(e) => e.stopPropagation()}
+                      >
                         <button
                           type="button"
+                          aria-label="Kurangi peserta WNI"
                           onClick={() => setWniCount((v) => Math.max(0, v - 1))}
-                          disabled={wniCount <= 0}
-                          className="w-9 h-9 rounded-lg border border-gray-300 flex items-center justify-center disabled:opacity-35 cursor-pointer"
+                          disabled={!isWniActive || wniCount <= 0}
+                          className="w-9 h-9 rounded-lg border border-gray-300 bg-white flex items-center justify-center disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer"
                         >
                           <Minus className="w-3.5 h-3.5" />
                         </button>
-                        <span className="w-6 text-center text-sm font-bold tabular-nums">{wniCount}</span>
+                        <span className={`w-6 text-center text-sm font-bold tabular-nums ${isWniActive ? "text-gray-900" : "text-gray-400"}`}>
+                          {isWniActive ? wniCount : 0}
+                        </span>
                         <button
                           type="button"
-                          onClick={() => setWniCount((v) => Math.min(maxSeatsAllowed - wnaCount, v + 1))}
-                          disabled={!mixedPricing.wniAvailable || totalPax >= maxSeatsAllowed}
-                          className="w-9 h-9 rounded-lg bg-[#315B4F] text-white flex items-center justify-center disabled:bg-gray-200 disabled:text-gray-400 cursor-pointer"
+                          aria-label="Tambah peserta WNI"
+                          onClick={() => {
+                            if (!isWniActive) return;
+                            setWnaCount(0);
+                            setWniCount((v) => Math.min(maxSeatsAllowed, v + 1));
+                          }}
+                          disabled={!isWniActive || !mixedPricing.wniAvailable || wniCount >= maxSeatsAllowed}
+                          className="w-9 h-9 rounded-lg bg-[#315B4F] text-white flex items-center justify-center disabled:bg-gray-200 disabled:text-gray-400 disabled:cursor-not-allowed cursor-pointer"
                         >
                           <Plus className="w-3.5 h-3.5" />
                         </button>
                       </div>
                     </div>
 
-                    <div className="rounded-xl border border-gray-200 p-3 flex items-center justify-between gap-2">
-                      <div>
-                        <p className="text-xs font-bold text-gray-900">WNA</p>
-                        <p className="text-[11px] text-gray-500 tabular-nums">
-                          {mixedPricing.wnaAvailable ? `${formatIDR(mixedPricing.wnaUnitPriceIDR)}/pax` : "Belum tersedia"}
-                        </p>
+                    {/* WNA */}
+                    <div
+                      role="radio"
+                      aria-checked={isWnaActive}
+                      tabIndex={0}
+                      onClick={() => handleRequestCategory("WNA")}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          handleRequestCategory("WNA");
+                        }
+                      }}
+                      className={`rounded-xl border-2 p-3 flex items-center justify-between gap-2 transition-all cursor-pointer ${
+                        isWnaActive
+                          ? "border-[#315B4F] bg-[#F6FAF8]"
+                          : "border-gray-200 bg-gray-50/80 opacity-55 hover:opacity-80"
+                      }`}
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <span
+                          className={`w-4 h-4 rounded-full border-2 flex items-center justify-center shrink-0 ${
+                            isWnaActive ? "border-[#315B4F] bg-white" : "border-gray-300 bg-white"
+                          }`}
+                        >
+                          {isWnaActive && <span className="w-2 h-2 rounded-full bg-[#315B4F]" />}
+                        </span>
+                        <div className="min-w-0">
+                          <p className="text-xs font-bold text-gray-900">WNA</p>
+                          <p className="text-[11px] text-gray-500 tabular-nums truncate">
+                            {isWnaActive && mixedPricing.wnaAvailable && mixedPricing.wnaUnitPriceIDR > 0
+                              ? `${formatIDR(mixedPricing.wnaUnitPriceIDR)}/pax`
+                              : isWniActive
+                                ? "Nonaktif"
+                                : mixedPricing.wnaAvailable
+                                  ? "Tersedia"
+                                  : "Belum tersedia"}
+                          </p>
+                        </div>
                       </div>
-                      <div className="flex items-center gap-2">
+                      <div
+                        className={`flex items-center gap-2 ${!isWnaActive ? "pointer-events-none" : ""}`}
+                        onClick={(e) => e.stopPropagation()}
+                      >
                         <button
                           type="button"
+                          aria-label="Kurangi peserta WNA"
                           onClick={() => setWnaCount((v) => Math.max(0, v - 1))}
-                          disabled={wnaCount <= 0}
-                          className="w-9 h-9 rounded-lg border border-gray-300 flex items-center justify-center disabled:opacity-35 cursor-pointer"
+                          disabled={!isWnaActive || wnaCount <= 0}
+                          className="w-9 h-9 rounded-lg border border-gray-300 bg-white flex items-center justify-center disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer"
                         >
                           <Minus className="w-3.5 h-3.5" />
                         </button>
-                        <span className="w-6 text-center text-sm font-bold tabular-nums">{wnaCount}</span>
+                        <span className={`w-6 text-center text-sm font-bold tabular-nums ${isWnaActive ? "text-gray-900" : "text-gray-400"}`}>
+                          {isWnaActive ? wnaCount : 0}
+                        </span>
                         <button
                           type="button"
-                          onClick={() => setWnaCount((v) => Math.min(maxSeatsAllowed - wniCount, v + 1))}
-                          disabled={!mixedPricing.wnaAvailable || totalPax >= maxSeatsAllowed}
-                          className="w-9 h-9 rounded-lg bg-[#315B4F] text-white flex items-center justify-center disabled:bg-gray-200 disabled:text-gray-400 cursor-pointer"
+                          aria-label="Tambah peserta WNA"
+                          onClick={() => {
+                            if (!isWnaActive) return;
+                            setWniCount(0);
+                            setWnaCount((v) => Math.min(maxSeatsAllowed, v + 1));
+                          }}
+                          disabled={!isWnaActive || !mixedPricing.wnaAvailable || wnaCount >= maxSeatsAllowed}
+                          className="w-9 h-9 rounded-lg bg-[#315B4F] text-white flex items-center justify-center disabled:bg-gray-200 disabled:text-gray-400 disabled:cursor-not-allowed cursor-pointer"
                         >
                           <Plus className="w-3.5 h-3.5" />
                         </button>
@@ -1077,31 +1249,38 @@ export default function BookingForm({
 
             <dl className="space-y-2 text-sm">
               <div className="flex justify-between gap-2">
-                <dt className="text-gray-600">
-                  WNI ({wniCount} pax)
-                  {wniCount > 0 && mixedPricing.wniAvailable && (
-                    <span className="block text-[11px] text-gray-400 tabular-nums">
-                      {wniCount} × {formatIDR(mixedPricing.wniUnitPriceIDR)}
-                    </span>
-                  )}
-                </dt>
-                <dd className="font-semibold text-gray-900 tabular-nums whitespace-nowrap">
-                  {formatIDR(mixedPricing.wniSubtotalIDR)}
-                </dd>
+                <dt className="text-gray-500">Kategori</dt>
+                <dd className="font-semibold text-gray-900">{isWnaActive ? "WNA" : "WNI"}</dd>
               </div>
-              <div className="flex justify-between gap-2">
-                <dt className="text-gray-600">
-                  WNA ({wnaCount} pax)
-                  {wnaCount > 0 && mixedPricing.wnaAvailable && (
-                    <span className="block text-[11px] text-gray-400 tabular-nums">
-                      {wnaCount} × {formatIDR(mixedPricing.wnaUnitPriceIDR)}
-                    </span>
-                  )}
-                </dt>
-                <dd className="font-semibold text-gray-900 tabular-nums whitespace-nowrap">
-                  {formatIDR(mixedPricing.wnaSubtotalIDR)}
-                </dd>
-              </div>
+              {isWniActive ? (
+                <div className="flex justify-between gap-2">
+                  <dt className="text-gray-600">
+                    WNI ({wniCount} pax)
+                    {wniCount > 0 && mixedPricing.wniAvailable && mixedPricing.wniUnitPriceIDR > 0 && (
+                      <span className="block text-[11px] text-gray-400 tabular-nums">
+                        {wniCount} × {formatIDR(mixedPricing.wniUnitPriceIDR)}
+                      </span>
+                    )}
+                  </dt>
+                  <dd className="font-semibold text-gray-900 tabular-nums whitespace-nowrap">
+                    {formatIDR(mixedPricing.wniSubtotalIDR)}
+                  </dd>
+                </div>
+              ) : (
+                <div className="flex justify-between gap-2">
+                  <dt className="text-gray-600">
+                    WNA ({wnaCount} pax)
+                    {wnaCount > 0 && mixedPricing.wnaAvailable && mixedPricing.wnaUnitPriceIDR > 0 && (
+                      <span className="block text-[11px] text-gray-400 tabular-nums">
+                        {wnaCount} × {formatIDR(mixedPricing.wnaUnitPriceIDR)}
+                      </span>
+                    )}
+                  </dt>
+                  <dd className="font-semibold text-gray-900 tabular-nums whitespace-nowrap">
+                    {formatIDR(mixedPricing.wnaSubtotalIDR)}
+                  </dd>
+                </div>
+              )}
 
               {promoDiscount > 0 && (
                 <div className="flex justify-between gap-2 text-[#315B4F] text-xs pt-2 border-t border-gray-100">
@@ -1114,18 +1293,64 @@ export default function BookingForm({
             <div className="pt-3 border-t border-gray-200 flex items-baseline justify-between gap-3">
               <span className="text-sm font-bold text-gray-900">Estimasi Total</span>
               <span className="text-xl font-bold text-[#315B4F] tabular-nums">
-                {formatIDR(previewAfterPromoIDR)}
+                {isPricingLoading ? "Menghitung..." : formatIDR(previewAfterPromoIDR)}
               </span>
             </div>
-
-            {mixedPricing.hasTieredPricing && mixedPricing.matchedTierLabel && (
-              <p className="text-[11px] text-[#315B4F] font-medium">
-                Tarif bertingkat aktif: {mixedPricing.matchedTierLabel}
-              </p>
-            )}
           </div>
         </aside>
       </div>
+
+      {pendingSwitch && (
+        <div
+          className="fixed inset-0 z-[180] bg-black/50 backdrop-blur-xs flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          onClick={() => setPendingSwitch(null)}
+        >
+          <div
+            className="w-full max-w-md bg-white rounded-2xl border border-[#E2E8E5] shadow-xl p-6 space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-start gap-3">
+                <div className="w-10 h-10 rounded-xl bg-amber-50 text-amber-700 flex items-center justify-center shrink-0">
+                  <AlertTriangle className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-gray-900">Ganti Kategori Peserta?</h3>
+                  <p className="text-xs sm:text-sm text-gray-600 mt-1 leading-relaxed">
+                    Perubahan kategori dari <strong>{pendingSwitch.from}</strong> ke <strong>{pendingSwitch.to}</strong> akan menghapus jumlah peserta <strong>{pendingSwitch.from}</strong> ({pendingSwitch.previousCount} orang) menjadi 0.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                aria-label="Tutup dialog"
+                onClick={() => setPendingSwitch(null)}
+                className="w-8 h-8 rounded-lg hover:bg-gray-100 flex items-center justify-center text-gray-500 cursor-pointer shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="flex flex-col-reverse sm:flex-row justify-end gap-2.5 pt-2">
+              <button
+                type="button"
+                onClick={() => setPendingSwitch(null)}
+                className="min-h-[42px] px-4 py-2 rounded-xl border border-gray-300 text-xs sm:text-sm font-semibold text-gray-700 hover:bg-gray-50 cursor-pointer"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                onClick={() => applyCategorySwitch(pendingSwitch.to)}
+                className="min-h-[42px] px-4 py-2 rounded-xl bg-[#315B4F] hover:bg-[#24453c] text-white text-xs sm:text-sm font-bold cursor-pointer"
+              >
+                Ya, Ganti ke {pendingSwitch.to}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

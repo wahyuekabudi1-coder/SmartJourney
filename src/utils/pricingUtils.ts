@@ -13,7 +13,9 @@ import {
   ServicePricingConfig,
   PublicServicePricing,
   calculateServicePricing,
-  calculateFromPublicPricing
+  calculateFromPublicPricing,
+  calculateMixedGroupServicePricing,
+  calculateMixedFromPublicPricing
 } from './servicePricingEngine';
 
 export const EXCHANGE_RATE_USD_TO_IDR = 16000;
@@ -107,8 +109,8 @@ export function calculatePrivateTourPricing(
     };
   }
 
-  // Dynamic Public Pricing (Sanitized Customer Frontend Projection — zero cost/margin leakage)
-  if (tour?.publicPricing && tour.publicPricing.method && tour.publicPricing.isPublished !== false) {
+  // Dynamic Public Pricing (Sanitized Customer Frontend Projection — zero cost/margin/tier leakage)
+  if (tour?.publicPricing && tour.publicPricing.isPublished !== false) {
     const res = calculateFromPublicPricing(tour.publicPricing, safePax, nationalityType, mult);
     const totalPriceIDR = Math.round(res.totalPriceIDR);
     const unitPriceIDR = Math.round(res.unitPriceIDR);
@@ -219,7 +221,7 @@ export function calculateShareTourPricing(
         matchedTierLabel: res.matchedTier ? `${res.matchedTier.minPax}–${res.matchedTier.maxPax} Pax` : undefined
       };
     }
-    if (trip?.publicPricing && trip.publicPricing.method && trip.publicPricing.isPublished !== false) {
+    if (trip?.publicPricing && trip.publicPricing.isPublished !== false) {
       const res = calculateFromPublicPricing(trip.publicPricing, safePax, nationalityType, 1.0);
       const totalPriceIDR = Math.round(res.totalPriceIDR);
       const unitPriceIDR = Math.round(res.unitPriceIDR);
@@ -275,6 +277,8 @@ export interface TierPreviewItem {
   maxPax: number;
   wniPerPaxIDR: number;
   wnaPerPaxIDR: number;
+  wniTotalIDR: number;
+  wnaTotalIDR: number;
   isActive: boolean;
 }
 
@@ -330,18 +334,29 @@ function buildPublicTierPreview(
       const rawWni = Number(t.pricePerPaxWNI) || 0;
       const rawWna = Number(t.pricePerPaxWNA) || 0;
       const isGroup = t.pricingMode === 'per_group';
+      const wniTotalIDR = rawWni > 0 ? Math.round((isGroup ? rawWni : rawWni * minP) * mult) : 0;
+      const wnaTotalIDR = rawWna > 0 ? Math.round((isGroup ? rawWna : rawWna * minP) * mult) : 0;
       const wniPerPaxIDR = rawWni > 0 ? Math.round((isGroup ? rawWni / minP : rawWni) * mult) : 0;
       const wnaPerPaxIDR = rawWna > 0 ? Math.round((isGroup ? rawWna / minP : rawWna) * mult) : 0;
       const label = minP === maxP ? `${minP} Pax` : `${minP}–${maxP} Pax`;
       const isActive = activePax >= minP && activePax <= maxP;
-      return { label, minPax: minP, maxPax: maxP, wniPerPaxIDR, wnaPerPaxIDR, isActive };
+      return {
+        label,
+        minPax: minP,
+        maxPax: maxP,
+        wniPerPaxIDR,
+        wnaPerPaxIDR,
+        wniTotalIDR,
+        wnaTotalIDR,
+        isActive
+      };
     });
     return { hasTieredPricing: items.length > 0, items };
   }
 
   if (method === 'automatic') {
     const maxPax = Math.min(100, Number((cfg || pub)?.maxPax) || 100);
-    const basePoints = [1, 2, 3, 4, 5, 6, 8, 10].filter((p) => p <= maxPax);
+    const basePoints = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 20, 30, 50, 100].filter((p) => p <= maxPax);
     if (activePax > 0 && activePax <= maxPax && !basePoints.includes(activePax)) {
       basePoints.push(activePax);
       basePoints.sort((a, b) => a - b);
@@ -350,20 +365,36 @@ function buildPublicTierPreview(
     for (const p of basePoints) {
       let wniPerPaxIDR = 0;
       let wnaPerPaxIDR = 0;
+      let wniTotalIDR = 0;
+      let wnaTotalIDR = 0;
       if (cfg) {
-        wniPerPaxIDR = calculateServicePricing(cfg, p, 'WNI', mult).pricePerPersonIDR;
-        wnaPerPaxIDR = cfg.supportsWNA === false ? 0 : calculateServicePricing(cfg, p, 'WNA', mult).pricePerPersonIDR;
+        const wniRes = calculateServicePricing(cfg, p, 'WNI', mult);
+        wniPerPaxIDR = Math.round(wniRes.pricePerPersonIDR);
+        wniTotalIDR = Math.round(wniRes.totalSellingIDR);
+        if (cfg.supportsWNA !== false) {
+          const wnaRes = calculateServicePricing(cfg, p, 'WNA', mult);
+          wnaPerPaxIDR = Math.round(wnaRes.pricePerPersonIDR);
+          wnaTotalIDR = Math.round(wnaRes.totalSellingIDR);
+        }
       } else if (pub) {
-        wniPerPaxIDR = calculateFromPublicPricing(pub, p, 'WNI', mult).unitPriceIDR;
-        wnaPerPaxIDR = pub.supportsWNA === false ? 0 : calculateFromPublicPricing(pub, p, 'WNA', mult).unitPriceIDR;
+        const wniRes = calculateFromPublicPricing(pub, p, 'WNI', mult);
+        wniPerPaxIDR = Math.round(wniRes.unitPriceIDR);
+        wniTotalIDR = Math.round(wniRes.totalPriceIDR);
+        if (pub.supportsWNA !== false) {
+          const wnaRes = calculateFromPublicPricing(pub, p, 'WNA', mult);
+          wnaPerPaxIDR = Math.round(wnaRes.unitPriceIDR);
+          wnaTotalIDR = Math.round(wnaRes.totalPriceIDR);
+        }
       }
-      if (wniPerPaxIDR > 0 || wnaPerPaxIDR > 0) {
+      if (wniTotalIDR > 0 || wnaTotalIDR > 0) {
         items.push({
           label: `${p} Pax`,
           minPax: p,
           maxPax: p,
           wniPerPaxIDR,
           wnaPerPaxIDR,
+          wniTotalIDR,
+          wnaTotalIDR,
           isActive: activePax === p
         });
       }
@@ -405,19 +436,51 @@ export function calculateMixedPrivateTourPricing(
   const wniAvailable = wniRateRes.unitPriceIDR > 0;
   const wnaAvailable = wnaRateRes.unitPriceIDR > 0;
 
-  const wniUnitPriceIDR = wniAvailable ? Math.round(wniRateRes.unitPriceIDR) : 0;
-  const wnaUnitPriceIDR = wnaAvailable ? Math.round(wnaRateRes.unitPriceIDR) : 0;
+  let wniUnitPriceIDR = wniAvailable ? Math.round(wniRateRes.unitPriceIDR) : 0;
+  let wnaUnitPriceIDR = wnaAvailable ? Math.round(wnaRateRes.unitPriceIDR) : 0;
+  let wniSubtotalIDR = 0;
+  let wnaSubtotalIDR = 0;
+  let totalPriceIDR = 0;
 
-  // When booking is purely one nationality, use engine's exact totalSellingIDR (zero rounding drift).
-  // When mixed, Total WNI = unitPrice(tierPax, WNI) * wniCount, Total WNA = unitPrice(tierPax, WNA) * wnaCount.
-  const wniSubtotalIDR = wniCount > 0 && wniAvailable
-    ? (wnaCount === 0 ? Math.round(wniRateRes.totalPriceIDR) : wniUnitPriceIDR * wniCount)
-    : 0;
-  const wnaSubtotalIDR = wnaCount > 0 && wnaAvailable
-    ? (wniCount === 0 ? Math.round(wnaRateRes.totalPriceIDR) : wnaUnitPriceIDR * wnaCount)
-    : 0;
+  // Authoritative mixed-group calculation for automatic cost-based pricing:
+  // Shared components (Jeep capacity, Shuttle, Toll) counted ONCE for totalPax = wniCount + wnaCount.
+  const hasFullAutoConfig =
+    Boolean(tour?.pricingConfig && tour.pricingConfig.method === 'automatic' && !tour.pricingConfig.isPricingDraft);
+  const hasPublicAutoConfig =
+    Boolean(!hasFullAutoConfig && tour?.publicPricing && tour.publicPricing.method === 'automatic' && tour.publicPricing.isPublished !== false);
 
-  const totalPriceIDR = wniSubtotalIDR + wnaSubtotalIDR;
+  if (totalPax > 0 && wniCount > 0 && wnaCount > 0 && hasFullAutoConfig && wniAvailable && wnaAvailable) {
+    const autoMix = calculateMixedGroupServicePricing(tour.pricingConfig!, wniCount, wnaCount, mult);
+    wniUnitPriceIDR = autoMix.wniUnitPriceIDR;
+    wnaUnitPriceIDR = autoMix.wnaUnitPriceIDR;
+    wniSubtotalIDR = autoMix.wniSubtotalIDR;
+    wnaSubtotalIDR = autoMix.wnaSubtotalIDR;
+    totalPriceIDR = autoMix.totalSellingIDR;
+  } else if (totalPax > 0 && wniCount > 0 && wnaCount > 0 && hasPublicAutoConfig && wniAvailable && wnaAvailable) {
+    const pubMix = calculateMixedFromPublicPricing(tour.publicPricing!, wniCount, wnaCount, mult);
+    if (pubMix) {
+      wniUnitPriceIDR = pubMix.wniUnitPriceIDR;
+      wnaUnitPriceIDR = pubMix.wnaUnitPriceIDR;
+      wniSubtotalIDR = pubMix.wniSubtotalIDR;
+      wnaSubtotalIDR = pubMix.wnaSubtotalIDR;
+      totalPriceIDR = pubMix.totalPriceIDR;
+    } else {
+      wniSubtotalIDR = wniUnitPriceIDR * wniCount;
+      wnaSubtotalIDR = wnaUnitPriceIDR * wnaCount;
+      totalPriceIDR = wniSubtotalIDR + wnaSubtotalIDR;
+    }
+  } else {
+    // Pure single-nationality uses exact pricing engine total (zero rounding drift);
+    // tiered/manual mixed uses unitPrice(tierPax) * count per category.
+    wniSubtotalIDR = wniCount > 0 && wniAvailable
+      ? (wnaCount === 0 ? Math.round(wniRateRes.totalPriceIDR) : wniUnitPriceIDR * wniCount)
+      : 0;
+    wnaSubtotalIDR = wnaCount > 0 && wnaAvailable
+      ? (wniCount === 0 ? Math.round(wnaRateRes.totalPriceIDR) : wnaUnitPriceIDR * wnaCount)
+      : 0;
+    totalPriceIDR = wniSubtotalIDR + wnaSubtotalIDR;
+  }
+
   const totalPriceUSD = totalPriceIDR > 0 ? Math.round(totalPriceIDR / EXCHANGE_RATE_USD_TO_IDR) : 0;
 
   const unavailableReasons: string[] = [];
@@ -428,7 +491,8 @@ export function calculateMixedPrivateTourPricing(
     if (!wnaAvailable && wnaCount > 0) unavailableReasons.push('Harga WNA belum tersedia untuk paket ini.');
   }
 
-  const preview = buildPublicTierPreview(tour, totalPax, mult);
+  const hasFullPricingConfig = Boolean(tour?.pricingConfig && tour.pricingConfig.method && !tour.pricingConfig.isPricingDraft);
+  const preview = hasFullPricingConfig ? buildPublicTierPreview(tour, totalPax, mult) : { hasTieredPricing: false, items: [] };
   const method = (wniAvailable || wnaAvailable)
     ? (wniRateRes.pricingMethod || wnaRateRes.pricingMethod || 'legacy')
     : 'unavailable';
@@ -514,7 +578,10 @@ export function calculateMixedShareTourPricing(
   }
 
   const hasBatchOverrideWNI = Boolean(batch && Number(batch.price) >= 10000);
-  const preview = !hasBatchOverrideWNI ? buildPublicTierPreview(trip, totalPax, 1.0) : { hasTieredPricing: false, items: [] };
+  const hasFullTripPricingConfig = Boolean(trip?.pricingConfig && trip.pricingConfig.method && !trip.pricingConfig.isPricingDraft);
+  const preview = !hasBatchOverrideWNI && hasFullTripPricingConfig
+    ? buildPublicTierPreview(trip, totalPax, 1.0)
+    : { hasTieredPricing: false, items: [] };
   const method = (wniAvailable || wnaAvailable)
     ? (wniRateRes.pricingMethod || wnaRateRes.pricingMethod || 'legacy')
     : 'unavailable';
@@ -539,6 +606,65 @@ export function calculateMixedShareTourPricing(
     hasTieredPricing: preview.hasTieredPricing,
     tierPreview: preview.items,
     unavailableReasons
+  };
+}
+
+/**
+ * Fetches authoritative transaction pricing from POST /api/pricing/calculate
+ * for the customer's exact selected date/batch and WNI/WNA participant counts.
+ * Never receives cost components, margins, or tiered price tables.
+ */
+export async function fetchAuthoritativePricingQuote(
+  params: {
+    serviceType: 'private_tour' | 'share_tour';
+    serviceId: string;
+    batchId?: string;
+    date?: string;
+    wniCount: number;
+    wnaCount: number;
+  },
+  signal?: AbortSignal
+): Promise<MixedTourPricingResult> {
+  const res = await fetch('/api/pricing/calculate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    signal,
+    body: JSON.stringify({
+      serviceType: params.serviceType,
+      serviceId: params.serviceId,
+      ...(params.batchId ? { batchId: params.batchId } : {}),
+      ...(params.date ? { date: params.date } : {}),
+      wniCount: Math.max(0, Math.floor(Number(params.wniCount) || 0)),
+      wnaCount: Math.max(0, Math.floor(Number(params.wnaCount) || 0))
+    })
+  });
+
+  if (!res.ok) {
+    const errBody = await res.json().catch(() => ({}));
+    throw new Error(errBody?.error || 'Gagal memuat harga resmi dari server.');
+  }
+
+  const data = await res.json();
+  const totalPriceIDR = Math.round(Number(data?.totalPriceIDR) || 0);
+  return {
+    wniCount: Math.max(0, Number(data?.wniCount) || 0),
+    wnaCount: Math.max(0, Number(data?.wnaCount) || 0),
+    totalPax: Math.max(0, Number(data?.totalPax) || 0),
+    surchargeMultiplier: Math.max(1.0, Number(data?.surchargeMultiplier) || 1.0),
+    wniAvailable: Boolean(data?.wniAvailable),
+    wnaAvailable: Boolean(data?.wnaAvailable),
+    wniUnitPriceIDR: Math.round(Number(data?.wniUnitPriceIDR) || 0),
+    wnaUnitPriceIDR: Math.round(Number(data?.wnaUnitPriceIDR) || 0),
+    wniSubtotalIDR: Math.round(Number(data?.wniSubtotalIDR) || 0),
+    wnaSubtotalIDR: Math.round(Number(data?.wnaSubtotalIDR) || 0),
+    totalPriceIDR,
+    totalPriceUSD: Math.round(Number(data?.totalPriceUSD) || (totalPriceIDR > 0 ? totalPriceIDR / EXCHANGE_RATE_USD_TO_IDR : 0)),
+    paymentAmountIDR: totalPriceIDR,
+    pricingMethod: data?.pricingPublished ? 'automatic' : 'unavailable',
+    pricingPublished: Boolean(data?.pricingPublished),
+    hasTieredPricing: false,
+    tierPreview: [],
+    unavailableReasons: Array.isArray(data?.unavailableReasons) ? data.unavailableReasons : []
   };
 }
 

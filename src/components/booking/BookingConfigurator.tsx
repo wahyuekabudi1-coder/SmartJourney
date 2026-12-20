@@ -6,10 +6,12 @@ import {
   Minus,
   Plus,
   AlertCircle,
+  AlertTriangle,
   CheckCircle2,
   Users,
   ArrowRight,
-  Info
+  Info,
+  X
 } from 'lucide-react';
 import type { MixedTourPricingResult } from '../../utils/pricingUtils';
 
@@ -64,13 +66,13 @@ export interface BookingConfiguratorProps {
     publishedUnavailable: string;
     noBatchesTitle: string;
     noBatchesSubtitle: string;
-    tierTableTitle: string;
-    tierTableNote: string;
     totalBookingLabel: string;
     proceedButtonLabel: string;
     selectDateFirstPrompt: string;
     selectGuestPrompt: string;
   }>;
+  isPricingLoading?: boolean;
+  pricingError?: string | null;
   onProceed: () => void;
   isProceedDisabled?: boolean;
 }
@@ -117,6 +119,8 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
   pricing,
   formatIDR,
   labels,
+  isPricingLoading = false,
+  pricingError = null,
   onProceed,
   isProceedDisabled = false
 }) => {
@@ -150,21 +154,99 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
     ? Math.max(0, Number(activeBatch?.availableSeats || 0))
     : Math.max(1, maxPax);
 
-  const totalPax = wniCount + wnaCount;
-  const hasSelectedDate = mode === 'shared' ? Boolean(activeBatch) : Boolean(selectedDate);
-  const wniRemainingCapacity = Math.max(0, effectiveMaxPax - wnaCount);
-  const wnaRemainingCapacity = Math.max(0, effectiveMaxPax - wniCount);
+  // Strict mutually exclusive category state: only 'WNI' OR 'WNA' can be active
+  const [selectedCategory, setSelectedCategory] = useState<'WNI' | 'WNA' | null>(() => {
+    if (wniCount > 0 && wnaCount === 0) return 'WNI';
+    if (wnaCount > 0 && wniCount === 0) return 'WNA';
+    if (wniCount > 0) return 'WNI';
+    return null;
+  });
+  const [pendingSwitch, setPendingSwitch] = useState<{
+    from: 'WNI' | 'WNA';
+    to: 'WNI' | 'WNA';
+    previousCount: number;
+  } | null>(null);
 
-  const canIncrementWni = hasSelectedDate && pricing.wniAvailable && wniCount < wniRemainingCapacity;
-  const canIncrementWna = hasSelectedDate && pricing.wnaAvailable && wnaCount < wnaRemainingCapacity;
+  const hasSelectedDate = mode === 'shared' ? Boolean(activeBatch) : Boolean(selectedDate);
+
+  // Sync active category if parent updates counts externally (e.g. date selection auto-seed or tour change reset)
+  React.useEffect(() => {
+    if (wniCount > 0 && wnaCount === 0) {
+      setSelectedCategory('WNI');
+    } else if (wnaCount > 0 && wniCount === 0) {
+      setSelectedCategory('WNA');
+    } else if (wniCount === 0 && wnaCount === 0 && !hasSelectedDate) {
+      setSelectedCategory(null);
+    }
+  }, [wniCount, wnaCount, hasSelectedDate]);
+
+  const activeCategory: 'WNI' | 'WNA' | null =
+    wniCount > 0 && wnaCount === 0
+      ? 'WNI'
+      : wnaCount > 0 && wniCount === 0
+        ? 'WNA'
+        : selectedCategory;
+
+  const isWniActive = activeCategory === 'WNI';
+  const isWnaActive = activeCategory === 'WNA';
+  const isWniDisabled = !hasSelectedDate || (activeCategory !== null && activeCategory !== 'WNI');
+  const isWnaDisabled = !hasSelectedDate || (activeCategory !== null && activeCategory !== 'WNA');
+
+  const totalPax = isWniActive ? wniCount : isWnaActive ? wnaCount : wniCount + wnaCount;
+  const wniRemainingCapacity = Math.max(0, effectiveMaxPax);
+  const wnaRemainingCapacity = Math.max(0, effectiveMaxPax);
+
+  const canIncrementWni = hasSelectedDate && isWniActive && pricing.wniAvailable && wniCount < wniRemainingCapacity;
+  const canIncrementWna = hasSelectedDate && isWnaActive && pricing.wnaAvailable && wnaCount < wnaRemainingCapacity;
+
+  const applyCategorySwitch = (target: 'WNI' | 'WNA') => {
+    setSelectedCategory(target);
+    if (target === 'WNI') {
+      onChangeWnaCount(0);
+      if (pricing.wniAvailable && effectiveMaxPax >= 1) {
+        onChangeWniCount(1);
+      } else {
+        onChangeWniCount(0);
+      }
+    } else {
+      onChangeWniCount(0);
+      if (pricing.wnaAvailable && effectiveMaxPax >= 1) {
+        onChangeWnaCount(1);
+      } else {
+        onChangeWnaCount(0);
+      }
+    }
+    setPendingSwitch(null);
+  };
+
+  const handleRequestCategory = (target: 'WNI' | 'WNA') => {
+    if (!hasSelectedDate) return;
+    if (activeCategory === target) return;
+
+    const currentCount = activeCategory === 'WNI' ? wniCount : activeCategory === 'WNA' ? wnaCount : 0;
+    if (activeCategory && currentCount > 0) {
+      setPendingSwitch({
+        from: activeCategory,
+        to: target,
+        previousCount: currentCount
+      });
+      return;
+    }
+
+    applyCategorySwitch(target);
+  };
 
   const hasInvalidSelectedCategory =
-    (wniCount > 0 && !pricing.wniAvailable) ||
-    (wnaCount > 0 && !pricing.wnaAvailable);
+    (isWniActive && wniCount > 0 && !pricing.wniAvailable) ||
+    (isWnaActive && wnaCount > 0 && !pricing.wnaAvailable) ||
+    (wniCount > 0 && wnaCount > 0);
 
   const canProceed =
     hasSelectedDate &&
+    activeCategory !== null &&
     totalPax > 0 &&
+    !isPricingLoading &&
+    !pricingError &&
     pricing.totalPriceIDR > 0 &&
     !hasInvalidSelectedCategory &&
     !isProceedDisabled;
@@ -203,8 +285,8 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
     step1Title: labels?.step1Title || 'Pilih Tanggal Perjalanan',
     step1HintPrivate: labels?.step1HintPrivate || 'Pilih tanggal keberangkatan yang Anda inginkan sebelum mengatur jumlah peserta.',
     step1HintShared: labels?.step1HintShared || 'Pilih jadwal batch keberangkatan aktif yang tersedia dari Smart Journey.',
-    step2Title: labels?.step2Title || 'Pilih Jumlah Peserta (WNI & WNA)',
-    step2Hint: labels?.step2Hint || 'Jumlah peserta WNI dan WNA dihitung terpisah sesuai tarif resmi yang berlaku.',
+    step2Title: labels?.step2Title || 'Pilih Kategori & Jumlah Peserta',
+    step2Hint: labels?.step2Hint || 'Pilih salah satu kategori peserta (WNI atau WNA). Keduanya tidak dapat dipilih bersamaan dalam satu booking.',
     step3Title: labels?.step3Title || 'Ringkasan Harga Booking',
     wniTitle: labels?.wniTitle || 'Warga Negara Indonesia (WNI)',
     wniSubtitle: labels?.wniSubtitle || 'Pemegang KTP / Paspor Indonesia',
@@ -214,12 +296,10 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
     publishedUnavailable: labels?.publishedUnavailable || 'Harga publik untuk paket ini belum dipublikasikan oleh Admin. Silakan hubungi tim kami untuk informasi ketersediaan.',
     noBatchesTitle: labels?.noBatchesTitle || 'Belum Ada Jadwal Keberangkatan Tersedia',
     noBatchesSubtitle: labels?.noBatchesSubtitle || 'Seluruh jadwal batch sedang penuh atau belum dibuka oleh tim Admin. Silakan cek kembali nanti atau hubungi kami.',
-    tierTableTitle: labels?.tierTableTitle || 'Daftar Harga Bertingkat (Publik)',
-    tierTableNote: labels?.tierTableNote || 'Harga per orang otomatis menyesuaikan total jumlah peserta pada pesanan Anda.',
     totalBookingLabel: labels?.totalBookingLabel || 'Total Booking',
     proceedButtonLabel: labels?.proceedButtonLabel || 'Lanjutkan Pemesanan',
-    selectDateFirstPrompt: labels?.selectDateFirstPrompt || 'Pilih tanggal perjalanan terlebih dahulu untuk mengaktifkan pilihan peserta.',
-    selectGuestPrompt: labels?.selectGuestPrompt || 'Tambahkan minimal 1 peserta (WNI atau WNA) untuk melanjutkan.'
+    selectDateFirstPrompt: labels?.selectDateFirstPrompt || 'Pilih tanggal perjalanan terlebih dahulu untuk mengaktifkan pilihan kategori peserta.',
+    selectGuestPrompt: labels?.selectGuestPrompt || 'Pilih kategori (WNI atau WNA) dan tambahkan minimal 1 peserta untuk melanjutkan.'
   };
 
   const selectedDateInfo = mode === 'private' && selectedDate && isDatePeakOrWeekend
@@ -231,10 +311,13 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
       id="booking-section"
       className="scroll-mt-24 grid grid-cols-1 lg:grid-cols-12 gap-6 items-start"
     >
-      {/* Left Column: Step 1 (Date) + Step 2 (WNI & WNA) + Tier Table */}
+      {/* Left Column: Step 1 (Date) + Step 2 (WNI & WNA) */}
       <div className="lg:col-span-7 xl:col-span-8 space-y-5">
         {/* LANGKAH 1 — PILIH TANGGAL */}
-        <div className="bg-white rounded-2xl border border-[#E2E8E5] p-5 sm:p-6 shadow-xs">
+        <div
+          id="booking-step-date"
+          className="scroll-mt-24 bg-white rounded-2xl border border-[#E2E8E5] p-5 sm:p-6 shadow-xs"
+        >
           <div className="flex items-start justify-between gap-3 mb-4">
             <div className="space-y-1">
               <p className="text-[11px] font-bold uppercase tracking-wider text-[#315B4F]">
@@ -509,140 +592,250 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
             </div>
           )}
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-            {/* A. WNI CARD */}
+          <div
+            role="radiogroup"
+            aria-label="Pilih kategori kewarganegaraan peserta"
+            className="grid grid-cols-1 sm:grid-cols-2 gap-3.5"
+          >
+            {/* A. WNI RADIO CARD */}
             <div
-              className={`rounded-xl border p-4 flex flex-col justify-between gap-4 transition-colors ${
-                wniCount > 0
-                  ? 'border-[#315B4F] bg-[#F6FAF8]'
-                  : 'border-gray-200 bg-white'
+              role="radio"
+              aria-checked={isWniActive}
+              aria-disabled={!hasSelectedDate}
+              tabIndex={hasSelectedDate ? 0 : -1}
+              data-testid="category-card-wni"
+              onClick={() => handleRequestCategory('WNI')}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  handleRequestCategory('WNI');
+                }
+              }}
+              className={`rounded-xl border-2 p-4 flex flex-col justify-between gap-4 transition-all outline-none focus-visible:ring-2 focus-visible:ring-[#315B4F] ${
+                !hasSelectedDate
+                  ? 'border-gray-200 bg-gray-50/70 opacity-60 cursor-not-allowed'
+                  : isWniActive
+                    ? 'border-[#315B4F] bg-[#F6FAF8] shadow-xs cursor-pointer'
+                    : isWnaActive
+                      ? 'border-gray-200 bg-gray-50/80 opacity-55 hover:opacity-80 cursor-pointer'
+                      : 'border-gray-200 bg-white hover:border-[#315B4F]/60 cursor-pointer'
               }`}
             >
-              <div className="space-y-1">
-                <div className="flex items-start justify-between gap-2">
-                  <div>
-                    <h3 className="text-sm font-bold text-gray-900">{l.wniTitle}</h3>
-                    <p className="text-xs text-gray-500">{l.wniSubtitle}</p>
+              <div className="space-y-2">
+                <div className="flex items-start gap-3">
+                  {/* Radio indicator */}
+                  <span
+                    className={`mt-0.5 w-5 h-5 rounded-full border-2 flex items-center justify-center shrink-0 transition-colors ${
+                      isWniActive
+                        ? 'border-[#315B4F] bg-white'
+                        : 'border-gray-300 bg-white'
+                    }`}
+                  >
+                    {isWniActive && <span className="w-2.5 h-2.5 rounded-full bg-[#315B4F]" />}
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <h3 className={`text-sm font-bold ${isWniDisabled && isWnaActive ? 'text-gray-500' : 'text-gray-900'}`}>
+                        {l.wniTitle}
+                      </h3>
+                      {isWniActive && (
+                        <span className="text-[11px] font-bold text-[#315B4F] shrink-0">Aktif</span>
+                      )}
+                    </div>
+                    <p className="text-xs text-gray-500 mt-0.5">{l.wniSubtitle}</p>
                   </div>
                 </div>
-                <div className="pt-2">
+
+                <div className="pl-8 pt-1">
                   {pricing.wniAvailable ? (
-                    <div className="flex items-baseline gap-1">
-                      <span className="text-base font-bold text-[#315B4F] tabular-nums">
-                        {formatIDR(pricing.wniUnitPriceIDR)}
-                      </span>
-                      <span className="text-xs text-gray-500">/orang</span>
-                    </div>
+                    isWniActive && wniCount > 0 && pricing.wniUnitPriceIDR > 0 ? (
+                      <div className="flex items-baseline gap-1">
+                        <span className="text-base font-bold text-[#315B4F] tabular-nums">
+                          {formatIDR(pricing.wniUnitPriceIDR)}
+                        </span>
+                        <span className="text-xs text-gray-500">/orang</span>
+                      </div>
+                    ) : (
+                      <p className="text-xs font-medium text-[#315B4F]">
+                        Tarif WNI tersedia
+                      </p>
+                    )
                   ) : (
                     <p className="text-xs font-semibold text-amber-700">{l.priceUnavailable}</p>
                   )}
                 </div>
               </div>
 
-              <div className="space-y-3 pt-3 border-t border-gray-200/70">
+              <div
+                className={`space-y-3 pt-3 border-t border-gray-200/70 ${
+                  !isWniActive ? 'pointer-events-none select-none' : ''
+                }`}
+                onClick={(e) => e.stopPropagation()}
+              >
                 <div className="flex items-center justify-between gap-2">
                   <button
                     type="button"
                     aria-label="Kurangi peserta WNI"
-                    disabled={wniCount <= 0 || !hasSelectedDate}
+                    disabled={!isWniActive || wniCount <= 0 || !hasSelectedDate}
                     onClick={() => onChangeWniCount(Math.max(0, wniCount - 1))}
                     className="w-11 h-11 rounded-xl border border-gray-300 bg-white hover:bg-gray-50 disabled:opacity-35 disabled:cursor-not-allowed flex items-center justify-center text-gray-800 cursor-pointer transition-colors"
                   >
                     <Minus className="w-4 h-4" />
                   </button>
                   <span
-                    className="text-lg font-bold text-gray-900 tabular-nums min-w-[2.5rem] text-center"
+                    className={`text-lg font-bold tabular-nums min-w-[2.5rem] text-center ${
+                      isWniActive ? 'text-gray-900' : 'text-gray-400'
+                    }`}
                     data-testid="wni-count-value"
                   >
-                    {wniCount}
+                    {isWniActive ? wniCount : 0}
                   </span>
                   <button
                     type="button"
                     aria-label="Tambah peserta WNI"
                     disabled={!canIncrementWni}
-                    onClick={() => onChangeWniCount(Math.min(wniRemainingCapacity, wniCount + 1))}
+                    onClick={() => {
+                      if (!isWniActive) return;
+                      onChangeWnaCount(0);
+                      onChangeWniCount(Math.min(wniRemainingCapacity, wniCount + 1));
+                    }}
                     className="w-11 h-11 rounded-xl bg-[#315B4F] hover:bg-[#24453c] disabled:bg-gray-200 disabled:text-gray-400 disabled:cursor-not-allowed flex items-center justify-center text-white cursor-pointer transition-colors"
                   >
                     <Plus className="w-4 h-4" />
                   </button>
                 </div>
                 <div className="flex items-center justify-between text-xs">
-                  <span className="text-gray-500">Total WNI</span>
-                  <span className="font-bold text-gray-900 tabular-nums" data-testid="wni-subtotal-value">
-                    {wniCount > 0 && pricing.wniAvailable ? formatIDR(pricing.wniSubtotalIDR) : formatIDR(0)}
+                  <span className="text-gray-500">
+                    {isWnaActive ? 'Nonaktif — klik kartu untuk beralih' : 'Total WNI'}
+                  </span>
+                  <span className={`font-bold tabular-nums ${isWniActive ? 'text-gray-900' : 'text-gray-400'}`} data-testid="wni-subtotal-value">
+                    {isWniActive && wniCount > 0 && pricing.wniAvailable ? formatIDR(pricing.wniSubtotalIDR) : formatIDR(0)}
                   </span>
                 </div>
               </div>
             </div>
 
-            {/* B. WNA CARD */}
+            {/* B. WNA RADIO CARD */}
             <div
-              className={`rounded-xl border p-4 flex flex-col justify-between gap-4 transition-colors ${
-                wnaCount > 0
-                  ? 'border-[#315B4F] bg-[#F6FAF8]'
-                  : 'border-gray-200 bg-white'
+              role="radio"
+              aria-checked={isWnaActive}
+              aria-disabled={!hasSelectedDate}
+              tabIndex={hasSelectedDate ? 0 : -1}
+              data-testid="category-card-wna"
+              onClick={() => handleRequestCategory('WNA')}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  handleRequestCategory('WNA');
+                }
+              }}
+              className={`rounded-xl border-2 p-4 flex flex-col justify-between gap-4 transition-all outline-none focus-visible:ring-2 focus-visible:ring-[#315B4F] ${
+                !hasSelectedDate
+                  ? 'border-gray-200 bg-gray-50/70 opacity-60 cursor-not-allowed'
+                  : isWnaActive
+                    ? 'border-[#315B4F] bg-[#F6FAF8] shadow-xs cursor-pointer'
+                    : isWniActive
+                      ? 'border-gray-200 bg-gray-50/80 opacity-55 hover:opacity-80 cursor-pointer'
+                      : 'border-gray-200 bg-white hover:border-[#315B4F]/60 cursor-pointer'
               }`}
             >
-              <div className="space-y-1">
-                <div className="flex items-start justify-between gap-2">
-                  <div>
-                    <h3 className="text-sm font-bold text-gray-900">{l.wnaTitle}</h3>
-                    <p className="text-xs text-gray-500">{l.wnaSubtitle}</p>
+              <div className="space-y-2">
+                <div className="flex items-start gap-3">
+                  {/* Radio indicator */}
+                  <span
+                    className={`mt-0.5 w-5 h-5 rounded-full border-2 flex items-center justify-center shrink-0 transition-colors ${
+                      isWnaActive
+                        ? 'border-[#315B4F] bg-white'
+                        : 'border-gray-300 bg-white'
+                    }`}
+                  >
+                    {isWnaActive && <span className="w-2.5 h-2.5 rounded-full bg-[#315B4F]" />}
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <h3 className={`text-sm font-bold ${isWnaDisabled && isWniActive ? 'text-gray-500' : 'text-gray-900'}`}>
+                        {l.wnaTitle}
+                      </h3>
+                      {isWnaActive && (
+                        <span className="text-[11px] font-bold text-[#315B4F] shrink-0">Aktif</span>
+                      )}
+                    </div>
+                    <p className="text-xs text-gray-500 mt-0.5">{l.wnaSubtitle}</p>
                   </div>
                 </div>
-                <div className="pt-2">
+
+                <div className="pl-8 pt-1">
                   {pricing.wnaAvailable ? (
-                    <div className="flex items-baseline gap-1">
-                      <span className="text-base font-bold text-[#315B4F] tabular-nums">
-                        {formatIDR(pricing.wnaUnitPriceIDR)}
-                      </span>
-                      <span className="text-xs text-gray-500">/orang</span>
-                    </div>
+                    isWnaActive && wnaCount > 0 && pricing.wnaUnitPriceIDR > 0 ? (
+                      <div className="flex items-baseline gap-1">
+                        <span className="text-base font-bold text-[#315B4F] tabular-nums">
+                          {formatIDR(pricing.wnaUnitPriceIDR)}
+                        </span>
+                        <span className="text-xs text-gray-500">/orang</span>
+                      </div>
+                    ) : (
+                      <p className="text-xs font-medium text-[#315B4F]">
+                        Tarif WNA tersedia
+                      </p>
+                    )
                   ) : (
                     <p className="text-xs font-semibold text-amber-700">{l.priceUnavailable}</p>
                   )}
                 </div>
               </div>
 
-              <div className="space-y-3 pt-3 border-t border-gray-200/70">
+              <div
+                className={`space-y-3 pt-3 border-t border-gray-200/70 ${
+                  !isWnaActive ? 'pointer-events-none select-none' : ''
+                }`}
+                onClick={(e) => e.stopPropagation()}
+              >
                 <div className="flex items-center justify-between gap-2">
                   <button
                     type="button"
                     aria-label="Kurangi peserta WNA"
-                    disabled={wnaCount <= 0 || !hasSelectedDate}
+                    disabled={!isWnaActive || wnaCount <= 0 || !hasSelectedDate}
                     onClick={() => onChangeWnaCount(Math.max(0, wnaCount - 1))}
                     className="w-11 h-11 rounded-xl border border-gray-300 bg-white hover:bg-gray-50 disabled:opacity-35 disabled:cursor-not-allowed flex items-center justify-center text-gray-800 cursor-pointer transition-colors"
                   >
                     <Minus className="w-4 h-4" />
                   </button>
                   <span
-                    className="text-lg font-bold text-gray-900 tabular-nums min-w-[2.5rem] text-center"
+                    className={`text-lg font-bold tabular-nums min-w-[2.5rem] text-center ${
+                      isWnaActive ? 'text-gray-900' : 'text-gray-400'
+                    }`}
                     data-testid="wna-count-value"
                   >
-                    {wnaCount}
+                    {isWnaActive ? wnaCount : 0}
                   </span>
                   <button
                     type="button"
                     aria-label="Tambah peserta WNA"
                     disabled={!canIncrementWna}
-                    onClick={() => onChangeWnaCount(Math.min(wnaRemainingCapacity, wnaCount + 1))}
+                    onClick={() => {
+                      if (!isWnaActive) return;
+                      onChangeWniCount(0);
+                      onChangeWnaCount(Math.min(wnaRemainingCapacity, wnaCount + 1));
+                    }}
                     className="w-11 h-11 rounded-xl bg-[#315B4F] hover:bg-[#24453c] disabled:bg-gray-200 disabled:text-gray-400 disabled:cursor-not-allowed flex items-center justify-center text-white cursor-pointer transition-colors"
                   >
                     <Plus className="w-4 h-4" />
                   </button>
                 </div>
                 <div className="flex items-center justify-between text-xs">
-                  <span className="text-gray-500">Total WNA</span>
-                  <span className="font-bold text-gray-900 tabular-nums" data-testid="wna-subtotal-value">
-                    {wnaCount > 0 && pricing.wnaAvailable ? formatIDR(pricing.wnaSubtotalIDR) : formatIDR(0)}
+                  <span className="text-gray-500">
+                    {isWniActive ? 'Nonaktif — klik kartu untuk beralih' : 'Total WNA'}
+                  </span>
+                  <span className={`font-bold tabular-nums ${isWnaActive ? 'text-gray-900' : 'text-gray-400'}`} data-testid="wna-subtotal-value">
+                    {isWnaActive && wnaCount > 0 && pricing.wnaAvailable ? formatIDR(pricing.wnaSubtotalIDR) : formatIDR(0)}
                   </span>
                 </div>
               </div>
             </div>
           </div>
 
-          {/* Optional WNA Contact Channel Selection (only shown when WNA selected) */}
-          {wnaCount > 0 && pricing.wnaAvailable && (
+          {/* Optional WNA Contact Channel Selection (only shown when WNA active & selected) */}
+          {isWnaActive && wnaCount > 0 && pricing.wnaAvailable && (
             <div className="mt-4 pt-4 border-t border-gray-100 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
               <span className="text-xs font-medium text-gray-600">
                 Asal / kanal komunikasi peserta WNA:
@@ -681,55 +874,10 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
             </p>
           )}
         </div>
-
-        {/* PUBLIC TIERED PRICING PREVIEW (ONLY selling prices — NEVER HPP/margin) */}
-        {pricing.hasTieredPricing && pricing.tierPreview.length > 0 && (
-          <div className="bg-white rounded-2xl border border-[#E2E8E5] p-5 sm:p-6 shadow-xs">
-            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 mb-3">
-              <h3 className="text-sm sm:text-base font-bold text-gray-900">
-                {l.tierTableTitle}
-              </h3>
-              {pricing.matchedTierLabel && totalPax > 0 && (
-                <span className="text-xs font-semibold text-[#315B4F]">
-                  Tingkat aktif: {pricing.matchedTierLabel}
-                </span>
-              )}
-            </div>
-            <p className="text-xs text-gray-500 mb-3">{l.tierTableNote}</p>
-
-            <div className="overflow-x-auto -mx-2 px-2">
-              <table className="w-full text-xs sm:text-sm border-collapse min-w-[300px]">
-                <thead>
-                  <tr className="border-b border-gray-200 text-left text-gray-500">
-                    <th className="py-2 pr-3 font-semibold">Jumlah Peserta</th>
-                    <th className="py-2 px-3 font-semibold text-right">Harga WNI / pax</th>
-                    <th className="py-2 pl-3 font-semibold text-right">Harga WNA / pax</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-gray-100">
-                  {pricing.tierPreview.map((tier) => (
-                    <tr
-                      key={tier.label}
-                      className={tier.isActive ? 'bg-[#315B4F]/10 font-bold text-[#1A312A]' : 'text-gray-700'}
-                    >
-                      <td className="py-2.5 pr-3 whitespace-nowrap">{tier.label}</td>
-                      <td className="py-2.5 px-3 text-right tabular-nums whitespace-nowrap">
-                        {tier.wniPerPaxIDR > 0 ? formatIDR(tier.wniPerPaxIDR) : '—'}
-                      </td>
-                      <td className="py-2.5 pl-3 text-right tabular-nums whitespace-nowrap">
-                        {tier.wnaPerPaxIDR > 0 ? formatIDR(tier.wnaPerPaxIDR) : '—'}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        )}
       </div>
 
       {/* Right Column: LANGKAH 3 — RINGKASAN HARGA BOOKING (Sticky on Desktop) */}
-      <aside className="lg:col-span-5 xl:col-span-4 lg:sticky lg:top-24">
+      <aside id="booking-summary-card" className="scroll-mt-24 lg:col-span-5 xl:col-span-4 lg:sticky lg:top-24">
         <div className="bg-white rounded-2xl border border-[#E2E8E5] p-5 sm:p-6 shadow-sm space-y-4">
           <div className="pb-3 border-b border-gray-100">
             <h2 className="text-base sm:text-lg font-bold text-gray-900">
@@ -760,37 +908,48 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
             )}
 
             <div className="pt-2 border-t border-gray-100 space-y-2">
-              <div className="flex items-start justify-between gap-3">
-                <dt className="text-gray-600">
-                  WNI ({wniCount} pax)
-                  {wniCount > 0 && pricing.wniAvailable && (
-                    <span className="block text-[11px] text-gray-400 tabular-nums">
-                      {wniCount} × {formatIDR(pricing.wniUnitPriceIDR)}
-                    </span>
-                  )}
-                </dt>
-                <dd className="font-semibold text-gray-900 tabular-nums whitespace-nowrap">
-                  {wniCount > 0 && !pricing.wniAvailable
-                    ? l.priceUnavailable
-                    : formatIDR(pricing.wniSubtotalIDR)}
+              <div className="flex items-center justify-between gap-3">
+                <dt className="text-gray-500">Kategori Peserta</dt>
+                <dd className="font-semibold text-gray-900 text-right">
+                  {isWniActive ? 'WNI' : isWnaActive ? 'WNA' : 'Belum dipilih'}
                 </dd>
               </div>
 
-              <div className="flex items-start justify-between gap-3">
-                <dt className="text-gray-600">
-                  WNA ({wnaCount} pax)
-                  {wnaCount > 0 && pricing.wnaAvailable && (
-                    <span className="block text-[11px] text-gray-400 tabular-nums">
-                      {wnaCount} × {formatIDR(pricing.wnaUnitPriceIDR)}
-                    </span>
-                  )}
-                </dt>
-                <dd className="font-semibold text-gray-900 tabular-nums whitespace-nowrap">
-                  {wnaCount > 0 && !pricing.wnaAvailable
-                    ? l.priceUnavailable
-                    : formatIDR(pricing.wnaSubtotalIDR)}
-                </dd>
-              </div>
+              {isWniActive && (
+                <div className="flex items-start justify-between gap-3">
+                  <dt className="text-gray-600">
+                    WNI ({wniCount} pax)
+                    {wniCount > 0 && pricing.wniAvailable && pricing.wniUnitPriceIDR > 0 && (
+                      <span className="block text-[11px] text-gray-400 tabular-nums">
+                        {wniCount} × {formatIDR(pricing.wniUnitPriceIDR)}
+                      </span>
+                    )}
+                  </dt>
+                  <dd className="font-semibold text-gray-900 tabular-nums whitespace-nowrap">
+                    {wniCount > 0 && !pricing.wniAvailable
+                      ? l.priceUnavailable
+                      : formatIDR(pricing.wniSubtotalIDR)}
+                  </dd>
+                </div>
+              )}
+
+              {isWnaActive && (
+                <div className="flex items-start justify-between gap-3">
+                  <dt className="text-gray-600">
+                    WNA ({wnaCount} pax)
+                    {wnaCount > 0 && pricing.wnaAvailable && pricing.wnaUnitPriceIDR > 0 && (
+                      <span className="block text-[11px] text-gray-400 tabular-nums">
+                        {wnaCount} × {formatIDR(pricing.wnaUnitPriceIDR)}
+                      </span>
+                    )}
+                  </dt>
+                  <dd className="font-semibold text-gray-900 tabular-nums whitespace-nowrap">
+                    {wnaCount > 0 && !pricing.wnaAvailable
+                      ? l.priceUnavailable
+                      : formatIDR(pricing.wnaSubtotalIDR)}
+                  </dd>
+                </div>
+              )}
             </div>
 
             <div className="pt-2 border-t border-gray-100 flex items-center justify-between text-xs text-gray-500">
@@ -800,14 +959,16 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
 
             <div className="flex items-center justify-between text-xs text-gray-500">
               <span>Status Harga</span>
-              <span className={`font-semibold ${pricing.pricingPublished && !hasInvalidSelectedCategory ? 'text-[#315B4F]' : 'text-amber-700'}`}>
-                {!pricing.pricingPublished
-                  ? 'Belum dipublikasikan'
-                  : hasInvalidSelectedCategory
-                    ? 'Kategori belum tersedia'
-                    : pricing.hasTieredPricing && pricing.matchedTierLabel
-                      ? `Tarif aktif (${pricing.matchedTierLabel})`
-                      : 'Tersedia'}
+              <span className={`font-semibold ${pricing.pricingPublished && !hasInvalidSelectedCategory && !pricingError ? 'text-[#315B4F]' : 'text-amber-700'}`}>
+                {isPricingLoading
+                  ? 'Menghitung...'
+                  : pricingError
+                    ? 'Gagal memuat tarif'
+                    : !pricing.pricingPublished
+                      ? 'Belum dipublikasikan'
+                      : hasInvalidSelectedCategory
+                        ? 'Kategori belum tersedia'
+                        : 'Tersedia'}
               </span>
             </div>
           </dl>
@@ -815,9 +976,19 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
           <div className="pt-3 border-t border-gray-200 flex items-baseline justify-between gap-3">
             <span className="text-sm font-bold text-gray-900">{l.totalBookingLabel}</span>
             <span className="text-xl sm:text-2xl font-bold text-[#315B4F] tabular-nums" data-testid="total-booking-value">
-              {pricing.totalPriceIDR > 0 ? formatIDR(pricing.totalPriceIDR) : formatIDR(0)}
+              {isPricingLoading
+                ? 'Menghitung...'
+                : pricing.totalPriceIDR > 0
+                  ? formatIDR(pricing.totalPriceIDR)
+                  : formatIDR(0)}
             </span>
           </div>
+
+          {pricingError && (
+            <div className="rounded-xl bg-rose-50 border border-rose-200 p-3 text-xs text-rose-800">
+              {pricingError}
+            </div>
+          )}
 
           {!hasSelectedDate && (
             <p className="text-xs text-gray-500">{l.selectDateFirstPrompt}</p>
@@ -848,6 +1019,65 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
           </p>
         </div>
       </aside>
+
+      {/* In-app Confirmation Modal when switching WNI <-> WNA with existing count */}
+      {pendingSwitch && (
+        <div
+          className="fixed inset-0 z-[180] bg-black/50 backdrop-blur-xs flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="switch-category-modal-title"
+          onClick={() => setPendingSwitch(null)}
+        >
+          <div
+            className="w-full max-w-md bg-white rounded-2xl border border-[#E2E8E5] shadow-xl p-6 space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-start gap-3">
+                <div className="w-10 h-10 rounded-xl bg-amber-50 text-amber-700 flex items-center justify-center shrink-0">
+                  <AlertTriangle className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 id="switch-category-modal-title" className="text-base font-bold text-gray-900">
+                    Ganti Kategori Peserta?
+                  </h3>
+                  <p className="text-xs sm:text-sm text-gray-600 mt-1 leading-relaxed">
+                    Perubahan kategori dari <strong>{pendingSwitch.from}</strong> ke <strong>{pendingSwitch.to}</strong> akan menghapus jumlah peserta <strong>{pendingSwitch.from}</strong> ({pendingSwitch.previousCount} orang) menjadi 0.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                aria-label="Tutup dialog"
+                onClick={() => setPendingSwitch(null)}
+                className="w-8 h-8 rounded-lg hover:bg-gray-100 flex items-center justify-center text-gray-500 cursor-pointer shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex flex-col-reverse sm:flex-row justify-end gap-2.5 pt-2">
+              <button
+                type="button"
+                data-testid="cancel-switch-category"
+                onClick={() => setPendingSwitch(null)}
+                className="min-h-[42px] px-4 py-2 rounded-xl border border-gray-300 text-xs sm:text-sm font-semibold text-gray-700 hover:bg-gray-50 cursor-pointer"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                data-testid="confirm-switch-category"
+                onClick={() => applyCategorySwitch(pendingSwitch.to)}
+                className="min-h-[42px] px-4 py-2 rounded-xl bg-[#315B4F] hover:bg-[#24453c] text-white text-xs sm:text-sm font-bold cursor-pointer"
+              >
+                Ya, Ganti ke {pendingSwitch.to}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </section>
   );
 };

@@ -1,15 +1,15 @@
 import React, { useState, useEffect } from 'react';
 import { useApp } from '../AppContext';
 import { TOURS, FAQS } from '../data';
-import { Clock, Star, MapPin, Calendar, Users, Sparkles, HelpCircle, ChevronDown, Check, ArrowRight, ShieldCheck, Heart, Car } from 'lucide-react';
+import { Sparkles, HelpCircle, ChevronDown, ArrowRight, ShieldCheck } from 'lucide-react';
 import CheckoutModal from '../components/CheckoutModal';
 import TourDetailView from './TourDetailView';
 import Breadcrumbs from '../components/Breadcrumbs';
 import ServiceNavTabs from '../components/ServiceNavTabs';
 import TourFilterBar from '../components/TourFilterBar';
 import { matchesTourFilter } from '../utils/tourFilterUtils';
+import { calculateMixedPrivateTourPricing, idrToUSD } from '../utils/pricingUtils';
 import { motion, AnimatePresence } from 'motion/react';
-import ComingSoonPage from '../components/ComingSoonPage';
 
 export default function ToursView() {
   const { formatPrice, searchParams, setSearchParams, tours, setPage } = useApp();
@@ -183,12 +183,9 @@ export default function ToursView() {
             totalAvailableCount={tours.length}
           />
 
-          {/* Catalog grid */}
+          {/* Private Tour Catalog Cards */}
           {filteredTours.length === 0 ? (
             <div className="text-center py-20 px-4 bg-neutral-50 rounded-3xl border border-neutral-200/60 max-w-lg mx-auto space-y-4">
-              <div className="p-3 bg-amber-500/10 text-amber-600 rounded-full inline-block">
-                <svg xmlns="http://www.w3.org/2000/svg" width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="lucide lucide-search-x"><path d="m13.5 8.5-5 5"/><path d="m8.5 8.5 5 5"/><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
-              </div>
               <h3 className="text-lg font-bold text-neutral-800">Tidak Ada Paket Tour yang Cocok</h3>
               <p className="text-xs text-neutral-500 leading-relaxed max-w-sm mx-auto">
                 Maaf, tidak ada paket tour yang cocok dengan pilihan durasi dan kategori pengalaman ini. Silakan coba kombinasi lain atau klik tombol atur ulang di bawah ini.
@@ -204,128 +201,126 @@ export default function ToursView() {
               </button>
             </div>
           ) : (
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-8 justify-items-center max-w-7xl mx-auto">
-              {filteredTours.map((tour) => {
-                const isWishlisted = wishlist.includes(tour.id);
-                
-                let tourLocation = "📍 East Java";
-                if (tour.id === 'malang-city') {
-                  tourLocation = "📍 Malang, East Java";
-                }
+            <div className="space-y-6">
+              <div className="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-2 pb-4 border-b border-[#D5DDD9]">
+                <div>
+                  <h2 className="text-xl sm:text-2xl font-bold text-[#14201C] tracking-tight">
+                    Explore Our Private Tours
+                  </h2>
+                  <p className="text-sm text-[#4F5E59] mt-0.5">
+                    Pilih paket wisata untuk melihat detail itinerary dan menghitung harga resmi sesuai tanggal serta jumlah peserta.
+                  </p>
+                </div>
+                <span className="text-xs font-medium text-[#5B6B65] tabular-nums whitespace-nowrap shrink-0">
+                  {filteredTours.length} paket tersedia
+                </span>
+              </div>
 
-                return (
-                  <div
-                    key={tour.id}
-                    id={`tour-card-${tour.id}`}
-                    onClick={() => handleOpenTourDetail(tour.id)}
-                    className="bg-white rounded-[32px] overflow-hidden shadow-[0_12px_30px_rgba(0,0,0,0.03)] hover:shadow-[0_20px_50px_rgba(15,118,110,0.08)] hover:-translate-y-2 transition-all duration-500 group flex flex-col justify-between w-full max-w-[380px] border border-neutral-100/50 h-full cursor-pointer"
-                  >
-                    {/* Image Block: Fluid Aspect Ratio with Inner Padding */}
-                    <div className="relative aspect-[16/10] m-3 overflow-hidden rounded-[24px] shrink-0">
-                      <img
-                        src={tour.image}
-                        alt={tour.name}
-                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-700"
-                        loading="lazy"
-                        decoding="async"
-                        referrerPolicy="no-referrer"
-                      />
-                      {/* Dark gradient overlay for visual premium depth */}
-                      <div className="absolute inset-0 bg-gradient-to-t from-black/40 via-transparent to-black/10" />
-                      
-                      {/* Top Left: Standout Golden Amber Ribbon Badge */}
-                      <span className="absolute top-4 left-4 bg-gradient-to-r from-amber-400 via-amber-500 to-yellow-400 text-neutral-950 text-[10px] font-black px-3 py-1 rounded-full uppercase tracking-wider shadow-lg shadow-amber-500/35 border border-white/60 flex items-center gap-1.5 z-10">
-                        <Sparkles className="w-3 h-3 fill-neutral-950 text-neutral-950" />
-                        <span>{tour.id === 'bromo' ? 'BEST SELLER' : tour.id === 'ijen' ? 'TOP RATED' : 'POPULAR'}</span>
-                      </span>
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+                {filteredTours.map((tour) => {
+                  const sanitizedTour = tour.pricingConfig?.isPricingDraft
+                    ? { ...tour, pricingConfig: undefined }
+                    : tour;
+                  const wniRef = calculateMixedPrivateTourPricing(sanitizedTour, 1, 0, 1.0);
+                  const wnaRef = calculateMixedPrivateTourPricing(sanitizedTour, 0, 1, 1.0);
 
-                      {/* Top Right: Wishlist Icon */}
+                  const hasPublishedWni = wniRef.wniAvailable && wniRef.wniUnitPriceIDR > 0;
+                  const hasPublishedWna = wnaRef.wnaAvailable && wnaRef.wnaUnitPriceIDR > 0;
+                  const hasValidPrice = hasPublishedWni || hasPublishedWna;
+                  const startingIDR = hasPublishedWni ? wniRef.wniUnitPriceIDR : (hasPublishedWna ? wnaRef.wnaUnitPriceIDR : 0);
+                  const startingUSD = hasValidPrice ? idrToUSD(startingIDR) : 0;
+                  const durationText = tour.duration ? tour.duration.split('(')[0].trim() : '';
+                  const categoryText = tour.category || 'Private Tour';
+                  const coverImage =
+                    tour.image ||
+                    (Array.isArray(tour.gallery) ? tour.gallery.find((u: string) => typeof u === 'string' && u.trim()) : '') ||
+                    (Array.isArray(tour.images) ? tour.images.find((u: string) => typeof u === 'string' && u.trim()) : '') ||
+                    '';
+
+                  return (
+                    <article
+                      key={tour.id}
+                      id={`tour-card-${tour.id}`}
+                      className="bg-white rounded-2xl border border-[#DCE4E0] overflow-hidden shadow-xs hover:shadow-md transition-all flex flex-col group"
+                    >
+                      {/* Destination Photo */}
                       <button
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          toggleWishlist(tour.id);
-                        }}
-                        className="absolute top-4 right-4 bg-white/80 backdrop-blur-md p-2.5 rounded-full shadow-sm hover:bg-white text-slate-400 hover:text-red-500 hover:scale-110 active:scale-95 transition-all cursor-pointer z-10"
-                        aria-label="Add to wishlist"
+                        type="button"
+                        onClick={() => handleOpenTourDetail(tour.id)}
+                        className="relative aspect-[16/10] w-full bg-[#EFF3F1] overflow-hidden cursor-pointer block text-left"
+                        aria-label={tour.name}
                       >
-                        <Heart 
-                          className={`h-4 w-4 transition-all ${
-                            isWishlisted 
-                              ? 'fill-red-500 text-red-500 scale-110' 
-                              : 'text-[#111827]'
-                          }`} 
-                        />
+                        {coverImage && (
+                          <img
+                            src={coverImage}
+                            alt={tour.name}
+                            referrerPolicy="no-referrer"
+                            className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
+                          />
+                        )}
                       </button>
-                    </div>
 
-                    {/* Below Image Content Area */}
-                    <div className="px-6 pb-6 pt-3 flex-grow flex flex-col justify-between space-y-4">
-                      <div className="space-y-2.5">
-                        {/* Rating & Review row */}
-                        <div className="flex items-center gap-1">
-                          <div className="flex gap-0.5">
-                            {[...Array(5)].map((_, i) => (
-                              <Star key={i} className="h-3 w-3.5 fill-[#F59E0B] text-[#F59E0B]" />
-                            ))}
-                          </div>
-                          <span className="text-xs font-bold text-[#111827] ml-1">4.9</span>
-                          <span className="text-xs text-[#6B7280]">({tour.reviewCount || 128} Reviews)</span>
+                      {/* Card Content */}
+                      <div className="p-5 flex-1 flex flex-col justify-between gap-4">
+                        <div className="space-y-1.5">
+                          <p className="text-xs font-medium text-[#5B6B65] flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                            <span className="text-[#315B4F] font-semibold">{categoryText}</span>
+                            {durationText && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span>{durationText}</span>
+                              </>
+                            )}
+                          </p>
+                          <h3
+                            onClick={() => handleOpenTourDetail(tour.id)}
+                            className="text-base sm:text-lg font-bold text-[#14201C] leading-snug hover:text-[#315B4F] transition-colors cursor-pointer line-clamp-2"
+                          >
+                            {tour.name}
+                          </h3>
                         </div>
 
-                        {/* Tour Title */}
-                        <h3 className="font-bold text-sm sm:text-base text-[#111827] leading-tight group-hover:text-[#0F766E] transition-colors line-clamp-1">
-                          {tour.id === 'bromo' ? 'Mount Bromo Sunrise Tour' : tour.name}
-                        </h3>
-
-                        {/* Location */}
-                        <div className="text-xs text-[#6B7280] font-semibold flex items-center gap-1">
-                          <span>{tourLocation}</span>
-                        </div>
-
-                        {/* Small Information Row */}
-                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 pt-1 text-[11px] text-[#6B7280] font-bold border-t border-neutral-100 mt-2">
-                          <span className="flex items-center gap-1">
-                            <Clock className="h-3.5 w-3.5 text-[#0F766E]" />
-                            <span>{(tour.duration ? tour.duration.split('(')[0].trim() : '')}</span>
-                          </span>
-                          <span className="flex items-center gap-1">
-                            <Users className="h-3.5 w-3.5 text-[#0F766E]" />
-                            <span>Private Tour</span>
-                          </span>
-                          <span className="flex items-center gap-1">
-                            <Car className="h-3.5 w-3.5 text-[#0F766E]" />
-                            <span>Pickup Included</span>
-                          </span>
-                        </div>
-                      </div>
-
-                      {/* Pricing and Call To Action */}
-                      <div className="pt-3 border-t border-neutral-100 flex items-center justify-between gap-2 mt-auto">
-                        <div className="flex flex-col">
-                          <span className="text-[9px] uppercase tracking-wider text-[#6B7280] font-extrabold">Starting from</span>
-                          <div className="flex items-baseline gap-0.5">
-                            <span className="text-lg font-black text-[#111827]">
-                              {formatPrice(tour.startingPrice, tour.startingPriceIDR)}
+                        <div className="pt-3 border-t border-[#EDF1EF] space-y-3">
+                          <div>
+                            <span className="block text-xs text-[#5B6B65]">
+                              {hasValidPrice ? 'Starting From' : 'Pricing'}
                             </span>
-                            <span className="text-[10px] text-[#6B7280] font-bold">/ person</span>
+                            {hasValidPrice ? (
+                              <div className="flex items-baseline gap-1.5 flex-wrap mt-0.5">
+                                <span className="text-lg sm:text-xl font-bold text-[#14201C] tabular-nums leading-tight">
+                                  {formatPrice(startingUSD, startingIDR)}
+                                </span>
+                                <span className="text-xs text-[#5B6B65]">/ pax</span>
+                              </div>
+                            ) : (
+                              <span className="block text-sm font-semibold text-[#64746E] mt-0.5">
+                                Price on Request
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="grid grid-cols-2 gap-2.5">
+                            <button
+                              type="button"
+                              onClick={() => handleOpenTourDetail(tour.id)}
+                              className="min-h-[44px] px-3 py-2.5 rounded-xl border border-[#CBD6D0] text-[#1E332C] hover:bg-[#EFF4F1] text-xs sm:text-sm font-semibold whitespace-nowrap transition-colors cursor-pointer"
+                            >
+                              View Details
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleOpenTourDetail(tour.id)}
+                              className="min-h-[44px] px-3 py-2.5 rounded-xl bg-[#315B4F] hover:bg-[#26483E] text-white text-xs sm:text-sm font-semibold whitespace-nowrap transition-colors cursor-pointer"
+                            >
+                              Book Now
+                            </button>
                           </div>
                         </div>
-
-                        <button
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleOpenTourDetail(tour.id);
-                          }}
-                          className="bg-[#0F766E] hover:bg-[#0D645E] text-white font-bold px-4 py-2.5 rounded-xl text-xs flex items-center gap-1.5 shadow-md shadow-[#0F766E]/10 transition-all hover:scale-[1.02] cursor-pointer"
-                        >
-                          <span>Detail Tour</span>
-                          <ArrowRight className="h-3.5 w-3.5" />
-                        </button>
                       </div>
-                    </div>
-                  </div>
-                );
-              })}
+                    </article>
+                  );
+                })}
+              </div>
             </div>
           )}
 

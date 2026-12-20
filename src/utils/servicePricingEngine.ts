@@ -23,6 +23,8 @@ export type ParticipantCategory = 'all' | 'WNI' | 'WNA';
 
 export type MarginType = 'percentage' | 'fixed_per_booking' | 'fixed_per_person';
 
+export type MarginCalculationBasis = 'markup_on_cost' | 'gross_margin_on_selling_price';
+
 export interface CostComponent {
   id: string;
   name: string;
@@ -52,6 +54,7 @@ export interface ServicePricingConfig {
   // Automatic Pricing
   costComponents: CostComponent[];
   marginType: MarginType;
+  marginCalculationBasis?: MarginCalculationBasis; // Default 'markup_on_cost' for backward compatibility
   marginValue: number; // e.g. 30 for 30%
   roundingStep?: number; // 0 (exact), 1000, 5000, 10000
   // Tiered Pricing
@@ -65,23 +68,25 @@ export interface ServicePricingConfig {
 
 /**
  * Sanitized public pricing projection sent to unauthenticated customer browsers.
- * NEVER includes internal cost components, supplier costs, or profit margins.
+ * NEVER includes internal cost components, supplier costs, profit margins,
+ * rounding configuration, pricing method, tier tables, or 1-100 pax price tables.
  */
 export interface PublicServicePricing {
-  method: PricingMethod;
+  method?: PricingMethod;
   supportsWNA: boolean;
   maxPax: number;
   manualPriceWNI?: number;
   manualPriceWNA?: number;
   manualPriceType?: 'per_person' | 'per_group';
   tiers?: TieredPriceRule[];
-  // Precomputed public selling prices per pax (1..maxPax) for automatic pricing
-  // Key = pax count, Value = { wniTotal, wnaTotal, wniPerPax, wnaPerPax }
+  roundingStep?: number;
   paxPriceTable?: Record<number, {
     wniTotal: number;
     wnaTotal: number;
     wniPerPax: number;
     wnaPerPax: number;
+    wniRawTotal?: number;
+    wnaRawTotal?: number;
   }>;
   referencePriceWNI: number;
   referencePriceWNA: number;
@@ -109,6 +114,10 @@ export interface PricingCalculationResult {
   totalModalIDR: number;
   profitIDR: number;
   profitPercentageActual: number;
+  markupPercentageActual?: number;
+  grossMarginPercentageActual?: number;
+  marginCalculationBasis?: MarginCalculationBasis;
+  roundingAdjustmentIDR?: number;
   totalSellingIDR: number;
   pricePerPersonIDR: number;
   vehicleUnitsSummary: string;
@@ -264,8 +273,12 @@ export function validatePricingConfig(config: ServicePricingConfig): PricingVali
     if (isNaN(mv) || mv < 0) {
       errors.push('Nilai keuntungan tidak boleh bernilai negatif.');
     }
-    if (config.marginType === 'percentage' && mv > 1000) {
-      errors.push('Persentase keuntungan maksimal 1000%.');
+    if (config.marginType === 'percentage') {
+      if (config.marginCalculationBasis === 'gross_margin_on_selling_price' && mv >= 100) {
+        errors.push('Target gross margin terhadap harga jual harus kurang dari 100%.');
+      } else if (mv > 1000) {
+        errors.push('Persentase keuntungan maksimal 1000%.');
+      }
     }
   }
 
@@ -419,6 +432,12 @@ export function calculateServicePricing(
   let pricePerPersonIDR = 0;
   let matchedTier: TieredPriceRule | null = null;
 
+  let rawSellingUnrounded = 0;
+  const effectiveBasis: MarginCalculationBasis =
+    config.marginCalculationBasis === 'gross_margin_on_selling_price'
+      ? 'gross_margin_on_selling_price'
+      : 'markup_on_cost';
+
   if (config.method === 'automatic') {
     const modal = costRes.totalModalIDR;
     const mv = Math.max(0, Number(config.marginValue) || 0);
@@ -427,11 +446,15 @@ export function calculateServicePricing(
       rawSelling = modal + mv;
     } else if (config.marginType === 'fixed_per_person') {
       rawSelling = modal + (mv * safePax);
+    } else if (effectiveBasis === 'gross_margin_on_selling_price') {
+      const marginRate = Math.min(0.9999, mv / 100);
+      rawSelling = modal / (1 - marginRate);
     } else {
-      // percentage
+      // Legacy default: markup on cost
       rawSelling = modal + (modal * (mv / 100));
     }
     rawSelling = rawSelling * mult;
+    rawSellingUnrounded = rawSelling;
     const hasWnaSpecific = (config.costComponents || []).some(c => {
       const cat = String(c.participantCategory || 'all').trim().toUpperCase();
       return cat === 'WNA' && Number(c.amount) > 0;
@@ -439,9 +462,11 @@ export function calculateServicePricing(
     if (nationality === 'WNA' && config.supportsWNA === false) {
       totalSellingIDR = 0;
       pricePerPersonIDR = 0;
+      rawSellingUnrounded = 0;
     } else if (costRes.totalModalIDR <= 0 && !hasWnaSpecific && (config.costComponents || []).length === 0) {
       totalSellingIDR = 0;
       pricePerPersonIDR = 0;
+      rawSellingUnrounded = 0;
     } else {
       totalSellingIDR = applyRounding(rawSelling, config.roundingStep);
       pricePerPersonIDR = Math.round(totalSellingIDR / safePax);
@@ -491,9 +516,20 @@ export function calculateServicePricing(
   }
 
   const profitIDR = totalSellingIDR - costRes.totalModalIDR;
-  const profitPercentageActual = costRes.totalModalIDR > 0
-    ? Number(((profitIDR / costRes.totalModalIDR) * 100).toFixed(1))
+  const markupPercentageActual = costRes.totalModalIDR > 0
+    ? Number(((profitIDR / costRes.totalModalIDR) * 100).toFixed(2))
     : (totalSellingIDR > 0 ? 100 : 0);
+  const grossMarginPercentageActual = totalSellingIDR > 0
+    ? Number(((profitIDR / totalSellingIDR) * 100).toFixed(2))
+    : 0;
+  const profitPercentageActual =
+    effectiveBasis === 'gross_margin_on_selling_price'
+      ? grossMarginPercentageActual
+      : Number(markupPercentageActual.toFixed(1));
+  const roundingAdjustmentIDR =
+    config.method === 'automatic' && rawSellingUnrounded > 0
+      ? totalSellingIDR - Math.round(rawSellingUnrounded)
+      : 0;
 
   return {
     pax: safePax,
@@ -502,12 +538,191 @@ export function calculateServicePricing(
     totalModalIDR: costRes.totalModalIDR,
     profitIDR,
     profitPercentageActual,
+    markupPercentageActual,
+    grossMarginPercentageActual,
+    marginCalculationBasis: effectiveBasis,
+    roundingAdjustmentIDR,
     totalSellingIDR,
     pricePerPersonIDR,
     vehicleUnitsSummary: costRes.vehicleUnitsSummary,
     totalVehicleUnits: costRes.totalVehicleUnits,
     matchedTier,
     componentBreakdown: costRes.breakdown
+  };
+}
+
+/**
+ * Authoritative mixed WNI + WNA pricing calculation for automatic cost-based configs.
+ * Shared components (Jeep capacity, Shuttle, Toll) are evaluated ONCE using `totalPax = wniCount + wnaCount`,
+ * and allocated proportionally by headcount. WNI/WNA-specific tickets & fees apply strictly to their category.
+ */
+function computeRawAutomaticSelling(
+  modal: number,
+  paxForFixedPerPerson: number,
+  config: ServicePricingConfig,
+  mult: number
+): number {
+  const mv = Math.max(0, Number(config.marginValue) || 0);
+  const basis: MarginCalculationBasis =
+    config.marginCalculationBasis === 'gross_margin_on_selling_price'
+      ? 'gross_margin_on_selling_price'
+      : 'markup_on_cost';
+  let raw = modal;
+  if (config.marginType === 'fixed_per_booking') {
+    raw = modal + mv;
+  } else if (config.marginType === 'fixed_per_person') {
+    raw = modal + (mv * paxForFixedPerPerson);
+  } else if (basis === 'gross_margin_on_selling_price') {
+    const rate = Math.min(0.9999, mv / 100);
+    raw = modal / (1 - rate);
+  } else {
+    raw = modal + (modal * (mv / 100));
+  }
+  return raw * mult;
+}
+
+export interface MixedGroupServicePricingResult {
+  wniCount: number;
+  wnaCount: number;
+  totalPax: number;
+  sharedModalIDR: number;
+  wniSpecificModalIDR: number;
+  wnaSpecificModalIDR: number;
+  wniAllocatedModalIDR: number;
+  wnaAllocatedModalIDR: number;
+  totalModalIDR: number;
+  rawTotalSellingIDR: number;
+  roundingAdjustmentIDR: number;
+  wniSubtotalIDR: number;
+  wnaSubtotalIDR: number;
+  wniUnitPriceIDR: number;
+  wnaUnitPriceIDR: number;
+  totalSellingIDR: number;
+  profitIDR: number;
+  grossMarginPercentageActual: number;
+  markupPercentageActual: number;
+  marginCalculationBasis: MarginCalculationBasis;
+  vehicleUnitsSummary: string;
+  totalVehicleUnits: number;
+  componentBreakdown: ComponentBreakdownItem[];
+}
+
+export function calculateMixedGroupServicePricing(
+  config: ServicePricingConfig,
+  wniCountInput: number,
+  wnaCountInput: number,
+  surchargeMultiplier: number = 1.0
+): MixedGroupServicePricingResult {
+  const wniCount = Math.max(0, Math.floor(Number(wniCountInput) || 0));
+  const wnaCount = Math.max(0, Math.floor(Number(wnaCountInput) || 0));
+  const totalPax = wniCount + wnaCount;
+  const mult = Math.max(1.0, Number(surchargeMultiplier) || 1.0);
+  const basis: MarginCalculationBasis =
+    config.marginCalculationBasis === 'gross_margin_on_selling_price'
+      ? 'gross_margin_on_selling_price'
+      : 'markup_on_cost';
+
+  if (totalPax === 0) {
+    return {
+      wniCount: 0,
+      wnaCount: 0,
+      totalPax: 0,
+      sharedModalIDR: 0,
+      wniSpecificModalIDR: 0,
+      wnaSpecificModalIDR: 0,
+      wniAllocatedModalIDR: 0,
+      wnaAllocatedModalIDR: 0,
+      totalModalIDR: 0,
+      rawTotalSellingIDR: 0,
+      roundingAdjustmentIDR: 0,
+      wniSubtotalIDR: 0,
+      wnaSubtotalIDR: 0,
+      wniUnitPriceIDR: 0,
+      wnaUnitPriceIDR: 0,
+      totalSellingIDR: 0,
+      profitIDR: 0,
+      grossMarginPercentageActual: 0,
+      markupPercentageActual: 0,
+      marginCalculationBasis: basis,
+      vehicleUnitsSummary: '-',
+      totalVehicleUnits: 0,
+      componentBreakdown: []
+    };
+  }
+
+  const allComponents = config.costComponents || [];
+  const sharedComponents = allComponents.filter((c) => {
+    const cat = String(c.participantCategory || 'all').trim().toUpperCase();
+    return cat !== 'WNI' && cat !== 'WNA';
+  });
+  const wniComponents = allComponents.filter((c) => String(c.participantCategory || '').trim().toUpperCase() === 'WNI');
+  const wnaComponents = allComponents.filter((c) => String(c.participantCategory || '').trim().toUpperCase() === 'WNA');
+
+  const sharedRes = calculateCostBreakdown(sharedComponents, totalPax, 'WNI');
+  const wniRes = wniCount > 0 ? calculateCostBreakdown(wniComponents, wniCount, 'WNI') : { totalModalIDR: 0, breakdown: [], totalVehicleUnits: 0, vehicleUnitsSummary: '-' };
+  const wnaRes = wnaCount > 0 ? calculateCostBreakdown(wnaComponents, wnaCount, 'WNA') : { totalModalIDR: 0, breakdown: [], totalVehicleUnits: 0, vehicleUnitsSummary: '-' };
+
+  const sharedModalIDR = sharedRes.totalModalIDR;
+  const wniSpecificModalIDR = wniRes.totalModalIDR;
+  const wnaSpecificModalIDR = wnaRes.totalModalIDR;
+  const totalModalIDR = sharedModalIDR + wniSpecificModalIDR + wnaSpecificModalIDR;
+
+  const wniAllocatedModalIDR = (sharedModalIDR * (wniCount / totalPax)) + wniSpecificModalIDR;
+  const wnaAllocatedModalIDR = (sharedModalIDR * (wnaCount / totalPax)) + wnaSpecificModalIDR;
+
+  const rawTotalSellingIDR = computeRawAutomaticSelling(totalModalIDR, totalPax, config, mult);
+  const totalSellingIDR = applyRounding(rawTotalSellingIDR, config.roundingStep);
+  const roundingAdjustmentIDR = totalSellingIDR - Math.round(rawTotalSellingIDR);
+
+  let wniSubtotalIDR = 0;
+  let wnaSubtotalIDR = 0;
+  if (wniCount > 0 && wnaCount === 0) {
+    wniSubtotalIDR = totalSellingIDR;
+  } else if (wnaCount > 0 && wniCount === 0) {
+    wnaSubtotalIDR = totalSellingIDR;
+  } else {
+    const rawWniPart = computeRawAutomaticSelling(wniAllocatedModalIDR, wniCount, config, mult);
+    const rawWnaPart = computeRawAutomaticSelling(wnaAllocatedModalIDR, wnaCount, config, mult);
+    const denom = rawWniPart + rawWnaPart;
+    wniSubtotalIDR = denom > 0 ? Math.round((totalSellingIDR * rawWniPart) / denom) : Math.round(totalSellingIDR / 2);
+    wnaSubtotalIDR = totalSellingIDR - wniSubtotalIDR;
+  }
+
+  const wniUnitPriceIDR = wniCount > 0 ? Math.round(wniSubtotalIDR / wniCount) : 0;
+  const wnaUnitPriceIDR = wnaCount > 0 ? Math.round(wnaSubtotalIDR / wnaCount) : 0;
+
+  const profitIDR = totalSellingIDR - totalModalIDR;
+  const grossMarginPercentageActual = totalSellingIDR > 0
+    ? Number(((profitIDR / totalSellingIDR) * 100).toFixed(2))
+    : 0;
+  const markupPercentageActual = totalModalIDR > 0
+    ? Number(((profitIDR / totalModalIDR) * 100).toFixed(2))
+    : 0;
+
+  return {
+    wniCount,
+    wnaCount,
+    totalPax,
+    sharedModalIDR,
+    wniSpecificModalIDR,
+    wnaSpecificModalIDR,
+    wniAllocatedModalIDR: Math.round(wniAllocatedModalIDR),
+    wnaAllocatedModalIDR: Math.round(wnaAllocatedModalIDR),
+    totalModalIDR,
+    rawTotalSellingIDR,
+    roundingAdjustmentIDR,
+    wniSubtotalIDR,
+    wnaSubtotalIDR,
+    wniUnitPriceIDR,
+    wnaUnitPriceIDR,
+    totalSellingIDR,
+    profitIDR,
+    grossMarginPercentageActual,
+    markupPercentageActual,
+    marginCalculationBasis: basis,
+    vehicleUnitsSummary: sharedRes.vehicleUnitsSummary,
+    totalVehicleUnits: sharedRes.totalVehicleUnits,
+    componentBreakdown: [...sharedRes.breakdown, ...wniRes.breakdown, ...wnaRes.breakdown]
   };
 }
 
@@ -524,28 +739,26 @@ export function generatePricingSimulation(
 }
 
 /**
- * Builds a sanitized public pricing payload for customer browsers.
- * Strips internal cost components & profit margins completely!
+ * Builds a minimal sanitized public pricing payload for customer browsers.
+ * Strips internal cost components, profit margins, rounding steps, pricing method,
+ * tier tables, and 1..maxPax simulation tables completely.
+ * Exact transaction totals for selected date & participant counts are computed
+ * server-side via POST /api/pricing/calculate.
  */
 export function buildPublicServicePricing(config?: ServicePricingConfig | null): PublicServicePricing | undefined {
   if (!config || !config.method || config.isPricingDraft === true) return undefined;
   const maxPax = Math.min(200, Math.max(10, Number(config.maxPax) || 100));
 
-  const calcWNI1 = calculateServicePricing(config, 1, 'WNI', 1.0);
-  const calcWNA1 = config.supportsWNA === false
-    ? { pricePerPersonIDR: 0, totalSellingIDR: 0 }
-    : calculateServicePricing(config, 1, 'WNA', 1.0);
-
   if (config.method === 'manual') {
     const manualWNI = Math.max(0, Number(config.manualPriceWNI) || 0);
     const manualWNA = config.supportsWNA === false ? 0 : Math.max(0, Number(config.manualPriceWNA) || 0);
+    const calcWNI1 = calculateServicePricing(config, 1, 'WNI', 1.0);
+    const calcWNA1 = config.supportsWNA === false
+      ? { pricePerPersonIDR: 0 }
+      : calculateServicePricing(config, 1, 'WNA', 1.0);
     return {
-      method: 'manual',
       supportsWNA: config.supportsWNA !== false && manualWNA > 0,
       maxPax,
-      manualPriceWNI: manualWNI,
-      manualPriceWNA: manualWNA,
-      manualPriceType: config.manualPriceType || 'per_person',
       referencePriceWNI: manualWNI > 0 ? calcWNI1.pricePerPersonIDR : 0,
       referencePriceWNA: manualWNA > 0 ? calcWNA1.pricePerPersonIDR : 0,
       hasWNIPrice: manualWNI > 0,
@@ -569,10 +782,8 @@ export function buildPublicServicePricing(config?: ServicePricingConfig | null):
     const hasWNIPrice = isFinite(minWNI);
     const hasWNAPrice = isFinite(minWNA);
     return {
-      method: 'tiered',
       supportsWNA: config.supportsWNA !== false && hasWNAPrice,
       maxPax,
-      tiers: sortedTiers,
       referencePriceWNI: hasWNIPrice ? minWNI : 0,
       referencePriceWNA: hasWNAPrice ? minWNA : 0,
       hasWNIPrice,
@@ -581,36 +792,102 @@ export function buildPublicServicePricing(config?: ServicePricingConfig | null):
     };
   }
 
-  // Automatic pricing: precompute exact public selling prices for 1..maxPax
-  // Customers get 0ms reactive price updates without ever seeing modal or margin!
-  const paxPriceTable: Record<number, { wniTotal: number; wnaTotal: number; wniPerPax: number; wnaPerPax: number }> = {};
-  let anyWNI = false;
-  let anyWNA = false;
+  // Automatic pricing: compute lowest valid selling price per person across 1..maxPax.
+  // Expose ONLY availability flags and the lowest valid "Starting From" selling price.
+  // Never transmit paxPriceTable, tiers, cost components, margins, or rounding steps.
+  let minWNI = Infinity;
+  let minWNA = Infinity;
   for (let p = 1; p <= maxPax; p++) {
     const wni = calculateServicePricing(config, p, 'WNI', 1.0);
-    const wna = config.supportsWNA === false
-      ? { totalSellingIDR: 0, pricePerPersonIDR: 0 }
-      : calculateServicePricing(config, p, 'WNA', 1.0);
-    if (wni.totalSellingIDR > 0) anyWNI = true;
-    if (wna.totalSellingIDR > 0) anyWNA = true;
-    paxPriceTable[p] = {
-      wniTotal: wni.totalSellingIDR,
-      wnaTotal: wna.totalSellingIDR,
-      wniPerPax: wni.pricePerPersonIDR,
-      wnaPerPax: wna.pricePerPersonIDR
-    };
+    if (wni.totalSellingIDR > 0 && wni.pricePerPersonIDR > 0) {
+      minWNI = Math.min(minWNI, wni.pricePerPersonIDR);
+    }
+    if (config.supportsWNA !== false) {
+      const wna = calculateServicePricing(config, p, 'WNA', 1.0);
+      if (wna.totalSellingIDR > 0 && wna.pricePerPersonIDR > 0) {
+        minWNA = Math.min(minWNA, wna.pricePerPersonIDR);
+      }
+    }
+  }
+  const hasWNIPrice = isFinite(minWNI);
+  const hasWNAPrice = config.supportsWNA !== false && isFinite(minWNA);
+
+  return {
+    supportsWNA: hasWNAPrice,
+    maxPax,
+    referencePriceWNI: hasWNIPrice ? minWNI : 0,
+    referencePriceWNA: hasWNAPrice ? minWNA : 0,
+    hasWNIPrice,
+    hasWNAPrice,
+    isPublished: true
+  };
+}
+
+/**
+ * Computes mixed WNI + WNA public selling totals directly from sanitized `PublicServicePricing`
+ * (zero modal or margin fields). Matches `calculateMixedGroupServicePricing` to the exact Rupiah.
+ */
+export function calculateMixedFromPublicPricing(
+  publicPricing: PublicServicePricing,
+  wniCountInput: number,
+  wnaCountInput: number,
+  surchargeMultiplier: number = 1.0
+): {
+  wniSubtotalIDR: number;
+  wnaSubtotalIDR: number;
+  wniUnitPriceIDR: number;
+  wnaUnitPriceIDR: number;
+  totalPriceIDR: number;
+  roundingAdjustmentIDR: number;
+} | null {
+  if (publicPricing.method !== 'automatic' || !publicPricing.paxPriceTable) return null;
+  const wniCount = Math.max(0, Math.floor(Number(wniCountInput) || 0));
+  const wnaCount = Math.max(0, Math.floor(Number(wnaCountInput) || 0));
+  const totalPax = wniCount + wnaCount;
+  if (totalPax === 0) {
+    return { wniSubtotalIDR: 0, wnaSubtotalIDR: 0, wniUnitPriceIDR: 0, wnaUnitPriceIDR: 0, totalPriceIDR: 0, roundingAdjustmentIDR: 0 };
+  }
+  const maxKey = publicPricing.maxPax || 100;
+  const entry = publicPricing.paxPriceTable[Math.min(totalPax, maxKey)];
+  if (!entry) return null;
+  const mult = Math.max(1.0, Number(surchargeMultiplier) || 1.0);
+  const scale = totalPax > maxKey ? totalPax / maxKey : 1;
+
+  const wniRawFull = (entry.wniRawTotal && entry.wniRawTotal > 0 ? entry.wniRawTotal : entry.wniTotal) * scale * mult;
+  const wnaRawFull = publicPricing.supportsWNA === false
+    ? 0
+    : (entry.wnaRawTotal && entry.wnaRawTotal > 0 ? entry.wnaRawTotal : entry.wnaTotal) * scale * mult;
+
+  if ((wniCount > 0 && wniRawFull <= 0) || (wnaCount > 0 && wnaRawFull <= 0)) {
+    return null;
+  }
+
+  const wniShareRaw = (wniCount / totalPax) * wniRawFull;
+  const wnaShareRaw = (wnaCount / totalPax) * wnaRawFull;
+  const rawTotal = wniShareRaw + wnaShareRaw;
+
+  const step = Number(publicPricing.roundingStep) || 0;
+  const totalPriceIDR = step > 1 ? Math.ceil(rawTotal / step) * step : Math.round(rawTotal);
+  const roundingAdjustmentIDR = totalPriceIDR - Math.round(rawTotal);
+
+  let wniSubtotalIDR = 0;
+  let wnaSubtotalIDR = 0;
+  if (wniCount > 0 && wnaCount === 0) {
+    wniSubtotalIDR = totalPriceIDR;
+  } else if (wnaCount > 0 && wniCount === 0) {
+    wnaSubtotalIDR = totalPriceIDR;
+  } else {
+    wniSubtotalIDR = rawTotal > 0 ? Math.round((totalPriceIDR * wniShareRaw) / rawTotal) : Math.round(totalPriceIDR / 2);
+    wnaSubtotalIDR = totalPriceIDR - wniSubtotalIDR;
   }
 
   return {
-    method: 'automatic',
-    supportsWNA: config.supportsWNA !== false && anyWNA,
-    maxPax,
-    paxPriceTable,
-    referencePriceWNI: paxPriceTable[1]?.wniPerPax || 0,
-    referencePriceWNA: paxPriceTable[1]?.wnaPerPax || 0,
-    hasWNIPrice: anyWNI,
-    hasWNAPrice: anyWNA,
-    isPublished: true
+    wniSubtotalIDR,
+    wnaSubtotalIDR,
+    wniUnitPriceIDR: wniCount > 0 ? Math.round(wniSubtotalIDR / wniCount) : 0,
+    wnaUnitPriceIDR: wnaCount > 0 ? Math.round(wnaSubtotalIDR / wnaCount) : 0,
+    totalPriceIDR,
+    roundingAdjustmentIDR
   };
 }
 
@@ -672,6 +949,22 @@ export function calculateFromPublicPricing(
       const totalPriceIDR = unitPriceIDR * safePax;
       return { unitPriceIDR, totalPriceIDR, matchedTier: matched };
     }
+  }
+
+  if (!publicPricing.method && !publicPricing.paxPriceTable && !publicPricing.tiers) {
+    // Stripped public projection: return only the 1-pax reference price for catalog display.
+    // Exact multi-pax/date prices must come from POST /api/pricing/calculate.
+    if (nat === 'WNA' && publicPricing.supportsWNA === false) {
+      return { unitPriceIDR: 0, totalPriceIDR: 0 };
+    }
+    const refRate = nat === 'WNA'
+      ? Number(publicPricing.referencePriceWNA || 0)
+      : Number(publicPricing.referencePriceWNI || 0);
+    if (refRate <= 0) return { unitPriceIDR: 0, totalPriceIDR: 0 };
+    if (safePax === 1 && mult === 1.0) {
+      return { unitPriceIDR: refRate, totalPriceIDR: refRate };
+    }
+    return { unitPriceIDR: 0, totalPriceIDR: 0 };
   }
 
   // Manual — strictly separate WNI and WNA (never fall back WNA -> WNI)

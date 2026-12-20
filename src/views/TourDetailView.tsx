@@ -27,7 +27,12 @@ import { Trip, Booking } from '../sharetour/types';
 import CustomerReviewsSection from '../components/CustomerReviewsSection';
 import Breadcrumbs from '../components/Breadcrumbs';
 import { trackTourDetailView, trackBookNowClick } from '../lib/analytics';
-import { calculateMixedPrivateTourPricing, idrToUSD } from '../utils/pricingUtils';
+import {
+  calculateMixedPrivateTourPricing,
+  fetchAuthoritativePricingQuote,
+  idrToUSD,
+  type MixedTourPricingResult
+} from '../utils/pricingUtils';
 import { TourHeroBanner } from '../components/booking/TourHeroBanner';
 import { BookingConfigurator } from '../components/booking/BookingConfigurator';
 import { BookingStickyBar } from '../components/booking/BookingStickyBar';
@@ -85,6 +90,9 @@ export default function TourDetailView({ tourId, onBack }: TourDetailViewProps) 
   const [lightboxIdx, setLightboxIdx] = useState(0);
   const [isBookingOpen, setIsBookingOpen] = useState(false);
   const [createdBooking, setCreatedBooking] = useState<Booking | null>(null);
+  const [serverQuote, setServerQuote] = useState<MixedTourPricingResult | null>(null);
+  const [isPricingLoading, setIsPricingLoading] = useState(false);
+  const [pricingError, setPricingError] = useState<string | null>(null);
 
   useEffect(() => {
     if (tour) {
@@ -101,6 +109,8 @@ export default function TourDetailView({ tourId, onBack }: TourDetailViewProps) 
     setExpandedFaq(0);
     setIsBookingOpen(false);
     setCreatedBooking(null);
+    setServerQuote(null);
+    setPricingError(null);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }, [tourId]);
 
@@ -165,24 +175,119 @@ export default function TourDetailView({ tourId, onBack }: TourDetailViewProps) 
     return tour;
   }, [tour]);
 
-  // Live mixed pricing calculated from published engine only
-  const mixedPricing = useMemo(() => {
+  // Fetch authoritative transaction quote from backend for the customer's exact selection
+  useEffect(() => {
+    if (!sanitizedTour?.id || !selectedDate || (wniCount === 0 && wnaCount === 0)) {
+      setServerQuote(null);
+      setIsPricingLoading(false);
+      setPricingError(null);
+      return;
+    }
+    const controller = new AbortController();
+    let active = true;
+    setIsPricingLoading(true);
+    setPricingError(null);
+
+    fetchAuthoritativePricingQuote(
+      {
+        serviceType: 'private_tour',
+        serviceId: sanitizedTour.id,
+        date: selectedDate,
+        wniCount,
+        wnaCount
+      },
+      controller.signal
+    )
+      .then((quote) => {
+        if (!active) return;
+        setServerQuote(quote);
+        setIsPricingLoading(false);
+      })
+      .catch((err: any) => {
+        if (!active || err?.name === 'AbortError') return;
+        setServerQuote(null);
+        setPricingError(err?.message || 'Gagal memuat harga resmi dari server.');
+        setIsPricingLoading(false);
+      });
+
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [sanitizedTour?.id, selectedDate, wniCount, wnaCount]);
+
+  // Starting price preview (1 pax reference, base weekday multiplier 1.0)
+  const baseStartingPricing = useMemo(() => {
+    if (!sanitizedTour) return null;
+    const wniRef = calculateMixedPrivateTourPricing(sanitizedTour, 1, 0, 1.0);
+    const wnaRef = calculateMixedPrivateTourPricing(sanitizedTour, 0, 1, 1.0);
+    return {
+      ...wniRef,
+      wniAvailable: wniRef.wniAvailable,
+      wnaAvailable: wnaRef.wnaAvailable,
+      wniUnitPriceIDR: wniRef.wniUnitPriceIDR,
+      wnaUnitPriceIDR: wnaRef.wnaUnitPriceIDR,
+      pricingPublished: wniRef.wniAvailable || wnaRef.wnaAvailable
+    };
+  }, [sanitizedTour]);
+
+  // Live mixed pricing uses authoritative backend quote once a date & guests are selected.
+  const mixedPricing: MixedTourPricingResult = useMemo(() => {
+    const pubWniAvail = Boolean(
+      sanitizedTour?.publicPricing?.hasWNIPrice ?? baseStartingPricing?.wniAvailable
+    );
+    const pubWnaAvail = Boolean(
+      sanitizedTour?.publicPricing?.hasWNAPrice ?? baseStartingPricing?.wnaAvailable
+    );
     if (!sanitizedTour) {
       return calculateMixedPrivateTourPricing({}, 0, 0, 1.0);
     }
-    return calculateMixedPrivateTourPricing(
-      sanitizedTour,
+    if (selectedDate && (wniCount > 0 || wnaCount > 0)) {
+      if (serverQuote && serverQuote.wniCount === wniCount && serverQuote.wnaCount === wnaCount) {
+        return serverQuote;
+      }
+      return {
+        wniCount,
+        wnaCount,
+        totalPax: wniCount + wnaCount,
+        surchargeMultiplier: selectedDateSurcharge.multiplier,
+        wniAvailable: pubWniAvail,
+        wnaAvailable: pubWnaAvail,
+        wniUnitPriceIDR: 0,
+        wnaUnitPriceIDR: 0,
+        wniSubtotalIDR: 0,
+        wnaSubtotalIDR: 0,
+        totalPriceIDR: 0,
+        totalPriceUSD: 0,
+        paymentAmountIDR: 0,
+        pricingMethod: pubWniAvail || pubWnaAvail ? 'automatic' : 'unavailable',
+        pricingPublished: pubWniAvail || pubWnaAvail,
+        hasTieredPricing: false,
+        tierPreview: [],
+        unavailableReasons: []
+      };
+    }
+    return {
       wniCount,
       wnaCount,
-      selectedDateSurcharge.multiplier
-    );
-  }, [sanitizedTour, wniCount, wnaCount, selectedDateSurcharge.multiplier]);
-
-  // Starting price preview (1 pax, base weekday multiplier 1.0)
-  const baseStartingPricing = useMemo(() => {
-    if (!sanitizedTour) return null;
-    return calculateMixedPrivateTourPricing(sanitizedTour, 1, 1, 1.0);
-  }, [sanitizedTour]);
+      totalPax: wniCount + wnaCount,
+      surchargeMultiplier: selectedDateSurcharge.multiplier,
+      wniAvailable: pubWniAvail,
+      wnaAvailable: pubWnaAvail,
+      wniUnitPriceIDR: 0,
+      wnaUnitPriceIDR: 0,
+      wniSubtotalIDR: 0,
+      wnaSubtotalIDR: 0,
+      totalPriceIDR: 0,
+      totalPriceUSD: 0,
+      paymentAmountIDR: 0,
+      pricingMethod: pubWniAvail || pubWnaAvail ? 'automatic' : 'unavailable',
+      pricingPublished: pubWniAvail || pubWnaAvail,
+      hasTieredPricing: false,
+      tierPreview: [],
+      unavailableReasons: []
+    };
+  }, [sanitizedTour, selectedDate, wniCount, wnaCount, serverQuote, selectedDateSurcharge.multiplier, baseStartingPricing]);
 
   const formatIDR = (amountIDR: number) => {
     const safeIDR = Math.round(Number(amountIDR) || 0);
@@ -217,7 +322,9 @@ export default function TourDetailView({ tourId, onBack }: TourDetailViewProps) 
     if (date && wniCount === 0 && wnaCount === 0) {
       if (mixedPricing.wniAvailable) {
         setWniCount(1);
+        setWnaCount(0);
       } else if (mixedPricing.wnaAvailable) {
+        setWniCount(0);
         setWnaCount(1);
       }
     }
@@ -342,8 +449,11 @@ export default function TourDetailView({ tourId, onBack }: TourDetailViewProps) 
 
   const canProceedToForm =
     Boolean(selectedDate) &&
+    !isPricingLoading &&
+    !pricingError &&
     mixedPricing.totalPax > 0 &&
     mixedPricing.totalPriceIDR > 0 &&
+    !(wniCount > 0 && wnaCount > 0) &&
     !(wniCount > 0 && !mixedPricing.wniAvailable) &&
     !(wnaCount > 0 && !mixedPricing.wnaAvailable);
 
@@ -466,11 +576,10 @@ export default function TourDetailView({ tourId, onBack }: TourDetailViewProps) 
 
   const stickySummaryText = (() => {
     if (!selectedDate) return 'Pilih tanggal terlebih dahulu';
-    if (mixedPricing.totalPax === 0) return 'Pilih jumlah peserta';
-    const parts: string[] = [];
-    if (wniCount > 0) parts.push(`${wniCount} WNI`);
-    if (wnaCount > 0) parts.push(`${wnaCount} WNA`);
-    return parts.join(' + ');
+    if (mixedPricing.totalPax === 0) return 'Pilih kategori & jumlah peserta';
+    if (wniCount > 0) return `${wniCount} WNI`;
+    if (wnaCount > 0) return `${wnaCount} WNA`;
+    return 'Pilih kategori & jumlah peserta';
   })();
 
   const similarTours = tours.filter((t) => t.id !== tour.id).slice(0, 3);
@@ -524,6 +633,8 @@ export default function TourDetailView({ tourId, onBack }: TourDetailViewProps) 
           onChangeWnaRegion={setWnaRegion}
           pricing={mixedPricing}
           formatIDR={formatIDR}
+          isPricingLoading={isPricingLoading}
+          pricingError={pricingError}
           onProceed={handleProceedToBooking}
         />
 

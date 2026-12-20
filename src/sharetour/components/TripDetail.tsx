@@ -14,7 +14,12 @@ import {
   X
 } from "lucide-react";
 import { useLanguageCurrency } from "../LanguageCurrencyContext";
-import { calculateMixedShareTourPricing, idrToUSD } from "../../utils/pricingUtils";
+import {
+  calculateMixedShareTourPricing,
+  fetchAuthoritativePricingQuote,
+  idrToUSD,
+  type MixedTourPricingResult
+} from "../../utils/pricingUtils";
 import { trackTourDetailView, trackBookNowClick } from "../../lib/analytics";
 import CustomerReviewsSection from "../../components/CustomerReviewsSection";
 import { TourHeroBanner } from "../../components/booking/TourHeroBanner";
@@ -73,6 +78,9 @@ export default function TripDetail({
   const [isLightboxOpen, setIsLightboxOpen] = useState(false);
   const [lightboxIdx, setLightboxIdx] = useState(0);
   const [packedItems, setPackedItems] = useState<Record<string, boolean>>({});
+  const [serverQuote, setServerQuote] = useState<MixedTourPricingResult | null>(null);
+  const [isPricingLoading, setIsPricingLoading] = useState(false);
+  const [pricingError, setPricingError] = useState<string | null>(null);
 
   useEffect(() => {
     if (trip?.id) {
@@ -131,6 +139,8 @@ export default function TripDetail({
     setExpandedDays({});
     setOpenFAQIndex(0);
     setPackedItems({});
+    setServerQuote(null);
+    setPricingError(null);
   }, [trip?.id]);
 
   // If currently selected batch is no longer selectable, clear it
@@ -140,13 +150,52 @@ export default function TripDetail({
       setSelectedDate("");
       setWniCount(0);
       setWnaCount(0);
+      setServerQuote(null);
+      setPricingError(null);
     }
   }, [selectableBatches, selectedBatchId]);
 
-  const mixedPricing = useMemo(() => {
-    if (!sanitizedTrip) return calculateMixedShareTourPricing({}, null, 0, 0);
-    return calculateMixedShareTourPricing(sanitizedTrip, rawSelectedBatch, wniCount, wnaCount);
-  }, [sanitizedTrip, rawSelectedBatch, wniCount, wnaCount]);
+  // Fetch authoritative transaction quote from backend for the selected batch & guest counts
+  useEffect(() => {
+    if (!sanitizedTrip?.id || !selectedBatchId || (wniCount === 0 && wnaCount === 0)) {
+      setServerQuote(null);
+      setIsPricingLoading(false);
+      setPricingError(null);
+      return;
+    }
+    const controller = new AbortController();
+    let active = true;
+    setIsPricingLoading(true);
+    setPricingError(null);
+
+    fetchAuthoritativePricingQuote(
+      {
+        serviceType: "share_tour",
+        serviceId: sanitizedTrip.id,
+        batchId: selectedBatchId,
+        date: selectedDate || undefined,
+        wniCount,
+        wnaCount
+      },
+      controller.signal
+    )
+      .then((quote) => {
+        if (!active) return;
+        setServerQuote(quote);
+        setIsPricingLoading(false);
+      })
+      .catch((err: any) => {
+        if (!active || err?.name === "AbortError") return;
+        setServerQuote(null);
+        setPricingError(err?.message || "Gagal memuat harga resmi dari server.");
+        setIsPricingLoading(false);
+      });
+
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [sanitizedTrip?.id, selectedBatchId, selectedDate, wniCount, wnaCount]);
 
   const baseStartingPricing = useMemo(() => {
     if (!sanitizedTrip) return null;
@@ -154,8 +203,72 @@ export default function TripDetail({
       selectableBatches.length > 0
         ? (batches || []).find((b) => b.id === selectableBatches[0].id) || null
         : null;
-    return calculateMixedShareTourPricing(sanitizedTrip, referenceBatch, 1, 1);
+    const wniRef = calculateMixedShareTourPricing(sanitizedTrip, referenceBatch, 1, 0);
+    const wnaRef = calculateMixedShareTourPricing(sanitizedTrip, referenceBatch, 0, 1);
+    return {
+      ...wniRef,
+      wniAvailable: wniRef.wniAvailable,
+      wnaAvailable: wnaRef.wnaAvailable,
+      wniUnitPriceIDR: wniRef.wniUnitPriceIDR,
+      wnaUnitPriceIDR: wnaRef.wnaUnitPriceIDR,
+      pricingPublished: wniRef.wniAvailable || wnaRef.wnaAvailable
+    };
   }, [sanitizedTrip, selectableBatches, batches]);
+
+  const mixedPricing: MixedTourPricingResult = useMemo(() => {
+    if (!sanitizedTrip) return calculateMixedShareTourPricing({}, null, 0, 0);
+    const batchWniAvail = Boolean(rawSelectedBatch && Number(rawSelectedBatch.price) >= 10000);
+    const batchWnaAvail = Boolean(rawSelectedBatch && Number(rawSelectedBatch.wnaPriceIDR) >= 10000);
+    const fallbackWniAvail = batchWniAvail || Boolean(sanitizedTrip.publicPricing?.hasWNIPrice ?? baseStartingPricing?.wniAvailable);
+    const fallbackWnaAvail = batchWnaAvail || Boolean(sanitizedTrip.publicPricing?.hasWNAPrice ?? baseStartingPricing?.wnaAvailable);
+
+    if (selectedBatchId && (wniCount > 0 || wnaCount > 0)) {
+      if (serverQuote && serverQuote.wniCount === wniCount && serverQuote.wnaCount === wnaCount) {
+        return serverQuote;
+      }
+      return {
+        wniCount,
+        wnaCount,
+        totalPax: wniCount + wnaCount,
+        surchargeMultiplier: 1.0,
+        wniAvailable: fallbackWniAvail,
+        wnaAvailable: fallbackWnaAvail,
+        wniUnitPriceIDR: 0,
+        wnaUnitPriceIDR: 0,
+        wniSubtotalIDR: 0,
+        wnaSubtotalIDR: 0,
+        totalPriceIDR: 0,
+        totalPriceUSD: 0,
+        paymentAmountIDR: 0,
+        pricingMethod: fallbackWniAvail || fallbackWnaAvail ? "automatic" : "unavailable",
+        pricingPublished: fallbackWniAvail || fallbackWnaAvail,
+        hasTieredPricing: false,
+        tierPreview: [],
+        unavailableReasons: []
+      };
+    }
+
+    return {
+      wniCount,
+      wnaCount,
+      totalPax: wniCount + wnaCount,
+      surchargeMultiplier: 1.0,
+      wniAvailable: fallbackWniAvail,
+      wnaAvailable: fallbackWnaAvail,
+      wniUnitPriceIDR: 0,
+      wnaUnitPriceIDR: 0,
+      wniSubtotalIDR: 0,
+      wnaSubtotalIDR: 0,
+      totalPriceIDR: 0,
+      totalPriceUSD: 0,
+      paymentAmountIDR: 0,
+      pricingMethod: fallbackWniAvail || fallbackWnaAvail ? "automatic" : "unavailable",
+      pricingPublished: fallbackWniAvail || fallbackWnaAvail,
+      hasTieredPricing: false,
+      tierPreview: [],
+      unavailableReasons: []
+    };
+  }, [sanitizedTrip, rawSelectedBatch, selectedBatchId, wniCount, wnaCount, serverQuote, baseStartingPricing]);
 
   const formatIDR = (amountIDR: number) => {
     const safeIDR = Math.round(Number(amountIDR) || 0);
@@ -191,12 +304,15 @@ export default function TripDetail({
     setSelectedDate(chosenOption?.departureDate || "");
 
     const maxSeats = Number(chosenOption?.availableSeats || 0);
-    const clampedWni = Math.min(wniCount, maxSeats);
-    const clampedWna = Math.min(wnaCount, Math.max(0, maxSeats - clampedWni));
-
     const preview = calculateMixedShareTourPricing(sanitizedTrip, chosenRaw, 1, 1);
 
-    if (clampedWni === 0 && clampedWna === 0 && maxSeats > 0) {
+    if (wniCount > 0 && wnaCount === 0 && preview.wniAvailable && maxSeats > 0) {
+      setWniCount(Math.min(wniCount, maxSeats));
+      setWnaCount(0);
+    } else if (wnaCount > 0 && wniCount === 0 && preview.wnaAvailable && maxSeats > 0) {
+      setWniCount(0);
+      setWnaCount(Math.min(wnaCount, maxSeats));
+    } else if (maxSeats > 0) {
       if (preview.wniAvailable) {
         setWniCount(1);
         setWnaCount(0);
@@ -208,8 +324,8 @@ export default function TripDetail({
         setWnaCount(0);
       }
     } else {
-      setWniCount(preview.wniAvailable ? clampedWni : 0);
-      setWnaCount(preview.wnaAvailable ? clampedWna : 0);
+      setWniCount(0);
+      setWnaCount(0);
     }
   };
 
@@ -242,8 +358,11 @@ export default function TripDetail({
 
   const canProceed =
     Boolean(selectedBatchId) &&
+    !isPricingLoading &&
+    !pricingError &&
     mixedPricing.totalPax > 0 &&
     mixedPricing.totalPriceIDR > 0 &&
+    !(wniCount > 0 && wnaCount > 0) &&
     !(wniCount > 0 && !mixedPricing.wniAvailable) &&
     !(wnaCount > 0 && !mixedPricing.wnaAvailable);
 
@@ -259,11 +378,11 @@ export default function TripDetail({
     }
     trackBookNowClick(trip.title, "Open Trip", trip.id);
     const resolvedNat: OpenTripBookingSelection["nationalityType"] =
-      wniCount > 0 && wnaCount > 0 ? "MIXED" : wnaCount > 0 ? wnaRegion : "WNI";
+      wnaCount > 0 ? wnaRegion : "WNI";
 
     onBook(selectedBatchId, {
-      wniCount,
-      wnaCount,
+      wniCount: wnaCount > 0 ? 0 : wniCount,
+      wnaCount: wnaCount > 0 ? wnaCount : 0,
       wnaRegion,
       nationalityType: resolvedNat,
       expectedTotalPriceIDR: mixedPricing.totalPriceIDR
@@ -273,11 +392,10 @@ export default function TripDetail({
   const stickySummaryText = (() => {
     if (selectableBatches.length === 0) return "Belum ada jadwal aktif";
     if (!selectedBatchId) return "Pilih jadwal keberangkatan";
-    if (mixedPricing.totalPax === 0) return "Pilih jumlah peserta";
-    const parts: string[] = [];
-    if (wniCount > 0) parts.push(`${wniCount} WNI`);
-    if (wnaCount > 0) parts.push(`${wnaCount} WNA`);
-    return parts.join(" + ");
+    if (mixedPricing.totalPax === 0) return "Pilih kategori & jumlah peserta";
+    if (wniCount > 0) return `${wniCount} WNI`;
+    if (wnaCount > 0) return `${wnaCount} WNA`;
+    return "Pilih kategori & jumlah peserta";
   })();
 
   const toggleDay = (day: number) => {
@@ -327,6 +445,8 @@ export default function TripDetail({
         onChangeWnaRegion={setWnaRegion}
         pricing={mixedPricing}
         formatIDR={formatIDR}
+        isPricingLoading={isPricingLoading}
+        pricingError={pricingError}
         onProceed={handleProceed}
       />
 

@@ -1,15 +1,8 @@
 import React, { useState } from "react";
 import { Trip, Batch } from "../types";
-import { 
-  MapPin, 
-  Clock, 
-  Search, 
+import {
+  Search,
   Sparkles,
-  ChevronRight,
-  ClipboardList,
-  Compass,
-  ShieldCheck,
-  Send,
   Calendar,
   User,
   CreditCard,
@@ -18,6 +11,7 @@ import {
 import { useLanguageCurrency } from "../LanguageCurrencyContext";
 import TourFilterBar from "../../components/TourFilterBar";
 import { matchesTourFilter } from "../../utils/tourFilterUtils";
+import { idrToUSD } from "../../utils/pricingUtils";
 
 interface TripListingProps {
   trips: Trip[];
@@ -31,7 +25,7 @@ export default function TripListing({ trips, batches, onSelectTrip, onNavigateTo
   const [selectedDuration, setSelectedDuration] = useState<string>("all");
   const [selectedExperience, setSelectedExperience] = useState<string>("all");
   const [activeStep, setActiveStep] = useState(0);
-  const { t, formatPrice } = useLanguageCurrency();
+  const { t, formatPrice, currency } = useLanguageCurrency();
 
   const filteredTrips = trips.filter((trip) => {
     const isPublished = trip.status === undefined || trip.status === "published";
@@ -172,99 +166,135 @@ export default function TripListing({ trips, batches, onSelectTrip, onNavigateTo
           <div className="w-16 h-1 bg-[#315B4F] mx-auto rounded-full mt-1.5" />
         </div>
 
-        {/* Grid of luxury packages */}
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-8">
+        {/* Signature Open Trip Cards */}
+        <div>
           {filteredTrips.length > 0 ? (
-            filteredTrips.map((trip) => {
-              const tripBatches = batches.filter((b) => b.tripId === trip.id || (trip.slug && b.tripId === trip.slug));
-              const openBatchesCount = tripBatches.filter((b) => b.status === "Open").length;
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+              {filteredTrips.map((trip) => {
+                const tripBatches = batches.filter((b) => b.tripId === trip.id || (trip.slug && b.tripId === trip.slug));
+                const openBatches = tripBatches.filter((b) => b.status === "Open" && !b.isArchived && !b.isDeleted);
+                const openBatchesCount = openBatches.length;
 
-              return (
-                <article
-                  key={trip.id}
-                  id={`trip-card-${trip.id}`}
-                  onClick={() => onSelectTrip(trip)}
-                  className="group flex flex-col bg-white rounded-2xl overflow-hidden border border-gray-100 shadow-[0_8px_30px_rgba(0,0,0,0.02)] hover:shadow-[0_20px_45px_rgba(49,91,79,0.06)] hover:border-[#315B4F]/30 transition-all duration-300 transform hover:-translate-y-1 cursor-pointer"
-                >
-                  {/* Visual Cover image frame */}
-                  <div className="relative h-56 overflow-hidden bg-gray-100">
-                    <img
-                      src={trip.coverImage}
-                      alt={t(trip.title)}
-                      referrerPolicy="no-referrer"
-                      className="w-full h-full object-cover transition-transform duration-700 group-hover:scale-105"
-                    />
-                    {/* Dark gradient shadow inside image */}
-                    <div className="absolute inset-0 bg-gradient-to-t from-black/60 via-transparent to-transparent" />
+                // Resolve lowest valid published starting price (no hardcoded fallback)
+                const pubWniFromRef = trip.publicPricing?.isPublished && trip.publicPricing?.hasWNIPrice
+                  ? Number(trip.publicPricing.referencePriceWNI || 0)
+                  : 0;
+                const pubWnaFromRef = trip.publicPricing?.isPublished && trip.publicPricing?.hasWNAPrice
+                  ? Number(trip.publicPricing.referencePriceWNA || 0)
+                  : 0;
+                const minOpenBatchPriceIDR = openBatches
+                  .map((b) => Number(b.price || 0))
+                  .filter((p) => p > 0)
+                  .sort((a, b) => a - b)[0] || 0;
+                const explicitWniIDR = Number(trip.wniStartingPrice || trip.startingPriceIDR || 0);
+                const explicitUsd = Number(trip.startingPrice || 0);
 
-                    {/* Absolute Top Left badges */}
-                    <div className="absolute top-4 left-4">
-                      <span className="inline-flex items-center space-x-1 bg-black/60 backdrop-blur-sm text-white text-xs px-2.5 py-1 rounded-md border border-white/10 shadow-md">
-                        <MapPin className="w-3.5 h-3.5 text-[#D6B16D]" />
-                        <span className="tracking-wide uppercase text-[10px]">{(t(trip.location || "") || "").split(",")[0]}</span>
-                      </span>
-                    </div>
+                const candidateWniPrices = [pubWniFromRef, minOpenBatchPriceIDR].filter((p) => p > 0);
+                const effectiveIDR = candidateWniPrices.length > 0
+                  ? Math.min(...candidateWniPrices)
+                  : (explicitWniIDR > 0 ? explicitWniIDR : 0);
+                const hasValidPrice = effectiveIDR > 0 || pubWnaFromRef > 0 || explicitUsd > 0;
+                const displayUSD = effectiveIDR > 0
+                  ? idrToUSD(effectiveIDR)
+                  : (pubWnaFromRef > 0 ? idrToUSD(pubWnaFromRef) : explicitUsd);
+                const coverImage =
+                  trip.coverImage ||
+                  (Array.isArray(trip.gallery) ? trip.gallery.find((u: string) => typeof u === "string" && u.trim()) : "") ||
+                  "";
 
-                    {/* Absolute Top Right: Standout Golden Amber Ribbon Badge */}
-                    <div className="absolute top-4 right-4 z-10">
-                      <span className="bg-gradient-to-r from-amber-400 via-amber-500 to-yellow-400 text-neutral-950 text-[9px] font-black px-2.5 py-1 rounded-full uppercase tracking-wider shadow-lg shadow-amber-500/35 border border-white/60 flex items-center gap-1">
-                        <Sparkles className="w-2.5 h-2.5 fill-neutral-950 text-neutral-950" />
-                        <span>{(trip.slug || "").includes("bromo") ? "BEST SELLER" : "OPEN TRIP"}</span>
-                      </span>
-                    </div>
-
-                    {/* Open Batches Indicator */}
-                    <div className="absolute bottom-4 right-4 bg-white/95 backdrop-blur-sm border border-gray-100 text-gray-800 font-mono text-[10px] px-2.5 py-1 rounded-md font-bold uppercase tracking-wider shadow-sm">
-                      {openBatchesCount > 0 ? (
-                        <span className="text-emerald-700">{openBatchesCount} {t("Batches Open")}</span>
-                      ) : (
-                        <span className="text-rose-700 font-bold">{t("Sold Out")}</span>
+                return (
+                  <article
+                    key={trip.id}
+                    id={`trip-card-${trip.id}`}
+                    className="bg-white rounded-2xl border border-[#DCE4E0] overflow-hidden shadow-xs hover:shadow-md transition-all flex flex-col group"
+                  >
+                    {/* Destination Photo */}
+                    <button
+                      type="button"
+                      onClick={() => onSelectTrip(trip)}
+                      className="relative aspect-[16/10] w-full bg-[#EFF3F1] overflow-hidden cursor-pointer block text-left"
+                      aria-label={t(trip.title)}
+                    >
+                      {coverImage && (
+                        <img
+                          src={coverImage}
+                          alt={t(trip.title)}
+                          referrerPolicy="no-referrer"
+                          className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
+                        />
                       )}
-                    </div>
-                  </div>
+                    </button>
 
-                  {/* Card Content Description */}
-                  <div className="p-6 flex flex-col flex-1 space-y-4">
-                    {/* Duration with icon */}
-                    <div className="flex items-center space-x-2 text-xs text-gray-700 font-sans font-medium">
-                      <span className="flex items-center space-x-1 bg-gray-50 px-2 py-0.5 rounded-md text-gray-700 border border-gray-100">
-                        <Clock className="w-3.5 h-3.5 text-[#D6B16D]" />
-                        <span className="uppercase text-[10px] font-semibold font-mono">{t(trip.duration)}</span>
-                      </span>
-                    </div>
+                    {/* Card Content */}
+                    <div className="p-5 flex-1 flex flex-col justify-between gap-4">
+                      <div className="space-y-1.5">
+                        <p className="text-xs font-medium text-[#5B6B65] flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                          <span className="text-[#315B4F] font-semibold">Open Trip</span>
+                          {trip.duration && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span>{t(trip.duration)}</span>
+                            </>
+                          )}
+                          <span aria-hidden="true">·</span>
+                          <span className={openBatchesCount > 0 ? "text-[#1E6B52] font-semibold" : "text-[#8A4A4A]"}>
+                            {openBatchesCount > 0 ? `${openBatchesCount} jadwal` : t("Sold Out")}
+                          </span>
+                        </p>
 
-                    <div className="space-y-1.5 flex-1">
-                      <h3 className="text-base sm:text-lg font-display font-bold text-gray-905 group-hover:text-[#315B4F] transition-colors leading-tight">
-                        {t(trip.title)}
-                      </h3>
-                      <p className="text-xs sm:text-xs text-gray-700 font-sans font-normal leading-relaxed line-clamp-2">
-                        {t(trip.description)}
-                      </p>
-                    </div>
-
-                    {/* Card Price Line & Explore Details */}
-                    <div className="border-t border-gray-50 pt-3 flex items-center justify-between">
-                      <div>
-                        <span className="text-[9px] text-gray-600 block uppercase tracking-wider font-bold">{t("Starting rate")}</span>
-                        <span className="text-[#315B4F] font-display font-black text-sm sm:text-base leading-none block">
-                          {formatPrice(trip?.startingPrice || 150)}
-                        </span>
+                        <h3
+                          onClick={() => onSelectTrip(trip)}
+                          className="text-base sm:text-lg font-bold text-[#14201C] leading-snug hover:text-[#315B4F] transition-colors cursor-pointer line-clamp-2"
+                        >
+                          {t(trip.title)}
+                        </h3>
                       </div>
 
-                      <span className="text-xs font-sans font-bold text-[#315B4F] flex items-center gap-1 group-hover:text-[#203c34] transition-colors">
-                        <span>{t("Lihat Detail") || "Lihat Detail"}</span>
-                        <ChevronRight className="w-4 h-4 transform group-hover:translate-x-1 transition-transform" />
-                      </span>
+                      <div className="pt-3 border-t border-[#EDF1EF] space-y-3">
+                        <div>
+                          <span className="block text-xs text-[#5B6B65]">
+                            {hasValidPrice ? t("Starting rate") || "Starting From" : "Pricing"}
+                          </span>
+                          {hasValidPrice ? (
+                            <div className="flex items-baseline gap-1.5 flex-wrap mt-0.5">
+                              <span className="text-lg sm:text-xl font-bold text-[#14201C] tabular-nums leading-tight">
+                                {currency === "IDR" && (effectiveIDR > 0 || pubWnaFromRef > 0)
+                                  ? `IDR ${(effectiveIDR > 0 ? effectiveIDR : pubWnaFromRef).toLocaleString("id-ID")}`
+                                  : formatPrice(displayUSD)}
+                              </span>
+                              <span className="text-xs text-[#5B6B65]">/ pax</span>
+                            </div>
+                          ) : (
+                            <span className="block text-sm font-semibold text-[#64746E] mt-0.5">
+                              Price on Request
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="grid grid-cols-2 gap-2.5">
+                          <button
+                            type="button"
+                            onClick={() => onSelectTrip(trip)}
+                            className="min-h-[44px] px-3 py-2.5 rounded-xl border border-[#CBD6D0] text-[#1E332C] hover:bg-[#EFF4F1] text-xs sm:text-sm font-semibold whitespace-nowrap transition-colors cursor-pointer"
+                          >
+                            View Details
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onSelectTrip(trip)}
+                            className="min-h-[44px] px-3 py-2.5 rounded-xl bg-[#315B4F] hover:bg-[#26483E] text-white text-xs sm:text-sm font-semibold whitespace-nowrap transition-colors cursor-pointer"
+                          >
+                            Book Now
+                          </button>
+                        </div>
+                      </div>
                     </div>
-                  </div>
-                </article>
-              );
-            })
+                  </article>
+                );
+              })}
+            </div>
           ) : (
-            <div className="col-span-full bg-white p-12 sm:p-16 text-center rounded-2xl border border-dashed border-gray-200 shadow-sm space-y-3" id="trip-empty-state">
-              <div className="w-12 h-12 rounded-full bg-[#315B4F]/10 text-[#315B4F] flex items-center justify-center mx-auto mb-2">
-                <Sparkles className="w-6 h-6 text-[#D6B16D]" />
-              </div>
+            <div className="bg-white p-12 sm:p-16 text-center rounded-2xl border border-dashed border-gray-200 shadow-sm space-y-3" id="trip-empty-state">
               <h3 className="font-display font-bold text-gray-900 text-base sm:text-lg">
                 {trips.length === 0 ? t("Belum Ada Open Trip Tersedia") : t("Tidak Ada Trip yang Cocok")}
               </h3>

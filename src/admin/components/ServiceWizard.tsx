@@ -1660,16 +1660,37 @@ export default function ServiceWizard({
                   <div>
                     <label className={labelCls}>Jenis Keuntungan</label>
                     <select
-                      value={pricingConfig.marginType}
-                      onChange={(e) =>
-                        setPricingConfig((prev) => ({
-                          ...prev,
-                          marginType: e.target.value as ServicePricingConfig['marginType']
-                        }))
+                      value={
+                        pricingConfig.marginType === 'percentage' &&
+                        pricingConfig.marginCalculationBasis === 'gross_margin_on_selling_price'
+                          ? 'percentage_gross'
+                          : pricingConfig.marginType
                       }
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        if (val === 'percentage_gross') {
+                          setPricingConfig((prev) => ({
+                            ...prev,
+                            marginType: 'percentage',
+                            marginCalculationBasis: 'gross_margin_on_selling_price'
+                          }));
+                        } else if (val === 'percentage') {
+                          setPricingConfig((prev) => ({
+                            ...prev,
+                            marginType: 'percentage',
+                            marginCalculationBasis: 'markup_on_cost'
+                          }));
+                        } else {
+                          setPricingConfig((prev) => ({
+                            ...prev,
+                            marginType: val as ServicePricingConfig['marginType']
+                          }));
+                        }
+                      }}
                       className={`w-full px-3.5 py-2.5 rounded-xl border text-sm ${inputCls}`}
                     >
                       <option value="percentage">Markup Persentase (% dari Modal)</option>
+                      <option value="percentage_gross">Gross Margin (% dari Harga Jual)</option>
                       <option value="fixed_per_booking">Nominal Tetap per Booking (Rp)</option>
                       <option value="fixed_per_person">Nominal Tetap per Orang (Rp)</option>
                     </select>
@@ -1677,7 +1698,11 @@ export default function ServiceWizard({
 
                   <div>
                     <label className={labelCls}>
-                      {pricingConfig.marginType === 'percentage' ? 'Persentase Markup (% dari Modal)' : 'Nilai Keuntungan (Rp)'}
+                      {pricingConfig.marginType === 'percentage'
+                        ? pricingConfig.marginCalculationBasis === 'gross_margin_on_selling_price'
+                          ? 'Target Gross Margin (% dari Harga Jual)'
+                          : 'Persentase Markup (% dari Modal)'
+                        : 'Nilai Keuntungan (Rp)'}
                     </label>
                     <input
                       type="number"
@@ -1707,6 +1732,12 @@ export default function ServiceWizard({
                     </select>
                   </div>
                 </div>
+                {pricingConfig.marginType === 'percentage' &&
+                  pricingConfig.marginCalculationBasis === 'gross_margin_on_selling_price' && (
+                    <p className={`text-xs ${mutedText}`}>
+                      Margin dihitung dari <strong>harga jual</strong> (bukan dari modal): Harga Jual = Total Modal ÷ (1 − {pricingConfig.marginValue}%).
+                    </p>
+                  )}
               </div>
             )}
 

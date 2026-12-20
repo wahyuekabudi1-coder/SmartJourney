@@ -299,7 +299,14 @@ export function createAdminServicesRouter({
       const serviceTypeLower = rawServiceType.toLowerCase();
       const serviceId = String(req.body?.serviceId || '').trim();
       const batchId = req.body?.batchId ? String(req.body.batchId).trim() : '';
-      const rawNat = String(req.body?.nationalityType || req.body?.category || 'WNI').trim().toUpperCase();
+      const rawNatInput = String(req.body?.nationalityType || req.body?.category || '').trim().toUpperCase();
+      if (rawNatInput === 'MIXED') {
+        return res.status(400).json({
+          error: 'Satu booking hanya boleh memilih satu kategori kewarganegaraan (WNI atau WNA).',
+          code: 'MIXED_NATIONALITY_NOT_ALLOWED'
+        });
+      }
+      const rawNat = rawNatInput || 'WNI';
       const nationalityType: 'WNI' | 'WNA' | 'WNA_CHINA' | 'WNA_EUROPE' =
         rawNat === 'WNA_CHINA'
           ? 'WNA_CHINA'
@@ -318,6 +325,27 @@ export function createAdminServicesRouter({
       const wnaCount = hasSplitCounts
         ? Math.max(0, Math.min(200, Math.floor(Number(req.body?.wnaCount) || 0)))
         : (nationalityType === 'WNI' ? 0 : legacyPax);
+
+      if (hasSplitCounts && wniCount > 0 && wnaCount > 0) {
+        return res.status(400).json({
+          error: 'Satu booking hanya boleh memilih satu kategori kewarganegaraan (WNI atau WNA).',
+          code: 'MIXED_NATIONALITY_NOT_ALLOWED'
+        });
+      }
+
+      if (hasSplitCounts && rawNatInput) {
+        const isExplicitWni = rawNatInput === 'WNI';
+        const isExplicitWna = rawNatInput === 'WNA' || rawNatInput === 'WNA_CHINA' || rawNatInput === 'WNA_EUROPE';
+        if ((isExplicitWni && wnaCount > 0) || (isExplicitWna && wniCount > 0)) {
+          return res.status(400).json({
+            error: 'Kategori kewarganegaraan tidak sesuai dengan jumlah peserta yang dikirim.',
+            code: 'NATIONALITY_CATEGORY_MISMATCH'
+          });
+        }
+      }
+
+      const resolvedNatLabel: 'WNI' | 'WNA' | 'WNA_CHINA' | 'WNA_EUROPE' =
+        wnaCount > 0 ? (nationalityType === 'WNI' ? 'WNA' : nationalityType) : 'WNI';
       const totalPax = wniCount + wnaCount;
       const effectivePax = Math.max(1, totalPax);
 
@@ -375,7 +403,7 @@ export function createAdminServicesRouter({
           serviceType: 'private_tour',
           serviceId: tour.id,
           pax: effectivePax,
-          nationalityType: wniCount > 0 && wnaCount > 0 ? 'MIXED' : nationalityType,
+          nationalityType: resolvedNatLabel,
           wniCount: mixed.wniCount,
           wnaCount: mixed.wnaCount,
           totalPax: mixed.totalPax,
@@ -390,11 +418,7 @@ export function createAdminServicesRouter({
           totalPriceIDR: mixed.totalPriceIDR,
           totalPriceUSD: mixed.totalPriceUSD,
           surchargeMultiplier: mixed.surchargeMultiplier,
-          pricingMethod: mixed.pricingMethod,
           pricingPublished: mixed.pricingPublished,
-          matchedTierLabel: mixed.matchedTierLabel,
-          hasTieredPricing: mixed.hasTieredPricing,
-          tierPreview: mixed.tierPreview,
           unavailableReasons: mixed.unavailableReasons
         });
       }
@@ -434,7 +458,7 @@ export function createAdminServicesRouter({
           serviceId: trip.id,
           batchId: batch?.id || null,
           pax: effectivePax,
-          nationalityType: wniCount > 0 && wnaCount > 0 ? 'MIXED' : nationalityType,
+          nationalityType: resolvedNatLabel,
           wniCount: mixed.wniCount,
           wnaCount: mixed.wnaCount,
           totalPax: mixed.totalPax,
@@ -449,11 +473,7 @@ export function createAdminServicesRouter({
           totalPriceIDR: mixed.totalPriceIDR,
           totalPriceUSD: mixed.totalPriceUSD,
           surchargeMultiplier: 1.0,
-          pricingMethod: mixed.pricingMethod,
           pricingPublished: mixed.pricingPublished,
-          matchedTierLabel: mixed.matchedTierLabel,
-          hasTieredPricing: mixed.hasTieredPricing,
-          tierPreview: mixed.tierPreview,
           unavailableReasons: mixed.unavailableReasons
         });
       }
@@ -483,9 +503,7 @@ export function createAdminServicesRouter({
         unitPriceUSD: Math.round(unitPriceIDR / 16000),
         totalPriceIDR,
         totalPriceUSD: Math.round(totalPriceIDR / 16000),
-        pricingMethod: calc.method,
-        pricingPublished: totalPriceIDR > 0,
-        matchedTierLabel: calc.matchedTier ? `${calc.matchedTier.minPax}-${calc.matchedTier.maxPax} Pax` : undefined
+        pricingPublished: totalPriceIDR > 0
       });
     } catch (error: any) {
       console.error('Error calculating public service price:', error);

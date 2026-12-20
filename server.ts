@@ -3261,9 +3261,55 @@ app.post('/api/bookings', async (req, res) => {
     try {
       const payload = req.body || {};
 
-      const hasSplitCounts = payload.wniCount !== undefined || payload.wnaCount !== undefined;
-      const parsedWniCount = hasSplitCounts ? Math.max(0, Math.floor(Number(payload.wniCount) || 0)) : 0;
-      const parsedWnaCount = hasSplitCounts ? Math.max(0, Math.floor(Number(payload.wnaCount) || 0)) : 0;
+      const rawWniCandidate = payload.wniCount ?? payload.details?.wniCount ?? payload.participantData?.wniCount;
+      const rawWnaCandidate = payload.wnaCount ?? payload.details?.wnaCount ?? payload.participantData?.wnaCount;
+      const hasSplitCounts = rawWniCandidate !== undefined || rawWnaCandidate !== undefined;
+      const rawWniNum = rawWniCandidate !== undefined ? Number(rawWniCandidate) : 0;
+      const rawWnaNum = rawWnaCandidate !== undefined ? Number(rawWnaCandidate) : 0;
+      if ((Number.isFinite(rawWniNum) && rawWniNum < 0) || (Number.isFinite(rawWnaNum) && rawWnaNum < 0)) {
+        return res.status(400).json({
+          error: 'Jumlah peserta WNI/WNA tidak boleh bernilai negatif.',
+          code: 'INVALID_PARTICIPANT_COUNT'
+        });
+      }
+      const parsedWniCount = hasSplitCounts ? Math.max(0, Math.floor(rawWniNum || 0)) : 0;
+      const parsedWnaCount = hasSplitCounts ? Math.max(0, Math.floor(rawWnaNum || 0)) : 0;
+
+      const explicitRawNationality = String(
+        payload.nationalityType ||
+        payload.details?.nationalityType ||
+        payload.participantData?.nationalityType ||
+        ''
+      ).trim().toUpperCase();
+
+      if (explicitRawNationality === 'MIXED') {
+        return res.status(400).json({
+          error: 'Satu booking hanya boleh memilih satu kategori kewarganegaraan (WNI atau WNA), tidak dapat digabung dalam satu pesanan.',
+          code: 'MIXED_NATIONALITY_NOT_ALLOWED'
+        });
+      }
+
+      if (hasSplitCounts && parsedWniCount > 0 && parsedWnaCount > 0) {
+        return res.status(400).json({
+          error: 'Satu booking hanya boleh memilih satu kategori kewarganegaraan (WNI atau WNA). Peserta WNI dan WNA tidak dapat digabung dalam satu booking.',
+          code: 'MIXED_NATIONALITY_NOT_ALLOWED'
+        });
+      }
+
+      if (hasSplitCounts && explicitRawNationality) {
+        const isExplicitWni = explicitRawNationality === 'WNI';
+        const isExplicitWna =
+          explicitRawNationality === 'WNA' ||
+          explicitRawNationality === 'WNA_CHINA' ||
+          explicitRawNationality === 'WNA_EUROPE';
+        if ((isExplicitWni && parsedWnaCount > 0) || (isExplicitWna && parsedWniCount > 0)) {
+          return res.status(400).json({
+            error: 'Kategori kewarganegaraan tidak sesuai dengan jumlah peserta yang dikirim.',
+            code: 'NATIONALITY_CATEGORY_MISMATCH'
+          });
+        }
+      }
+
       const rawCount = hasSplitCounts
         ? (parsedWniCount + parsedWnaCount)
         : (payload.participantsCount ?? payload.details?.guests ?? 1);
@@ -3412,10 +3458,18 @@ app.post('/api/bookings', async (req, res) => {
 
         const otWniCount = hasSplitCounts ? parsedWniCount : (nationalityType === 'WNI' ? count : 0);
         const otWnaCount = hasSplitCounts ? parsedWnaCount : (nationalityType === 'WNI' ? 0 : count);
+        if (otWniCount > 0 && otWnaCount > 0) {
+          return res.status(400).json({
+            error: 'Satu booking hanya boleh memilih satu kategori kewarganegaraan (WNI atau WNA).',
+            code: 'MIXED_NATIONALITY_NOT_ALLOWED'
+          });
+        }
         const otTotalCount = otWniCount + otWnaCount;
         if (otTotalCount < 1) {
           return res.status(400).json({ error: 'Minimal harus ada 1 peserta WNI atau WNA.' });
         }
+        const otResolvedNationality: 'WNI' | 'WNA' | 'WNA_CHINA' | 'WNA_EUROPE' =
+          otWnaCount > 0 ? (nationalityType === 'WNI' ? 'WNA' : nationalityType) : 'WNI';
 
         const mixedPricing = calculateMixedShareTourPricing(
           trip || { price: 0 },
@@ -3463,8 +3517,7 @@ app.post('/api/bookings', async (req, res) => {
               wnaUnitPriceIDR: mixedPricing.wnaUnitPriceIDR,
               wniSubtotalIDR: mixedPricing.wniSubtotalIDR,
               wnaSubtotalIDR: mixedPricing.wnaSubtotalIDR,
-              totalPriceIDR: mixedPricing.totalPriceIDR,
-              matchedTierLabel: mixedPricing.matchedTierLabel
+              totalPriceIDR: mixedPricing.totalPriceIDR
             }
           });
         }
@@ -3577,7 +3630,7 @@ app.post('/api/bookings', async (req, res) => {
               wnaUnitPriceIDR: mixedPricing.wnaUnitPriceIDR,
               wniSubtotalIDR: mixedPricing.wniSubtotalIDR,
               wnaSubtotalIDR: mixedPricing.wnaSubtotalIDR,
-              nationalityType: otWniCount > 0 && otWnaCount > 0 ? 'MIXED' : nationalityType,
+              nationalityType: otResolvedNationality,
               unitPriceIDR: pricingResult.unitPriceIDR,
               unitPriceUSD: pricingResult.unitPriceUSD,
               totalPriceIDR: pricingResult.totalPriceIDR,
@@ -3587,7 +3640,7 @@ app.post('/api/bookings', async (req, res) => {
           },
           discount: verifiedDiscount,
           promoCode: verifiedPromoCode,
-          nationalityType: otWniCount > 0 && otWnaCount > 0 ? 'MIXED' : (payload.nationalityType || nationalityType),
+          nationalityType: otResolvedNationality,
           adminNotes: ''
         };
 
@@ -3853,10 +3906,12 @@ app.post('/api/bookings', async (req, res) => {
           }
 
           const clientBaseInput = Math.round(Number(payload.baseAmount || payload.totalPriceIDR || 0));
+          let isCustomAirportFallback = false;
 
           if (!route) {
             if (clientBaseInput > 0) {
               // Graceful fallback to client calculated base fare if custom route
+              isCustomAirportFallback = true;
               route = {
                 id: 'custom-airport-route',
                 airport: airportCode || 'Airport',
@@ -3891,36 +3946,6 @@ app.post('/api/bookings', async (req, res) => {
             return res.status(400).json({ error: 'Tarif rute bandara di database backend tidak valid atau belum terkonfigurasi dalam IDR.' });
           }
 
-          const isRoundTrip = payload.details?.routeType === 'Round Trip' || payload.routeType === 'Round Trip';
-          // Canonical formula from AirportTransferView.tsx: Round trip gets 5% discount (routePrice * 2 * 0.95)
-          let baseRateIDR = isRoundTrip ? Math.round(routePrice * 2 * 0.95) : routePrice;
-
-          // Canonical child seat surcharge from AirportTransferView.tsx (+Rp 75.000 IDR)
-          const hasChildSeat = Boolean(
-            payload.details?.childSeat === true || 
-            payload.details?.childSeat === 'true' || 
-            payload.childSeat === true || 
-            payload.childSeat === 'true'
-          );
-          if (hasChildSeat) {
-            baseRateIDR += 75000;
-          }
-
-          let surcharge = 0;
-          const matchedAirportCode = route.airport || payload.airport || payload.details?.airport;
-          if (matchedAirportCode && Array.isArray(airportTransfers.airports)) {
-            const airportObj = airportTransfers.airports.find((a: any) => a.code?.toUpperCase() === String(matchedAirportCode).toUpperCase());
-            if (airportObj) {
-              if ((airportObj.surchargeIDR === undefined || airportObj.surchargeIDR === null || Number(airportObj.surchargeIDR) < 0) && Number(airportObj.surchargeUSD) > 0) {
-                return res.status(400).json({
-                  error: 'Surcharge bandara memiliki tarif legacy USD tanpa tarif IDR resmi. Transaksi ditolak demi keamanan.',
-                  code: 'AIRPORT_HUB_LEGACY_USD_UNSUPPORTED'
-                });
-              }
-              surcharge = Number(airportObj.surchargeIDR || 0);
-            }
-          }
-
           // Authoritative Vehicle Multiplier Resolution (from AirportTransferView.tsx & data.ts fleet)
           const vehicleIdInput = String(payload.vehicleId || payload.details?.vehicleId || '').trim().toLowerCase();
           const vehicleNameInput = String(payload.vehicleName || payload.details?.vehicleName || '').trim().toLowerCase();
@@ -3950,16 +3975,28 @@ app.post('/api/bookings', async (req, res) => {
             resolvedVehicleName = 'Toyota Innova Reborn';
           }
 
-          const rawBaseIDR = Math.round(baseRateIDR * vehicleMultiplier);
-          const rawWithSurcharge = Math.round((baseRateIDR + surcharge) * vehicleMultiplier);
+          let finalBaseAmount = 0;
+          if (isCustomAirportFallback) {
+            // Client fallback already includes route type, optional child seat, and vehicle multiplier
+            finalBaseAmount = clientBaseInput;
+          } else {
+            const isRoundTrip = payload.details?.routeType === 'Round Trip' || payload.routeType === 'Round Trip';
+            // Canonical formula from AirportTransferView.tsx: Round trip gets 5% discount (routePrice * 2 * 0.95)
+            let baseRateIDR = isRoundTrip ? Math.round(routePrice * 2 * 0.95) : routePrice;
 
-          let finalBaseAmount = rawBaseIDR;
-          if (clientBaseInput === rawWithSurcharge) {
-            finalBaseAmount = rawWithSurcharge;
-          } else if (clientBaseInput === rawBaseIDR) {
-            finalBaseAmount = rawBaseIDR;
-          } else if (surcharge > 0 && !clientBaseInput) {
-            finalBaseAmount = rawWithSurcharge;
+            // Canonical child seat add-on from AirportTransferView.tsx (+Rp 75.000 IDR)
+            const hasChildSeat = Boolean(
+              payload.details?.childSeat === true ||
+              payload.details?.childSeat === 'true' ||
+              payload.childSeat === true ||
+              payload.childSeat === 'true'
+            );
+            if (hasChildSeat) {
+              baseRateIDR += 75000;
+            }
+
+            // Use authoritative route price without silently adding hidden airport surcharge not shown on FE
+            finalBaseAmount = Math.round(baseRateIDR * vehicleMultiplier);
           }
 
           matchedServiceId = route.id;
@@ -4091,9 +4128,11 @@ app.post('/api/bookings', async (req, res) => {
           }
 
           // Fallback for custom distance-based routes if client provided valid base IDR
+          let isClientFallbackRule = false;
           if (!rule) {
             const clientBase = Math.round(Number(payload.baseAmount || payload.totalPriceIDR || payload.details?.totalPriceIDR || 0));
             if (clientBase > 0) {
+              isClientFallbackRule = true;
               rule = {
                 id: 'taxi-transfer-custom',
                 source_id: srcAreaId || 'Custom Pickup',
@@ -4135,33 +4174,35 @@ app.post('/api/bookings', async (req, res) => {
             basePrice = Math.round(basePrice * vehicleMultiplier);
           }
 
-          // Add Area Surcharges if applicable from taxiAreaRules
+          // Add Area Surcharges if applicable from taxiAreaRules (skip for client fallback rules that already include them)
           let areaSurchargeTotal = 0;
-          const sAreaId = rule.source_id || srcAreaId;
-          const dAreaId = rule.destination_id || dstAreaId;
+          if (!isClientFallbackRule) {
+            const sAreaId = rule.source_id || srcAreaId;
+            const dAreaId = rule.destination_id || dstAreaId;
 
-          if (sAreaId) {
-            const pRule = (areaRules || []).find((ar: any) => ar.area_id === sAreaId);
-            if (pRule && !pRule.is_blackout) {
-              if ((pRule.surcharge_idr === undefined || pRule.surcharge_idr === null || Number(pRule.surcharge_idr) <= 0) && Number(pRule.surcharge_usd || 0) > 0) {
-                return res.status(400).json({
-                  error: 'Surcharge area taksi memiliki tarif legacy USD tanpa tarif IDR resmi. Transaksi ditolak demi keamanan.',
-                  code: 'TAXI_AREA_LEGACY_USD_UNSUPPORTED'
-                });
+            if (sAreaId) {
+              const pRule = (areaRules || []).find((ar: any) => ar.area_id === sAreaId);
+              if (pRule && !pRule.is_blackout) {
+                if ((pRule.surcharge_idr === undefined || pRule.surcharge_idr === null || Number(pRule.surcharge_idr) <= 0) && Number(pRule.surcharge_usd || 0) > 0) {
+                  return res.status(400).json({
+                    error: 'Surcharge area taksi memiliki tarif legacy USD tanpa tarif IDR resmi. Transaksi ditolak demi keamanan.',
+                    code: 'TAXI_AREA_LEGACY_USD_UNSUPPORTED'
+                  });
+                }
+                areaSurchargeTotal += Number(pRule.surcharge_idr || 0);
               }
-              areaSurchargeTotal += Number(pRule.surcharge_idr || 0);
             }
-          }
-          if (dAreaId && dAreaId !== sAreaId) {
-            const dRule = (areaRules || []).find((ar: any) => ar.area_id === dAreaId);
-            if (dRule && !dRule.is_blackout) {
-              if ((dRule.surcharge_idr === undefined || dRule.surcharge_idr === null || Number(dRule.surcharge_idr) <= 0) && Number(dRule.surcharge_usd || 0) > 0) {
-                return res.status(400).json({
-                  error: 'Surcharge area taksi memiliki tarif legacy USD tanpa tarif IDR resmi. Transaksi ditolak demi keamanan.',
-                  code: 'TAXI_AREA_LEGACY_USD_UNSUPPORTED'
-                });
+            if (dAreaId && dAreaId !== sAreaId) {
+              const dRule = (areaRules || []).find((ar: any) => ar.area_id === dAreaId);
+              if (dRule && !dRule.is_blackout) {
+                if ((dRule.surcharge_idr === undefined || dRule.surcharge_idr === null || Number(dRule.surcharge_idr) <= 0) && Number(dRule.surcharge_usd || 0) > 0) {
+                  return res.status(400).json({
+                    error: 'Surcharge area taksi memiliki tarif legacy USD tanpa tarif IDR resmi. Transaksi ditolak demi keamanan.',
+                    code: 'TAXI_AREA_LEGACY_USD_UNSUPPORTED'
+                  });
+                }
+                areaSurchargeTotal += Number(dRule.surcharge_idr || 0);
               }
-              areaSurchargeTotal += Number(dRule.surcharge_idr || 0);
             }
           }
 
@@ -4278,6 +4319,12 @@ app.post('/api/bookings', async (req, res) => {
 
           const ptWniCount = hasSplitCounts ? parsedWniCount : (nationalityType === 'WNI' ? participants : 0);
           const ptWnaCount = hasSplitCounts ? parsedWnaCount : (nationalityType === 'WNI' ? 0 : participants);
+          if (ptWniCount > 0 && ptWnaCount > 0) {
+            return res.status(400).json({
+              error: 'Satu booking hanya boleh memilih satu kategori kewarganegaraan (WNI atau WNA).',
+              code: 'MIXED_NATIONALITY_NOT_ALLOWED'
+            });
+          }
           const ptTotalPax = ptWniCount + ptWnaCount;
           if (ptTotalPax < 1) {
             return res.status(400).json({ error: 'Minimal harus ada 1 peserta WNI atau WNA.' });
@@ -4331,7 +4378,6 @@ app.post('/api/bookings', async (req, res) => {
                 wniSubtotalIDR: mixedTourPricing.wniSubtotalIDR,
                 wnaSubtotalIDR: mixedTourPricing.wnaSubtotalIDR,
                 totalPriceIDR: mixedTourPricing.totalPriceIDR,
-                matchedTierLabel: mixedTourPricing.matchedTierLabel,
                 surchargeMultiplier: serverMultiplier
               }
             });
@@ -4347,7 +4393,8 @@ app.post('/api/bookings', async (req, res) => {
                 ? mixedTourPricing.wniUnitPriceIDR
                 : Math.round(mixedTourPricing.totalPriceIDR / ptTotalPax));
           const effectiveUnitUSD = Math.round(effectiveUnitIDR / 16000);
-          const effectiveNationalityLabel = ptWniCount > 0 && ptWnaCount > 0 ? 'MIXED' : nationalityType;
+          const effectiveNationalityLabel: 'WNI' | 'WNA' | 'WNA_CHINA' | 'WNA_EUROPE' =
+            ptWnaCount > 0 ? (nationalityType === 'WNI' ? 'WNA' : nationalityType) : 'WNI';
 
           tourSnapshot = {
             tourId: resolvedTour.id,
