@@ -46,6 +46,7 @@ import { gatheringRepo } from './server/db/gatheringRepo';
 import { getGoogleReviews } from './server/googleReviews';
 import { createAdminServicesRouter } from './server/routes/adminServices.routes';
 import { executeRestoreBromoTour } from './server/db/migrations/restoreBromoTour';
+import { executeBootstrapSuperAdmin } from './server/db/migrations/bootstrapSuperAdmin';
 
 // Ensure any Google AI Studio container settings are loaded
 if (fs.existsSync('/app/.dev.env.json')) {
@@ -662,6 +663,7 @@ app.use((err: any, req: express.Request, res: express.Response, next: express.Ne
 
 const isProdEnv = isProductionRuntime();
 const loginLimiter = createServerlessRateLimiter('admin-login', isProdEnv ? 15 : 200, 15 * 60 * 1000); // Strict 15/15m in production, separate dev/preview bucket
+const bootstrapLimiter = createServerlessRateLimiter('admin-bootstrap', 5, 15 * 60 * 1000); // Strict 5 attempts / 15m in isolated bucket
 const reviewsLimiter = createServerlessRateLimiter('public-reviews', isProdEnv ? 15 : 60, 15 * 60 * 1000); // Isolated bucket from admin login
 const paymentLimiter = createServerlessRateLimiter('payment-intent', 25, 15 * 60 * 1000); // Strict 25 attempts per 15 min in isolated bucket
 
@@ -6317,8 +6319,10 @@ function safeSecretEquals(input: string, expected: string): boolean {
 }
 
 const handleAdminLogin = async (req: express.Request, res: express.Response) => {
-  const { email, password, secretKey, role } = req.body || {};
+  const { email, password, secretKey } = req.body || {};
   const configuredEmail = (process.env.ADMIN_EMAIL || '').trim().toLowerCase();
+  const storedAdminEmail = await credentialsRepo.getStoredAdminEmail().catch(() => null);
+  const expectedEmail = configuredEmail || storedAdminEmail || '';
   const configuredSecret = (process.env.ADMIN_SECRET_KEY || '').trim();
   const configuredEnvPassword = (process.env.ADMIN_PASSWORD || '').trim();
 
@@ -6327,8 +6331,8 @@ const handleAdminLogin = async (req: express.Request, res: express.Response) => 
   const secretCandidate = inputSecret || inputPassword;
   const cleanInputEmail = email ? String(email).trim().toLowerCase() : '';
 
-  // If email is explicitly provided and ADMIN_EMAIL is configured, it must match
-  if (configuredEmail.length > 0 && cleanInputEmail && cleanInputEmail !== configuredEmail) {
+  // If email is explicitly provided and expected email (ADMIN_EMAIL or bootstrapped admin_account_email) exists, it must match
+  if (expectedEmail.length > 0 && cleanInputEmail && cleanInputEmail !== expectedEmail) {
     return res.status(401).json({ error: 'Kredensial login tidak valid. Silakan coba lagi.' });
   }
 
@@ -6346,13 +6350,13 @@ const handleAdminLogin = async (req: express.Request, res: express.Response) => 
     isPreviewEnvPasswordValid = safeSecretEquals(inputPassword, configuredEnvPassword);
   }
 
-  // 3. Authoritative Password validation via credentialsRepo (checks SQL system_meta first, env fallback)
+  // 3. Authoritative Password validation via credentialsRepo (checks MongoDB system_meta first, env fallback)
   const isPasswordMatch = isPreviewEnvPasswordValid || (await credentialsRepo.verifyPassword(inputPassword));
 
-  // Email validation: if ADMIN_EMAIL is configured in environment, check it.
-  // If not configured, allow matching against common admin conventions or password-only unlock.
-  const isEmailMatch = configuredEmail.length > 0
-    ? (cleanInputEmail === configuredEmail || !cleanInputEmail)
+  // Email validation: if ADMIN_EMAIL or bootstrapped admin_account_email is set, match strictly against it
+  // (or password-only unlock when no email is typed). Otherwise require empty or admin-prefixed email.
+  const isEmailMatch = expectedEmail.length > 0
+    ? (cleanInputEmail === expectedEmail || !cleanInputEmail)
     : Boolean(!cleanInputEmail || cleanInputEmail.includes('admin'));
 
   const isCredentialValid = isSecretValid || (isPasswordMatch && isEmailMatch);
@@ -6370,11 +6374,12 @@ const handleAdminLogin = async (req: express.Request, res: express.Response) => 
       });
     }
 
-    const assignedRole = role ? normalizeRoleName(role) : 'Super Administrator';
+    // Never trust an arbitrary role string supplied in the unauthenticated login body
+    const assignedRole = 'Super Administrator';
     try {
-      await saveAdminSession(sessionToken, assignedRole, cleanInputEmail || configuredEmail || 'admin');
+      await saveAdminSession(sessionToken, assignedRole, cleanInputEmail || expectedEmail || 'admin');
     } catch (sessionErr: any) {
-      console.error('[Auth] Failed persisting admin session to SQL:', sessionErr);
+      console.error('[Auth] Failed persisting admin session to database:', sessionErr?.message || 'unknown');
       return res.status(500).json({ error: 'Gagal menyimpan sesi admin ke database.' });
     }
 
@@ -6439,6 +6444,34 @@ app.post('/api/admin/login', loginLimiter, handleAdminLogin);
 app.post('/api/auth/logout', handleAdminLogout);
 app.post('/api/admin/logout', handleAdminLogout);
 app.post(['/api/auth/change-password', '/api/admin/change-password'], requireAdminAuth, handleAdminChangePassword);
+
+// One-time guarded Super Administrator bootstrap (Vercel Production + smartjourney_production ONLY)
+app.post('/api/admin/auth/bootstrap-superadmin', bootstrapLimiter, async (req, res) => {
+  try {
+    const headerToken = String(req.headers['x-bootstrap-token'] || '').trim();
+    const authHeader = req.headers.authorization;
+    const bearerToken =
+      authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const outcome = await executeBootstrapSuperAdmin({
+      providedToken: headerToken || bearerToken,
+    });
+    return res.status(outcome.httpStatus).json(outcome.body);
+  } catch (err) {
+    return res.status(500).json({
+      result: 'FAILED',
+      message: err instanceof Error ? err.message : 'Gagal menjalankan bootstrap Super Administrator.',
+    });
+  }
+});
+
+app.all('/api/admin/auth/bootstrap-superadmin', (_req, res) => {
+  res.setHeader('Allow', 'POST');
+  return res.status(405).json({
+    result: 'FAILED',
+    error: 'Method Not Allowed. Endpoint ini hanya menerima POST.',
+    message: 'Method Not Allowed. Endpoint ini hanya menerima POST.',
+  });
+});
 
 // -------------------------------------------------------------
 // First-Party Analytics Engine & Secure Endpoints

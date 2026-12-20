@@ -25,6 +25,12 @@ import {
   cloneBromoTourSeed,
 } from '../server/db/migrations/bromoTourSeed';
 import { executeRestoreBromoTour } from '../server/db/migrations/restoreBromoTour';
+import {
+  BOOTSTRAP_SUPERADMIN_ROLE,
+  BOOTSTRAP_TARGET_DB,
+  executeBootstrapSuperAdmin,
+} from '../server/db/migrations/bootstrapSuperAdmin';
+import { verifyPasswordHash } from '../server/db/repositories/credentials.repository';
 
 function withEnv(vars: Record<string, string | undefined>, fn: () => void) {
   const backup: Record<string, string | undefined> = {};
@@ -430,6 +436,264 @@ async function runRestoreTests() {
 
   assert.equal(RESTORE_BROMO_EXPECTED.wniPrice, 2580000);
   assert.equal(RESTORE_BROMO_EXPECTED.wnaPriceIDR, 2845000);
+
+  // One-time Production Super Administrator Bootstrap Tests
+  const makeMetaDb = (dbName: string, initialMeta: any[] = []) => {
+    const docs = initialMeta.map((d) => ({ ...d }));
+    return {
+      dbName,
+      getDocs: () => docs,
+      db: {
+        collection: () => ({
+          findOne: async (filter: Record<string, any>) => {
+            const match = docs.find((d) =>
+              Object.entries(filter).every(([k, v]) => d[k] === v)
+            );
+            return match ? { ...match } : null;
+          },
+          updateOne: async (
+            filter: Record<string, any>,
+            update: { $setOnInsert?: Record<string, any> },
+            options?: { upsert?: boolean }
+          ) => {
+            const existing = docs.find((d) =>
+              Object.entries(filter).every(([k, v]) => d[k] === v)
+            );
+            if (existing) return { matchedCount: 1, modifiedCount: 0, upsertedCount: 0 };
+            if (options?.upsert && update.$setOnInsert) {
+              docs.push({ ...update.$setOnInsert });
+              return { matchedCount: 0, modifiedCount: 0, upsertedCount: 1 };
+            }
+            return { matchedCount: 0, modifiedCount: 0, upsertedCount: 0 };
+          },
+          find: (filter: Record<string, any>) => ({
+            toArray: async () =>
+              docs
+                .filter((d) => Object.entries(filter).every(([k, v]) => d[k] === v))
+                .map((d) => ({ ...d })),
+          }),
+        }),
+      } as any,
+    };
+  };
+
+  const validBootstrapEnv: NodeJS.ProcessEnv = {
+    VERCEL_ENV: 'production',
+    ADMIN_BOOTSTRAP_TOKEN: 'bootstrap-token-test-9876543210',
+    ADMIN_BOOTSTRAP_EMAIL: 'owner@smartjourney.example',
+    ADMIN_BOOTSTRAP_PASSWORD: 'StrongProdPassword#2026!',
+  };
+
+  await asyncTest('Bootstrap rejects non-Production environments (preview/development/unset)', async () => {
+    for (const envName of ['preview', 'development', '']) {
+      const mock = makeMetaDb(BOOTSTRAP_TARGET_DB);
+      const outcome = await executeBootstrapSuperAdmin({
+        vercelEnv: envName,
+        env: validBootstrapEnv,
+        providedToken: validBootstrapEnv.ADMIN_BOOTSTRAP_TOKEN,
+        resolveUri: fakeProdUri,
+        connectDb: async () => mock,
+      });
+      assert.equal(outcome.httpStatus, 403);
+      assert.equal(outcome.body.result, 'FAILED');
+      assert.equal(mock.getDocs().length, 0);
+    }
+  });
+
+  await asyncTest('Bootstrap rejects missing or invalid token and weak credentials', async () => {
+    const mock = makeMetaDb(BOOTSTRAP_TARGET_DB);
+    const badToken = await executeBootstrapSuperAdmin({
+      vercelEnv: 'production',
+      env: validBootstrapEnv,
+      providedToken: 'wrong-token-value',
+      resolveUri: fakeProdUri,
+      connectDb: async () => mock,
+    });
+    assert.equal(badToken.httpStatus, 401);
+
+    const disabled = await executeBootstrapSuperAdmin({
+      vercelEnv: 'production',
+      env: { VERCEL_ENV: 'production' },
+      providedToken: 'anything',
+      resolveUri: fakeProdUri,
+      connectDb: async () => mock,
+    });
+    assert.equal(disabled.httpStatus, 403);
+
+    const weakPwd = await executeBootstrapSuperAdmin({
+      vercelEnv: 'production',
+      env: { ...validBootstrapEnv, ADMIN_BOOTSTRAP_PASSWORD: 'short' },
+      providedToken: validBootstrapEnv.ADMIN_BOOTSTRAP_TOKEN,
+      resolveUri: fakeProdUri,
+      connectDb: async () => mock,
+    });
+    assert.equal(weakPwd.httpStatus, 400);
+    assert.equal(mock.getDocs().length, 0);
+  });
+
+  await asyncTest('Bootstrap rejects mismatched database name (smartjourney_preview)', async () => {
+    const mock = makeMetaDb('smartjourney_preview');
+    const outcome = await executeBootstrapSuperAdmin({
+      vercelEnv: 'production',
+      env: validBootstrapEnv,
+      providedToken: validBootstrapEnv.ADMIN_BOOTSTRAP_TOKEN,
+      resolveUri: fakeProdUri,
+      connectDb: async () => mock,
+    });
+    assert.equal(outcome.httpStatus, 403);
+    assert.equal(outcome.body.result, 'FAILED');
+    assert.equal(mock.getDocs().length, 0);
+  });
+
+  await asyncTest('Bootstrap creates scrypt Super Administrator once, hides secrets, and locks permanently', async () => {
+    const mock = makeMetaDb(BOOTSTRAP_TARGET_DB);
+    const first = await executeBootstrapSuperAdmin({
+      vercelEnv: 'production',
+      env: validBootstrapEnv,
+      providedToken: validBootstrapEnv.ADMIN_BOOTSTRAP_TOKEN,
+      resolveUri: fakeProdUri,
+      connectDb: async () => mock,
+    });
+    assert.equal(first.httpStatus, 201);
+    assert.equal(first.body.result, 'INITIALIZED');
+    assert.equal(first.body.role, BOOTSTRAP_SUPERADMIN_ROLE);
+    const rawResp = JSON.stringify(first.body);
+    assert.ok(!rawResp.includes(validBootstrapEnv.ADMIN_BOOTSTRAP_PASSWORD!));
+    assert.ok(!rawResp.includes(validBootstrapEnv.ADMIN_BOOTSTRAP_TOKEN!));
+    assert.ok(!rawResp.includes('scrypt:'));
+
+    const hashDoc = mock.getDocs().find((d) => d.metaKey === 'admin_password_hash');
+    assert.ok(hashDoc && String(hashDoc.metaValue).startsWith('scrypt:'));
+    assert.equal(verifyPasswordHash(validBootstrapEnv.ADMIN_BOOTSTRAP_PASSWORD!, hashDoc.metaValue), true);
+    assert.equal(verifyPasswordHash('WrongPassword123!', hashDoc.metaValue), false);
+
+    // Retry must be permanently blocked without overwriting existing account
+    const savedHashBeforeRetry = hashDoc.metaValue;
+    const second = await executeBootstrapSuperAdmin({
+      vercelEnv: 'production',
+      env: { ...validBootstrapEnv, ADMIN_BOOTSTRAP_PASSWORD: 'AnotherPassword#9999!' },
+      providedToken: validBootstrapEnv.ADMIN_BOOTSTRAP_TOKEN,
+      resolveUri: fakeProdUri,
+      connectDb: async () => mock,
+    });
+    assert.equal(second.httpStatus, 409);
+    assert.equal(second.body.result, 'ALREADY_INITIALIZED');
+    const hashDocAfter = mock.getDocs().find((d) => d.metaKey === 'admin_password_hash');
+    assert.equal(hashDocAfter.metaValue, savedHashBeforeRetry);
+  });
+
+  await asyncTest('Bootstrap refuses to overwrite a pre-existing admin_password_hash', async () => {
+    const mock = makeMetaDb(BOOTSTRAP_TARGET_DB, [
+      { metaKey: 'admin_password_hash', metaValue: 'scrypt:existing:hash', updatedAt: '2026-01-01T00:00:00.000Z' },
+    ]);
+    const outcome = await executeBootstrapSuperAdmin({
+      vercelEnv: 'production',
+      env: validBootstrapEnv,
+      providedToken: validBootstrapEnv.ADMIN_BOOTSTRAP_TOKEN,
+      resolveUri: fakeProdUri,
+      connectDb: async () => mock,
+    });
+    assert.equal(outcome.httpStatus, 409);
+    assert.equal(outcome.body.result, 'ALREADY_INITIALIZED');
+    assert.equal(mock.getDocs()[0].metaValue, 'scrypt:existing:hash');
+  });
+
+  await asyncTest('Bootstrap POST without token in Production returns 401', async () => {
+    const mock = makeMetaDb(BOOTSTRAP_TARGET_DB);
+    const outcome = await executeBootstrapSuperAdmin({
+      vercelEnv: 'production',
+      env: validBootstrapEnv,
+      providedToken: '',
+      resolveUri: fakeProdUri,
+      connectDb: async () => mock,
+    });
+    assert.equal(outcome.httpStatus, 401);
+    assert.equal(outcome.body.result, 'FAILED');
+    assert.equal(mock.getDocs().length, 0);
+  });
+
+  // Verify compiled Vercel server bundle (api/_server.cjs) registers bootstrap & restore BEFORE API_ROUTE_NOT_FOUND
+  await asyncTest('Vercel bundle api/_server.cjs exposes bootstrap endpoint before 404 and handles 401/403/405/404', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const http = await import('node:http');
+    const { createRequire } = await import('node:module');
+    const bundlePath = path.resolve(process.cwd(), 'api', '_server.cjs');
+    assert.ok(fs.existsSync(bundlePath), 'api/_server.cjs must exist after npm run build:vercel');
+
+    const bundleSource = fs.readFileSync(bundlePath, 'utf8');
+    const idxBootstrap = bundleSource.indexOf('/api/admin/auth/bootstrap-superadmin');
+    const idxRestore = bundleSource.indexOf('/api/admin/migrations/restore-bromo-tour');
+    const idx404 = bundleSource.indexOf('API_ROUTE_NOT_FOUND');
+    assert.ok(idxBootstrap > 0 && idx404 > idxBootstrap, 'bootstrap route must be bundled BEFORE API_ROUTE_NOT_FOUND');
+    assert.ok(idxRestore > 0 && idx404 > idxRestore, 'restore route must be bundled BEFORE API_ROUTE_NOT_FOUND');
+
+    const prevVercel = process.env.VERCEL;
+    const prevVercelEnv = process.env.VERCEL_ENV;
+    const prevToken = process.env.ADMIN_BOOTSTRAP_TOKEN;
+    const prevEmail = process.env.ADMIN_BOOTSTRAP_EMAIL;
+    const prevPwd = process.env.ADMIN_BOOTSTRAP_PASSWORD;
+
+    process.env.VERCEL = '1';
+    process.env.VERCEL_ENV = 'preview';
+    const req = createRequire(import.meta.url);
+    const serverMod = req(bundlePath);
+    const app = serverMod.default || serverMod;
+    assert.equal(typeof app, 'function');
+
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    try {
+      const addr = server.address() as { port: number };
+      const base = `http://127.0.0.1:${addr.port}`;
+
+      // Non-production POST -> 403 (found, NOT 404)
+      const nonProd = await fetch(`${base}/api/admin/auth/bootstrap-superadmin`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-forwarded-for': '198.51.100.1' },
+        body: '{}',
+      });
+      assert.equal(nonProd.status, 403);
+
+      // GET -> 405 (found, NOT 404)
+      const getRes = await fetch(`${base}/api/admin/auth/bootstrap-superadmin`, { method: 'GET' });
+      assert.equal(getRes.status, 405);
+
+      // Production POST without token -> 401 (found, NOT 404)
+      process.env.VERCEL_ENV = 'production';
+      process.env.ADMIN_BOOTSTRAP_TOKEN = 'verify-bundle-token-1234567890';
+      process.env.ADMIN_BOOTSTRAP_EMAIL = 'verify@smartjourney.example';
+      process.env.ADMIN_BOOTSTRAP_PASSWORD = 'VerifyStrongPassword#2026';
+      const noToken = await fetch(`${base}/api/admin/auth/bootstrap-superadmin`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-forwarded-for': '198.51.100.2' },
+        body: '{}',
+      });
+      const noTokenText = await noToken.text();
+      assert.equal(noToken.status, 401);
+      assert.ok(!noTokenText.includes('verify-bundle-token-1234567890'));
+      assert.ok(!noTokenText.includes('VerifyStrongPassword#2026'));
+
+      // Unknown API route still returns 404 API_ROUTE_NOT_FOUND
+      const unknown = await fetch(`${base}/api/does-not-exist-verify`);
+      assert.equal(unknown.status, 404);
+      const unknownJson = (await unknown.json()) as { code?: string };
+      assert.equal(unknownJson.code, 'API_ROUTE_NOT_FOUND');
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      if (prevVercel === undefined) delete process.env.VERCEL;
+      else process.env.VERCEL = prevVercel;
+      if (prevVercelEnv === undefined) delete process.env.VERCEL_ENV;
+      else process.env.VERCEL_ENV = prevVercelEnv;
+      if (prevToken === undefined) delete process.env.ADMIN_BOOTSTRAP_TOKEN;
+      else process.env.ADMIN_BOOTSTRAP_TOKEN = prevToken;
+      if (prevEmail === undefined) delete process.env.ADMIN_BOOTSTRAP_EMAIL;
+      else process.env.ADMIN_BOOTSTRAP_EMAIL = prevEmail;
+      if (prevPwd === undefined) delete process.env.ADMIN_BOOTSTRAP_PASSWORD;
+      else process.env.ADMIN_BOOTSTRAP_PASSWORD = prevPwd;
+    }
+  });
+
   console.log(`[Verify] ✅ ${passed}/${passed} checks passed.`);
 }
 

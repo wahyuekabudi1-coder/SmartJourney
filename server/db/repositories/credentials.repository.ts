@@ -34,6 +34,14 @@ export function verifyPasswordHash(password: string, stored: string): boolean {
   }
 }
 
+function safeEqualStrings(a: string, b: string): boolean {
+  if (!a || !b) return false;
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
 export class CredentialsRepository {
   private async col() {
     return getCollection<SystemMetaDocument>(COLLECTIONS.SYSTEM_META);
@@ -47,6 +55,16 @@ export class CredentialsRepository {
     );
     if (!doc) return null;
     return doc.metaValue || null;
+  }
+
+  async getStoredAdminEmail(): Promise<string | null> {
+    const col = await this.col();
+    const doc = await col.findOne(
+      { metaKey: 'admin_account_email' },
+      { projection: { _id: 0, metaValue: 1 } }
+    );
+    if (!doc || !doc.metaValue) return null;
+    return String(doc.metaValue).trim().toLowerCase() || null;
   }
 
   async savePasswordHash(hashStr: string): Promise<void> {
@@ -78,12 +96,12 @@ export class CredentialsRepository {
       process.env.ADMIN_PASSWORD ||
       (process.env.NODE_ENV !== 'production' ? 'admin123' : '')
     ).trim();
-    if (configuredPassword.length > 0 && cleanInput === configuredPassword) {
+    if (configuredPassword.length > 0 && safeEqualStrings(cleanInput, configuredPassword)) {
       return true;
     }
 
     const configuredSecret = (process.env.ADMIN_SECRET_KEY || '').trim();
-    if (configuredSecret.length > 0 && cleanInput === configuredSecret) {
+    if (configuredSecret.length > 0 && safeEqualStrings(cleanInput, configuredSecret)) {
       return true;
     }
 
