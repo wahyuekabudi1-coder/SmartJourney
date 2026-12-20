@@ -6399,5 +6399,90 @@
     "location": "Indonesia",
     "metadata": {},
     "timestamp": "2026-12-20T10:04:10.459Z"
+  },
+  {
+    "id": "evt_ck6by04_mxvotsvg",
+    "type": "page_view",
+    "page": "/",
+    "title": "Smart Journey - Sewa Mobil, Antar Jemput Bandara & Paket Wisata Bromo Bali",
+    "source": "Direct",
+    "device": "Desktop",
+    "visitorId": "vid_5twlvo8zl_mxvotsvf",
+    "sessionId": "sid_801wul7_mxvotsvf",
+    "isNewVisitor": true,
+    "duration": 0,
+    "location": "Indonesia",
+    "metadata": {},
+    "timestamp": "2026-12-20T10:12:59.884Z"
+  },
+  {
+    "id": "evt_3jslmk8_mxvottpi",
+    "type": "page_view",
+    "page": "/tours",
+    "title": "Paket Wisata Private Tour - Bromo, Ijen, Bali & Tumpak Sewu",
+    "source": "Direct",
+    "device": "Desktop",
+    "visitorId": "vid_5twlvo8zl_mxvotsvf",
+    "sessionId": "sid_801wul7_mxvotsvf",
+    "isNewVisitor": false,
+    "duration": 0,
+    "location": "Indonesia",
+    "metadata": {},
+    "timestamp": "2026-12-20T10:13:00.966Z"
+  },
+  {
+    "id": "evt_p43so50_mxvotugc",
+    "type": "tour_detail_click",
+    "page": "/",
+    "title": "TS — One Day Amazing Sunrise Point Promo Bromo - Smart Journey",
+    "source": "Direct",
+    "device": "Desktop",
+    "visitorId": "vid_5twlvo8zl_mxvotsvf",
+    "sessionId": "sid_801wul7_mxvotsvf",
+    "isNewVisitor": false,
+    "duration": 0,
+    "location": "Indonesia",
+    "metadata": {
+      "tourTitle": "TS — One Day Amazing Sunrise Point Promo Bromo",
+      "tourId": "tour-ts-one-day-amazing-sunrise-promo-bromo",
+      "tourCategory": "Private Tour",
+      "action": "Tour Detail Inspected"
+    },
+    "timestamp": "2026-12-20T10:13:01.932Z"
+  },
+  {
+    "id": "evt_tu1wyb6_mxvotuhd",
+    "type": "tour_detail_click",
+    "page": "/",
+    "title": "TS — One Day Amazing Sunrise Point Promo Bromo - Smart Journey",
+    "source": "Direct",
+    "device": "Desktop",
+    "visitorId": "vid_5twlvo8zl_mxvotsvf",
+    "sessionId": "sid_801wul7_mxvotsvf",
+    "isNewVisitor": false,
+    "duration": 0,
+    "location": "Indonesia",
+    "metadata": {
+      "tourTitle": "TS — One Day Amazing Sunrise Point Promo Bromo",
+      "tourId": "tour-ts-one-day-amazing-sunrise-promo-bromo",
+      "tourCategory": "Private Tour",
+      "action": "Tour Detail Inspected"
+    },
+    "timestamp": "2026-12-20T10:13:01.969Z"
+  },
+  {
+    "id": "evt_s3tvpn8_mxvotum1",
+    "type": "page_view",
+    "page": "/share-tour",
+    "title": "Open Trip & Share Tour Bromo Ijen Murah",
+    "source": "Direct",
+    "device": "Desktop",
+    "visitorId": "vid_5twlvo8zl_mxvotsvf",
+    "sessionId": "sid_801wul7_mxvotsvf",
+    "isNewVisitor": false,
+    "duration": 0,
+    "location": "Indonesia",
+    "metadata": {},
+    "timestamp": "2026-12-20T10:13:02.137Z"
   }
 ]
