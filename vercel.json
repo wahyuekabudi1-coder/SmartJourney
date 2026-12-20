@@ -8,7 +8,7 @@
     "api/index.js": {
       "maxDuration": 30,
       "memory": 1024,
-      "includeFiles": "{api/index.cjs,api/_server.cjs,server/db/schema.sql,dist/index.html,public/logo.png,public/smart_journey_booking_flow_guide.pdf}"
+      "includeFiles": "{api/_server.cjs,server/db/schema.sql,dist/index.html,public/logo.png,public/smart_journey_booking_flow_guide.pdf}"
     }
   },
   "redirects": [
