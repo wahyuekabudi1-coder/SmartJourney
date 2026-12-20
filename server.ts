@@ -45,6 +45,7 @@ import {
 import { gatheringRepo } from './server/db/gatheringRepo';
 import { getGoogleReviews } from './server/googleReviews';
 import { createAdminServicesRouter } from './server/routes/adminServices.routes';
+import { executeRestoreBromoTour } from './server/db/migrations/restoreBromoTour';
 
 // Ensure any Google AI Studio container settings are loaded
 if (fs.existsSync('/app/.dev.env.json')) {
@@ -2000,6 +2001,81 @@ app.delete('/api/main-tours/:id', requireAdminAuth, requirePermission('manageTou
 // Modularized in server/routes/adminServices.routes.ts
 // -------------------------------------------------------------
 app.use(createAdminServicesRouter({ requireAdminAuth, requirePermission }));
+
+// -------------------------------------------------------------
+// TEMPORARY ONE-TIME MIGRATION ENDPOINT (PRODUCTION SUPERADMIN ONLY)
+// Restores ONLY tour-ts-one-day-amazing-sunrise-promo-bromo into
+// smartjourney_production.tours via idempotent $setOnInsert upsert.
+// -------------------------------------------------------------
+app.post('/api/admin/migrations/restore-bromo-tour', requireAdminAuth, async (req, res) => {
+  try {
+    // 1. Authoritative server-side superadmin check (never trust X-Admin-Role to escalate)
+    const cred = extractAdminCredential(req);
+    const configuredKey = getAdminConfiguredSecret();
+    const isMasterSecret =
+      configuredKey.length > 0 &&
+      ((cred.token && safeSecretEquals(cred.token, configuredKey)) ||
+        (cred.secret && safeSecretEquals(cred.secret, configuredKey)));
+
+    let authoritativeRole = '';
+    if (isMasterSecret) {
+      authoritativeRole = 'Super Administrator';
+    } else {
+      const hydratedRole = (req as any)._verifiedAdminSession?.role;
+      if (typeof hydratedRole === 'string' && hydratedRole.trim().length > 0) {
+        authoritativeRole = normalizeRoleName(hydratedRole);
+      } else if (cred.token) {
+        const session = await sessionsRepo.getSession(cred.token);
+        if (session?.role) {
+          authoritativeRole = normalizeRoleName(session.role);
+        }
+      }
+    }
+
+    if (authoritativeRole !== 'Super Administrator') {
+      return res.status(403).json({
+        result: 'FAILED',
+        error: 'Akses ditolak: tindakan ini hanya diizinkan untuk Super Administrator.',
+        message: 'Akses ditolak: tindakan ini hanya diizinkan untuk Super Administrator.',
+      });
+    }
+
+    // 2. Also respect explicit lower X-Admin-Role header (prevents accidental execution while simulating staff role)
+    const headerRole = (req.headers['x-admin-role'] || req.headers['x-role']) as string | undefined;
+    if (headerRole && typeof headerRole === 'string' && headerRole.trim().length > 0) {
+      if (normalizeRoleName(headerRole) !== 'Super Administrator') {
+        return res.status(403).json({
+          result: 'FAILED',
+          error: 'Akses ditolak: peran aktif saat ini bukan Super Administrator.',
+          message: 'Akses ditolak: peran aktif saat ini bukan Super Administrator.',
+        });
+      }
+    }
+
+    const outcome = await executeRestoreBromoTour({
+      requestBody: (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>,
+      requestQuery: (req.query && typeof req.query === 'object' ? req.query : {}) as Record<string, unknown>,
+    });
+
+    return res.status(outcome.httpStatus).json(outcome.body);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Gagal menjalankan pemulihan Private Tour.';
+    return res.status(500).json({
+      result: 'FAILED',
+      verifiedCount: 0,
+      message: msg,
+    });
+  }
+});
+
+app.all('/api/admin/migrations/restore-bromo-tour', (_req, res) => {
+  res.setHeader('Allow', 'POST');
+  return res.status(405).json({
+    result: 'FAILED',
+    error: 'Method Not Allowed. Endpoint ini hanya menerima POST.',
+    message: 'Method Not Allowed. Endpoint ini hanya menerima POST.',
+  });
+});
 
 // -------------------------------------------------------------
 // CAR RENTAL SERVICE REST API (Full Persistent Backend Engine via SQL)

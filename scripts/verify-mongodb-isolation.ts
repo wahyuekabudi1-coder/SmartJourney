@@ -17,6 +17,14 @@ import {
 import { assertSafeString, safeEscapeRegex } from '../server/db/database';
 import { ALL_COLLECTION_NAMES } from '../server/db/collections';
 import { REQUIRED_MONGO_INDEXES } from '../server/db/indexes';
+import {
+  RESTORE_BROMO_COLLECTION,
+  RESTORE_BROMO_EXPECTED,
+  RESTORE_BROMO_TARGET_DB,
+  RESTORE_BROMO_TOUR_ID,
+  cloneBromoTourSeed,
+} from '../server/db/migrations/bromoTourSeed';
+import { executeRestoreBromoTour } from '../server/db/migrations/restoreBromoTour';
 
 function withEnv(vars: Record<string, string | undefined>, fn: () => void) {
   const backup: Record<string, string | undefined> = {};
@@ -239,4 +247,193 @@ test('All 21 collections are registered with MongoDB indexes', () => {
   }
 });
 
-console.log(`[Verify] ✅ ${passed}/${passed} checks passed.`);
+async function runRestoreTests() {
+  const asyncTest = async (name: string, fn: () => Promise<void>) => {
+    await fn();
+    passed++;
+    console.log(`  PASS: ${name}`);
+  };
+
+  const makeMockDb = (dbName: string, initialDocs: any[] = []) => {
+    const store = new Map<string, any[]>();
+    store.set(RESTORE_BROMO_COLLECTION, initialDocs.map((d) => ({ ...d })));
+    const accessedCollections: string[] = [];
+
+    return {
+      dbName,
+      accessedCollections,
+      getDocs: (name: string) => store.get(name) || [],
+      db: {
+        collection: (name: string) => {
+          accessedCollections.push(name);
+          if (!store.has(name)) store.set(name, []);
+          const docs = store.get(name)!;
+          return {
+            countDocuments: async (filter: Record<string, any>) =>
+              docs.filter((d) => Object.entries(filter).every(([k, v]) => d[k] === v)).length,
+            updateOne: async (
+              filter: Record<string, any>,
+              update: { $setOnInsert?: Record<string, any> },
+              options?: { upsert?: boolean }
+            ) => {
+              const existing = docs.find((d) =>
+                Object.entries(filter).every(([k, v]) => d[k] === v)
+              );
+              if (existing) {
+                return { matchedCount: 1, modifiedCount: 0, upsertedCount: 0 };
+              }
+              if (options?.upsert && update.$setOnInsert) {
+                docs.push(JSON.parse(JSON.stringify(update.$setOnInsert)));
+                return { matchedCount: 0, modifiedCount: 0, upsertedCount: 1 };
+              }
+              return { matchedCount: 0, modifiedCount: 0, upsertedCount: 0 };
+            },
+            find: (filter: Record<string, any>) => ({
+              toArray: async () =>
+                docs
+                  .filter((d) => Object.entries(filter).every(([k, v]) => d[k] === v))
+                  .map((d) => ({ ...d })),
+            }),
+          };
+        },
+      } as any,
+    };
+  };
+
+  const fakeProdUri = () => ({
+    uri: 'mongodb+srv://prod_user:prod_pass@cluster.example.mongodb.net/',
+    source: 'STORAGE_MONGODB_URI' as const,
+  });
+
+  await asyncTest('Bromo seed contains strictly one sanitized Private Tour record', async () => {
+    const seed = cloneBromoTourSeed();
+    const raw = JSON.stringify(seed);
+    assert.equal(seed.id, RESTORE_BROMO_TOUR_ID);
+    assert.equal(seed.status, 'published');
+    assert.equal(seed.wniPrice, 2580000);
+    assert.equal(seed.startingPriceIDR, 2580000);
+    assert.equal(seed.wnaPriceIDR, 2845000);
+    assert.equal(seed.category, 'Private Tour');
+    assert.ok(seed.pricingConfig);
+    assert.ok(!/password|secret|token|mongodb|@gmail|@yahoo|booking_code|invoice/i.test(raw));
+  });
+
+  await asyncTest('Restore rejects non-Production environments (preview/development/unset)', async () => {
+    for (const envName of ['preview', 'development', '']) {
+      const mock = makeMockDb(RESTORE_BROMO_TARGET_DB);
+      const outcome = await executeRestoreBromoTour({
+        vercelEnv: envName,
+        resolveUri: fakeProdUri,
+        connectDb: async () => mock,
+      });
+      assert.equal(outcome.httpStatus, 403);
+      assert.equal(outcome.body.result, 'FAILED');
+      assert.equal(mock.accessedCollections.length, 0);
+    }
+  });
+
+  await asyncTest('Restore rejects mismatched database name (smartjourney_preview)', async () => {
+    const mock = makeMockDb('smartjourney_preview');
+    const outcome = await executeRestoreBromoTour({
+      vercelEnv: 'production',
+      resolveUri: fakeProdUri,
+      connectDb: async () => mock,
+    });
+    assert.equal(outcome.httpStatus, 403);
+    assert.equal(outcome.body.result, 'FAILED');
+    assert.equal(mock.accessedCollections.length, 0);
+  });
+
+  await asyncTest('Restore rejects arbitrary collection, database, or tour ID overrides', async () => {
+    const mock = makeMockDb(RESTORE_BROMO_TARGET_DB);
+    const badPayloads = [
+      { collection: 'bookings' },
+      { collection: 'admin_sessions' },
+      { id: 'tour-other-id' },
+      { tourId: 'tour-other-id' },
+      { ids: [RESTORE_BROMO_TOUR_ID, 'other'] },
+      { database: 'smartjourney_preview' },
+    ];
+    for (const payload of badPayloads) {
+      const outcome = await executeRestoreBromoTour({
+        vercelEnv: 'production',
+        requestBody: payload,
+        resolveUri: fakeProdUri,
+        connectDb: async () => mock,
+      });
+      assert.equal(outcome.httpStatus, 400);
+      assert.equal(outcome.body.result, 'FAILED');
+      assert.equal(mock.accessedCollections.length, 0);
+    }
+  });
+
+  await asyncTest('Restore fails closed when neither STORAGE_MONGODB_URI nor MONGODB_URI is available', async () => {
+    const outcome = await executeRestoreBromoTour({
+      vercelEnv: 'production',
+      resolveUri: () => null,
+    });
+    assert.equal(outcome.httpStatus, 503);
+    assert.equal(outcome.body.result, 'FAILED');
+    assert.equal(outcome.body.verifiedCount, 0);
+  });
+
+  await asyncTest('Restore is idempotent: inserts once, skips on retry without overwriting Production edits', async () => {
+    const mock = makeMockDb(RESTORE_BROMO_TARGET_DB);
+
+    const first = await executeRestoreBromoTour({
+      vercelEnv: 'production',
+      resolveUri: fakeProdUri,
+      connectDb: async () => mock,
+    });
+    assert.equal(first.httpStatus, 201);
+    assert.equal(first.body.result, 'INSERTED');
+    assert.equal(first.body.verifiedCount, 1);
+    assert.equal(first.body.verification?.idValid, true);
+    assert.equal(first.body.verification?.statusValid, true);
+    assert.equal(first.body.verification?.wniPriceValid, true);
+    assert.equal(first.body.verification?.wnaPriceValid, true);
+    assert.equal(first.body.verification?.noDuplicates, true);
+    assert.deepEqual(Array.from(new Set(mock.accessedCollections)), [RESTORE_BROMO_COLLECTION]);
+
+    // Simulate an admin editing description in Production
+    mock.getDocs(RESTORE_BROMO_COLLECTION)[0].description = 'Edited directly in Production';
+
+    const second = await executeRestoreBromoTour({
+      vercelEnv: 'production',
+      resolveUri: fakeProdUri,
+      connectDb: async () => mock,
+    });
+    assert.equal(second.httpStatus, 200);
+    assert.equal(second.body.result, 'SKIPPED_ALREADY_EXISTS');
+    assert.equal(second.body.verifiedCount, 1);
+    assert.equal(
+      mock.getDocs(RESTORE_BROMO_COLLECTION)[0].description,
+      'Edited directly in Production'
+    );
+    assert.equal(mock.getDocs(RESTORE_BROMO_COLLECTION).length, 1);
+  });
+
+  await asyncTest('Restore halts safely if duplicate documents already exist', async () => {
+    const dupA = cloneBromoTourSeed();
+    const dupB = cloneBromoTourSeed();
+    const mock = makeMockDb(RESTORE_BROMO_TARGET_DB, [dupA, dupB]);
+
+    const outcome = await executeRestoreBromoTour({
+      vercelEnv: 'production',
+      resolveUri: fakeProdUri,
+      connectDb: async () => mock,
+    });
+    assert.equal(outcome.httpStatus, 409);
+    assert.equal(outcome.body.result, 'FAILED');
+    assert.equal(outcome.body.verifiedCount, 2);
+  });
+
+  assert.equal(RESTORE_BROMO_EXPECTED.wniPrice, 2580000);
+  assert.equal(RESTORE_BROMO_EXPECTED.wnaPriceIDR, 2845000);
+  console.log(`[Verify] ✅ ${passed}/${passed} checks passed.`);
+}
+
+runRestoreTests().catch((err) => {
+  console.error('[Verify FAILED]', err);
+  process.exit(1);
+});

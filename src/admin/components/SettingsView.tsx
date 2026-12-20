@@ -230,6 +230,85 @@ export default function SettingsView({
     }
   };
 
+  // ---------------------------------------------------------------------------
+  // TEMPORARY ONE-TIME MIGRATION ACTION (SUPER ADMINISTRATOR ONLY)
+  // ---------------------------------------------------------------------------
+  const isSuperAdmin = currentRole === 'Super Administrator';
+  const [showRestoreConfirm, setShowRestoreConfirm] = useState(false);
+  const [isRestoringBromo, setIsRestoringBromo] = useState(false);
+  const [restoreOutcome, setRestoreOutcome] = useState<{
+    result: 'INSERTED' | 'SKIPPED_ALREADY_EXISTS' | 'FAILED';
+    targetDatabase?: string;
+    collection?: string;
+    tourId?: string;
+    verifiedCount: number;
+    verification?: {
+      idValid: boolean;
+      statusValid: boolean;
+      wniPriceValid: boolean;
+      wnaPriceValid: boolean;
+      noDuplicates: boolean;
+      status: string | null;
+      wniPrice: number | null;
+      wnaPriceIDR: number | null;
+      hasPricingConfig: boolean;
+    };
+    message: string;
+  } | null>(null);
+
+  const handleRestoreBromoTour = async () => {
+    if (!isSuperAdmin) {
+      triggerToast('Akses ditolak: Hanya Super Administrator yang dapat menjalankan tindakan ini.');
+      return;
+    }
+    setIsRestoringBromo(true);
+    setRestoreOutcome(null);
+    try {
+      const res = await fetch('/api/admin/migrations/restore-bromo-tour', {
+        method: 'POST',
+        headers: getAdminHeaders(),
+      });
+      const payload = await res.json().catch(() => null);
+      if (payload && (payload.result === 'INSERTED' || payload.result === 'SKIPPED_ALREADY_EXISTS' || payload.result === 'FAILED')) {
+        setRestoreOutcome({
+          result: payload.result,
+          targetDatabase: payload.targetDatabase,
+          collection: payload.collection,
+          tourId: payload.tourId,
+          verifiedCount: Number(payload.verifiedCount) || 0,
+          verification: payload.verification,
+          message: payload.message || payload.error || 'Operasi selesai.',
+        });
+        setShowRestoreConfirm(false);
+        if (payload.result === 'INSERTED') {
+          triggerToast('Private Tour berhasil dipulihkan ke smartjourney_production.');
+        } else if (payload.result === 'SKIPPED_ALREADY_EXISTS') {
+          triggerToast('Private Tour sudah ada di Production (tidak ditimpa).');
+        } else {
+          triggerToast(payload.message || payload.error || 'Pemulihan gagal.');
+        }
+        return;
+      }
+
+      const data = await handleAdminResponse(res, 'Gagal memulihkan Private Tour.');
+      setRestoreOutcome({
+        result: 'FAILED',
+        verifiedCount: 0,
+        message: data?.message || 'Respons server tidak dikenali.',
+      });
+    } catch (err: any) {
+      setShowRestoreConfirm(false);
+      setRestoreOutcome({
+        result: 'FAILED',
+        verifiedCount: 0,
+        message: err?.message || 'Gagal menghubungi endpoint pemulihan server.',
+      });
+      triggerToast(err?.message || 'Gagal menjalankan pemulihan Private Tour.');
+    } finally {
+      setIsRestoringBromo(false);
+    }
+  };
+
   return (
     <div className="space-y-6 text-left">
       {/* ------------------------------------------------------------------- */}
@@ -529,6 +608,110 @@ export default function SettingsView({
                   </button>
                 </div>
               </div>
+
+              {/* Temporary Super Administrator One-Time Recovery Control */}
+              {isSuperAdmin && (
+                <div className={`${theme.card} border border-amber-500/30 rounded-2xl p-6 space-y-4`}>
+                  <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
+                    <div className="space-y-1">
+                      <span className="inline-flex items-center gap-1.5 text-[10px] font-mono uppercase tracking-wider font-bold text-amber-500">
+                        <ShieldAlert className="h-3.5 w-3.5" />
+                        <span>Temporary Production Recovery • Super Administrator Only</span>
+                      </span>
+                      <h4 className={`text-sm font-black ${isDark ? 'text-white' : 'text-slate-900'}`}>
+                        Restore Missing Bromo Private Tour
+                      </h4>
+                      <p className={`text-xs ${theme.textSecondary} max-w-2xl`}>
+                        Menjalankan upsert idempoten (<span className="font-mono">$setOnInsert</span>) untuk tepat satu dokumen{' '}
+                        <span className="font-mono font-bold">tour-ts-one-day-amazing-sunrise-promo-bromo</span> ke koleksi{' '}
+                        <span className="font-mono font-bold">tours</span> pada{' '}
+                        <span className="font-mono font-bold">smartjourney_production</span>. Hanya berjalan di Vercel Production dan tidak akan menimpa data yang sudah ada.
+                      </p>
+                    </div>
+
+                    {!showRestoreConfirm && (
+                      <button
+                        type="button"
+                        onClick={() => setShowRestoreConfirm(true)}
+                        disabled={isRestoringBromo}
+                        className="bg-amber-500 hover:bg-amber-400 text-neutral-950 font-black text-xs px-4 py-2.5 rounded-xl transition-all shadow-md flex items-center gap-2 cursor-pointer active:scale-95 disabled:opacity-50 shrink-0"
+                      >
+                        <RefreshCw className={`h-3.5 w-3.5 ${isRestoringBromo ? 'animate-spin' : ''}`} />
+                        <span>Restore Missing Bromo Private Tour</span>
+                      </button>
+                    )}
+                  </div>
+
+                  {showRestoreConfirm && (
+                    <div className={`p-4 rounded-xl border border-amber-500/40 ${isDark ? 'bg-amber-500/10' : 'bg-amber-50'} space-y-3`}>
+                      <p className={`text-xs font-bold ${isDark ? 'text-amber-200' : 'text-amber-900'}`}>
+                        Konfirmasi: Jalankan pemulihan satu dokumen Private Tour (<span className="font-mono">tour-ts-one-day-amazing-sunrise-promo-bromo</span>) ke <span className="font-mono">smartjourney_production.tours</span>?
+                      </p>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={handleRestoreBromoTour}
+                          disabled={isRestoringBromo}
+                          className="bg-amber-500 hover:bg-amber-400 text-neutral-950 font-black text-xs px-4 py-2 rounded-lg transition-all flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                        >
+                          {isRestoringBromo ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />}
+                          <span>{isRestoringBromo ? 'Memulihkan...' : 'Ya, Jalankan Pemulihan'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setShowRestoreConfirm(false)}
+                          disabled={isRestoringBromo}
+                          className={`text-xs font-bold px-3.5 py-2 rounded-lg border cursor-pointer disabled:opacity-50 ${
+                            isDark
+                              ? 'border-neutral-700 text-neutral-300 hover:bg-neutral-800'
+                              : 'border-slate-300 text-slate-700 hover:bg-slate-100'
+                          }`}
+                        >
+                          Batal
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {restoreOutcome && (
+                    <div
+                      className={`p-4 rounded-xl border text-xs space-y-2 ${
+                        restoreOutcome.result === 'INSERTED'
+                          ? isDark
+                            ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+                            : 'border-emerald-300 bg-emerald-50 text-emerald-800'
+                          : restoreOutcome.result === 'SKIPPED_ALREADY_EXISTS'
+                          ? isDark
+                            ? 'border-sky-500/40 bg-sky-500/10 text-sky-300'
+                            : 'border-sky-300 bg-sky-50 text-sky-800'
+                          : isDark
+                          ? 'border-rose-500/40 bg-rose-500/10 text-rose-300'
+                          : 'border-rose-300 bg-rose-50 text-rose-800'
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-mono font-black text-sm">
+                          {restoreOutcome.result}
+                        </span>
+                        <span className="font-mono text-[11px]">
+                          Verified documents: <strong>{restoreOutcome.verifiedCount}</strong>
+                        </span>
+                      </div>
+                      <p className={isDark ? 'text-neutral-200' : 'text-slate-800'}>{restoreOutcome.message}</p>
+                      {restoreOutcome.verification && (
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1 font-mono text-[11px]">
+                          <div>ID valid: <strong>{restoreOutcome.verification.idValid ? 'YES' : 'NO'}</strong></div>
+                          <div>Status: <strong>{restoreOutcome.verification.status ?? '-'}</strong></div>
+                          <div>WNI: <strong>{restoreOutcome.verification.wniPrice ?? '-'}</strong></div>
+                          <div>WNA IDR: <strong>{restoreOutcome.verification.wnaPriceIDR ?? '-'}</strong></div>
+                          <div>No duplicate: <strong>{restoreOutcome.verification.noDuplicates ? 'YES' : 'NO'}</strong></div>
+                          <div>PricingConfig: <strong>{restoreOutcome.verification.hasPricingConfig ? 'YES' : 'NO'}</strong></div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           )}
 
