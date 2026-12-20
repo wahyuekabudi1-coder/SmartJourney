@@ -138,13 +138,16 @@ export class ShareToursRepository {
     return await getDB();
   }
 
-  async getAllTrips(options: { all?: boolean } = {}): Promise<ShareTourEntity[]> {
+  async getAllTrips(options: { all?: boolean; includeArchived?: boolean } = {}): Promise<ShareTourEntity[]> {
     const client = await this.db();
     let sql = 'SELECT * FROM share_tours';
     const params: any[] = [];
     if (!options.all) {
       sql += ' WHERE status = ?';
       params.push('published');
+    } else if (!options.includeArchived) {
+      sql += ' WHERE status != ?';
+      params.push('archived');
     }
     sql += ' ORDER BY created_at DESC';
     const rows = await client.query<ShareTourRow>(sql, params);

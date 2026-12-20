@@ -3167,13 +3167,16 @@ app.delete('/api/trips/:id', requireAdminAuth, requirePermission('manageTours'),
 app.get('/api/batches', async (req, res) => {
   try {
     const tripId = req.query.tripId as string | undefined;
+    const includeArchived = req.query.includeArchived === 'true';
     const batches = await shareToursRepo.getAllBatches(tripId);
     const isAdmin = checkIsAdmin(req);
+    const activeBatches = includeArchived && isAdmin
+      ? batches
+      : batches.filter((b: any) => !b.isArchived && !b.isDeleted && b.status !== 'archived');
     if (isAdmin) {
-      return res.json(batches);
+      return res.json(activeBatches);
     }
-    const publicBatches = batches.filter((b: any) => !b.isArchived && !b.isDeleted && b.status !== 'archived');
-    res.json(publicBatches.map(projectPublicBatch));
+    res.json(activeBatches.map(projectPublicBatch));
   } catch (err) {
     console.error('Failed to fetch batches from SQL database:', err);
     res.status(500).json({ error: 'Failed to fetch batches' });
