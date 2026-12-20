@@ -52,28 +52,46 @@ export default function GatheringAdminWorkspace({
   const [requests, setRequests] = useState<GatheringQuotationRequest[]>(() => getGatheringQuotationRequests());
   const [quotations, setQuotations] = useState<GatheringQuotation[]>(() => getGatheringQuotations());
 
-  const reloadData = async () => {
+  const isReloadingRef = React.useRef(false);
+  const isMountedRef = React.useRef(true);
+
+  const reloadData = React.useCallback(async () => {
+    if (isReloadingRef.current) return;
+    isReloadingRef.current = true;
     try {
       const [pkgs, reqs, quots] = await Promise.all([
         fetchGatheringPackages(true),
         fetchGatheringRequests(),
         fetchGatheringQuotations()
       ]);
-      setPackages(pkgs);
-      setRequests(reqs);
-      setQuotations(quots);
+      if (isMountedRef.current) {
+        setPackages(pkgs);
+        setRequests(reqs);
+        setQuotations(quots);
+      }
     } catch (e) {
-      setPackages(getGatheringPackages());
-      setRequests(getGatheringQuotationRequests());
-      setQuotations(getGatheringQuotations());
+      if (isMountedRef.current) {
+        setPackages(getGatheringPackages());
+        setRequests(getGatheringQuotationRequests());
+        setQuotations(getGatheringQuotations());
+      }
+    } finally {
+      isReloadingRef.current = false;
     }
-  };
+  }, []);
 
   useEffect(() => {
+    isMountedRef.current = true;
     reloadData();
-    window.addEventListener(GATHERING_STORAGE_EVENT, reloadData);
-    return () => window.removeEventListener(GATHERING_STORAGE_EVENT, reloadData);
-  }, []);
+    const handleStorageEvent = () => {
+      reloadData();
+    };
+    window.addEventListener(GATHERING_STORAGE_EVENT, handleStorageEvent);
+    return () => {
+      isMountedRef.current = false;
+      window.removeEventListener(GATHERING_STORAGE_EVENT, handleStorageEvent);
+    };
+  }, [reloadData]);
 
   // -------------------------------------------------------------
   // TAB A: PACKAGES STATE & HANDLERS

@@ -94,31 +94,41 @@ export function safeLazyImport<T extends React.ComponentType<any>>(
   return React.lazy(async () => {
     try {
       return await factory();
-    } catch (err: any) {
-      console.warn(`[Smart Journey] Dynamic import failed for chunk "${chunkName}":`, err);
+    } catch (firstErr: any) {
+      console.warn(`[Smart Journey] Dynamic import failed for chunk "${chunkName}", retrying once:`, firstErr);
 
+      // Brief retry recovers cleanly from transient dev-server restart or Vite dep optimization
       try {
-        const chunkKey = `sj_chunk_reload_${chunkName}`;
-        const lastRetry = Number(getStoredValue(chunkKey) || 0);
-        const now = Date.now();
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        return await factory();
+      } catch (err: any) {
+        console.warn(`[Smart Journey] Retry failed for chunk "${chunkName}":`, err);
 
-        // Only attempt reload if cool-down period has elapsed
-        if (!lastRetry || now - lastRetry > COOLDOWN_MS) {
-          setStoredValue(chunkKey, String(now));
-          setStoredValue(PRELOAD_RELOAD_KEY, String(now));
+        try {
+          const chunkKey = `sj_chunk_reload_${chunkName}`;
+          const lastRetry = Number(getStoredValue(chunkKey) || 0);
+          const now = Date.now();
 
-          console.warn(`[Smart Journey] Reloading page once to fetch latest chunk for "${chunkName}"...`);
-          window.location.reload();
+          // Only attempt reload if cool-down period has elapsed
+          if (!lastRetry || now - lastRetry > COOLDOWN_MS) {
+            setStoredValue(chunkKey, String(now));
+            setStoredValue(PRELOAD_RELOAD_KEY, String(now));
 
-          // Return unresolved promise while browser is unregistering to prevent unhandled React render crashes
-          return new Promise<{ default: T }>(() => {});
+            console.warn(`[Smart Journey] Reloading page once to fetch latest chunk for "${chunkName}"...`);
+            window.location.reload();
+
+            // Never hang Suspense forever if iframe throttles/blocks reload: surface error after 3s
+            return await new Promise<{ default: T }>((_resolve, reject) => {
+              setTimeout(() => reject(err), 3000);
+            });
+          }
+        } catch (guardErr) {
+          console.error(`[Smart Journey] Error evaluating reload cooldown for chunk "${chunkName}":`, guardErr);
         }
-      } catch (guardErr) {
-        console.error(`[Smart Journey] Error evaluating reload cooldown for chunk "${chunkName}":`, guardErr);
-      }
 
-      // If already reloaded recently and still failing, throw to Error Boundary
-      throw err;
+        // If already reloaded recently and still failing, throw to Error Boundary
+        throw err;
+      }
     }
   });
 }

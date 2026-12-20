@@ -144,6 +144,28 @@ export default function TourDetailView({ tourId, onBack }: TourDetailViewProps) 
       }];
     }
 
+    const hasObjectDayGroups = itineraryArray.some(
+      (item: any) => item && typeof item === 'object' && Array.isArray(item.activities)
+    );
+    if (hasObjectDayGroups) {
+      return itineraryArray
+        .filter((item: any) => item && typeof item === 'object')
+        .map((item: any, dayIdx: number) => {
+          const dayNum = Number(item.day || item.dayNum) || dayIdx + 1;
+          const activities = Array.isArray(item.activities) ? item.activities : [];
+          return {
+            dayNum,
+            dayTitle: String(item.title || item.dayTitle || `Agenda Hari Ke-${dayNum}`),
+            activities: activities.map((act: any, idx: number) => ({
+              time: String(act?.time || `Tahap ${idx + 1}`),
+              title: String(act?.title || ''),
+              desc: String(act?.description || act?.desc || ''),
+              iconType: (idx === 0 ? 'pickup' : idx === activities.length - 1 ? 'transfer' : 'trek') as any
+            }))
+          };
+        });
+    }
+
     const hasStructuredItems = itineraryArray.some(item => typeof item === 'string' && item.startsWith('Day ') && item.includes('|'));
     
     if (hasStructuredItems) {
@@ -244,9 +266,10 @@ export default function TourDetailView({ tourId, onBack }: TourDetailViewProps) 
     })()
   };
 
-  const wniPricing = calculatePrivateTourPricing(tour, 'WNI', 1, currentMultiplier);
-  const wnaChinaPricing = calculatePrivateTourPricing(tour, 'WNA_CHINA', 1, currentMultiplier);
-  const wnaEuropePricing = calculatePrivateTourPricing(tour, 'WNA_EUROPE', 1, currentMultiplier);
+  const maxGuestsAllowed = Math.max(100, tour.publicPricing?.maxPax || tour.pricingConfig?.maxPax || 100);
+  const wniPricing = calculatePrivateTourPricing(tour, 'WNI', guestCount, currentMultiplier);
+  const wnaChinaPricing = calculatePrivateTourPricing(tour, 'WNA_CHINA', guestCount, currentMultiplier);
+  const wnaEuropePricing = calculatePrivateTourPricing(tour, 'WNA_EUROPE', guestCount, currentMultiplier);
 
   const packageTiers = [
     {
@@ -255,6 +278,8 @@ export default function TourDetailView({ tourId, onBack }: TourDetailViewProps) 
       description: 'Paket tur privat khusus Warga Negara Indonesia (KTP / Paspor RI).',
       priceUSD: wniPricing.unitPriceUSD,
       priceIDR: wniPricing.unitPriceIDR,
+      totalPriceUSD: wniPricing.totalPriceUSD,
+      totalPriceIDR: wniPricing.totalPriceIDR,
       features: [
         'Transportasi privat AC dingin (Avanza / Innova)',
         'Jeep 4x4 Privat khusus grup Anda',
@@ -268,6 +293,8 @@ export default function TourDetailView({ tourId, onBack }: TourDetailViewProps) 
       description: 'Paket tur privat khusus wisatawan China Daratan (ID WeChat & RED ID).',
       priceUSD: wnaChinaPricing.unitPriceUSD,
       priceIDR: wnaChinaPricing.unitPriceIDR,
+      totalPriceUSD: wnaChinaPricing.totalPriceUSD,
+      totalPriceIDR: wnaChinaPricing.totalPriceIDR,
       features: [
         'Transportasi privat AC dingin (Avanza / Innova)',
         'Jeep 4x4 Privat khusus grup Anda',
@@ -282,6 +309,8 @@ export default function TourDetailView({ tourId, onBack }: TourDetailViewProps) 
       description: 'Paket tur privat wisatawan mancanegara internasional (WhatsApp & Paspor).',
       priceUSD: wnaEuropePricing.unitPriceUSD,
       priceIDR: wnaEuropePricing.unitPriceIDR,
+      totalPriceUSD: wnaEuropePricing.totalPriceUSD,
+      totalPriceIDR: wnaEuropePricing.totalPriceIDR,
       features: [
         'Transportasi privat AC dingin (Avanza / Innova)',
         'Jeep 4x4 Privat khusus grup Anda',
@@ -346,7 +375,10 @@ export default function TourDetailView({ tourId, onBack }: TourDetailViewProps) 
       price: selectedPricing.unitPriceUSD,
       wnaPrice: selectedPricing.unitPriceUSD,
       startingPriceIDR: selectedPricing.unitPriceIDR,
-      wniPrice: selectedPricing.unitPriceIDR
+      wniPrice: selectedPricing.unitPriceIDR,
+      wnaPriceIDR: tour.wnaPriceIDR,
+      pricingConfig: tour.pricingConfig,
+      publicPricing: tour.publicPricing
     };
 
     const mappedNationality: 'WNI' | 'WNA_CHINA' | 'WNA_EUROPE' = 
@@ -1147,7 +1179,7 @@ export default function TourDetailView({ tourId, onBack }: TourDetailViewProps) 
                   <span className="text-xs font-bold text-gray-900 min-w-[45px] text-center">{guestCount} Pax</span>
                   <button
                     type="button"
-                    onClick={() => setGuestCount(prev => Math.min(25, prev + 1))}
+                    onClick={() => setGuestCount(prev => Math.min(maxGuestsAllowed, prev + 1))}
                     className="h-8 w-8 bg-white text-gray-800 hover:bg-gray-200 border border-gray-200 rounded-lg text-sm font-bold flex items-center justify-center transition-all cursor-pointer"
                   >
                     +
@@ -1193,7 +1225,7 @@ export default function TourDetailView({ tourId, onBack }: TourDetailViewProps) 
                       <span className="text-[10px] text-gray-600 font-mono">Total Booking ({guestCount} Pax)</span>
                     </div>
                     <span className="text-base sm:text-lg font-black text-[#315B4F]">
-                      {formatPrice(selectedTier.priceUSD * guestCount, selectedTier.priceIDR * guestCount)}
+                      {formatPrice(selectedTier.totalPriceUSD, selectedTier.totalPriceIDR)}
                     </span>
                   </div>
 
@@ -1366,7 +1398,7 @@ export default function TourDetailView({ tourId, onBack }: TourDetailViewProps) 
                   <span className="text-gray-300 font-normal">({guestCount} Pax • {selectedTierId === 'WNI' ? 'Domestic' : 'Foreigner'})</span>
                 </span>
                 <span className="text-sm sm:text-base font-black text-white truncate">
-                  {formatPrice(selectedTier.priceUSD * guestCount, selectedTier.priceIDR * guestCount)}
+                  {formatPrice(selectedTier.totalPriceUSD, selectedTier.totalPriceIDR)}
                 </span>
               </>
             ) : (

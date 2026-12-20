@@ -5,30 +5,69 @@
  * automatic 401/403 session expiration detection, and safe server error reporting.
  */
 
+import { fetchWithBackoff, recordRateLimitCooldown } from './rateLimitFetch';
+
 export const ADMIN_AUTH_EXPIRED_EVENT = 'sj:admin-auth-expired';
+
+const memoryStorage = new Map<string, string>();
+
+function safeGetStorage(key: string): string {
+  if (typeof window === 'undefined') return '';
+  try {
+    const val = window.localStorage.getItem(key);
+    if (val !== null) return val;
+  } catch {
+    // Fallback to in-memory storage when localStorage is blocked in sandboxed/third-party iframe
+  }
+  return memoryStorage.get(key) || '';
+}
+
+function safeSetStorage(key: string, value: string): void {
+  memoryStorage.set(key, value);
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(key, value);
+  } catch {
+    // Keep in-memory fallback active
+  }
+}
+
+function safeRemoveStorage(key: string): void {
+  memoryStorage.delete(key);
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.removeItem(key);
+  } catch {
+    // Ignore storage restriction errors
+  }
+}
 
 export function getAdminToken(): string {
   if (typeof window === 'undefined') return '';
   return (
-    localStorage.getItem('smart_journey_admin_token') ||
-    localStorage.getItem('smartjourney_admin_token') ||
+    safeGetStorage('smart_journey_admin_token') ||
+    safeGetStorage('smartjourney_admin_token') ||
     ''
   );
 }
 
 export function clearAdminSession(): void {
   if (typeof window === 'undefined') return;
-  localStorage.removeItem('smartjourney_admin_unlocked');
-  localStorage.removeItem('smart_journey_admin_token');
-  localStorage.removeItem('smartjourney_admin_token');
-  window.dispatchEvent(new CustomEvent(ADMIN_AUTH_EXPIRED_EVENT));
+  safeRemoveStorage('smartjourney_admin_unlocked');
+  safeRemoveStorage('smart_journey_admin_token');
+  safeRemoveStorage('smartjourney_admin_token');
+  try {
+    window.dispatchEvent(new CustomEvent(ADMIN_AUTH_EXPIRED_EVENT));
+  } catch {
+    // Ignore event dispatch issues
+  }
 }
 
 export function saveAdminSessionToken(token: string): void {
   if (typeof window === 'undefined' || !token) return;
-  localStorage.setItem('smartjourney_admin_unlocked', 'true');
-  localStorage.setItem('smart_journey_admin_token', token);
-  localStorage.setItem('smartjourney_admin_token', token);
+  safeSetStorage('smartjourney_admin_unlocked', 'true');
+  safeSetStorage('smart_journey_admin_token', token);
+  safeSetStorage('smartjourney_admin_token', token);
 }
 
 export function getAdminHeaders(): Record<string, string> {
@@ -40,7 +79,7 @@ export function getAdminHeaders(): Record<string, string> {
     headers['Authorization'] = `Bearer ${token}`;
   }
   if (typeof window !== 'undefined') {
-    const role = localStorage.getItem('smartjourney_active_role');
+    const role = safeGetStorage('smartjourney_active_role');
     if (role) {
       headers['X-Admin-Role'] = role;
     }
@@ -50,7 +89,8 @@ export function getAdminHeaders(): Record<string, string> {
 
 /**
  * Validates the admin session against the authoritative server endpoint.
- * Returns true if valid, false if expired or invalid (and automatically clears client tokens).
+ * Returns true if valid, false if expired or invalid (and clears client tokens only on 401/403).
+ * Uses bounded exponential backoff respecting Retry-After on HTTP 429 and an 8-second timeout.
  */
 export async function verifyAdminSession(): Promise<boolean> {
   const token = getAdminToken();
@@ -60,11 +100,15 @@ export async function verifyAdminSession(): Promise<boolean> {
   }
 
   try {
-    const res = await fetch('/api/auth/verify', {
+    const res = await fetchWithBackoff('/api/auth/verify', {
       method: 'GET',
       headers: {
         'Authorization': `Bearer ${token}`
-      }
+      },
+      timeoutMs: 8000,
+      maxRetries: 2,
+      baseDelayMs: 1200,
+      dedupe: true
     });
 
     if (res.ok) {
@@ -72,6 +116,13 @@ export async function verifyAdminSession(): Promise<boolean> {
       if (data && (data.valid || data.authenticated)) {
         return true;
       }
+    }
+
+    // Do NOT wipe a valid token on transient HTTP 429 rate-limit from proxy
+    if (res.status === 429) {
+      recordRateLimitCooldown(res, 5000);
+      console.warn('[AdminAuth] Session verification temporarily rate-limited (HTTP 429).');
+      return true;
     }
 
     clearAdminSession();
@@ -87,6 +138,7 @@ export async function verifyAdminSession(): Promise<boolean> {
  * Consistent response handler for all Admin CRUD operations.
  * - On 401: clears stale session and throws 'Session admin telah berakhir. Silakan login kembali.'
  * - On 403: throws HTTP 403 Forbidden role permission error without terminating session.
+ * - On 429: records cooldown honoring Retry-After and surfaces friendly wait message.
  * - On 400: throws specific server validation error message.
  * - On 500: throws safe server error message.
  * - On 2xx: returns parsed JSON response.
@@ -97,6 +149,13 @@ export async function handleAdminResponse<T = any>(
 ): Promise<T> {
   if (res.ok) {
     return (await res.json()) as T;
+  }
+
+  // Handle Rate Limit (429) without terminating valid admin session
+  if (res.status === 429) {
+    const waitMs = recordRateLimitCooldown(res, 5000);
+    const waitSec = Math.max(1, Math.ceil(waitMs / 1000));
+    throw new Error(`Permintaan terlalu cepat (HTTP 429). Silakan tunggu ${waitSec} detik lalu coba lagi.`);
   }
 
   // Handle Authentication Failure (401: Invalid/Expired Session)

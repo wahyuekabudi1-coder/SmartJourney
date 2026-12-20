@@ -7,6 +7,7 @@ import {
   Mail, MapPin, Share2, HelpCircle, FileText, Database
 } from 'lucide-react';
 import { getAdminHeaders, handleAdminResponse } from '../../utils/adminAuth';
+import { fetchWithBackoff } from '../../utils/rateLimitFetch';
 import { Review } from '../../types';
 import { PartnerApp, PARTNERS_DATA_VERSION, OFFICIAL_PARTNERS } from '../../data/partnersData';
 import { SocialMediaItem, getStoredSocialMedia, saveStoredSocialMedia } from '../../data/socialMediaData';
@@ -60,26 +61,33 @@ export default function MarketingView({
   const [promoError, setPromoError] = useState<string | null>(null);
   const [isSavingPromo, setIsSavingPromo] = useState<boolean>(false);
 
+  const triggerToastRef = React.useRef(triggerToast);
+  useEffect(() => {
+    triggerToastRef.current = triggerToast;
+  }, [triggerToast]);
+
   // Fetch all promo codes from backend API (GET /api/admin/promos)
   const fetchPromos = useCallback(async () => {
     setLoadingPromos(true);
     setPromoError(null);
     try {
-      const res = await fetch('/api/admin/promos', {
-        headers: getAdminHeaders()
+      const res = await fetchWithBackoff('/api/admin/promos', {
+        headers: getAdminHeaders(),
+        dedupe: true,
+        maxRetries: 2
       });
       const data = await handleAdminResponse<PromoCode[]>(res, 'Gagal memuat daftar kode promo.');
       setPromoCodes(Array.isArray(data) ? data : []);
     } catch (err: any) {
       console.error('Error fetching promo codes:', err);
       setPromoError(err.message || 'Gagal memuat kode promo dari database server.');
-      triggerToast(err.message || 'Gagal memuat kode promo');
+      triggerToastRef.current(err.message || 'Gagal memuat kode promo');
     } finally {
       setLoadingPromos(false);
     }
-  }, [triggerToast]);
+  }, []);
 
-  // Load promos on mount
+  // Load promos once on mount
   useEffect(() => {
     fetchPromos();
   }, [fetchPromos]);

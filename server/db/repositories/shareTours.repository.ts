@@ -5,6 +5,7 @@
 
 import { DatabaseClient, ShareTourRow, BatchRow } from '../types';
 import { getDB } from '../pool';
+import { ServicePricingConfig } from '../../../src/utils/servicePricingEngine';
 
 export interface ShareTourEntity {
   id: string;
@@ -12,6 +13,7 @@ export interface ShareTourEntity {
   slug: string;
   location: string;
   category: string;
+  subcategory?: string;
   duration: string;
   days: number;
   nights: number;
@@ -21,6 +23,12 @@ export interface ShareTourEntity {
   highlight: string[];
   included: string[];
   excluded: string[];
+  facilities?: string[];
+  pickupLocation?: string;
+  departureInfo?: string;
+  additionalInfo?: string;
+  bookingInfo?: string;
+  pricingConfig?: ServicePricingConfig | null;
   faq: any[];
   status: string;
   startingPrice: number;
@@ -56,6 +64,17 @@ function parseJsonArray<T = any>(val: any): T[] {
   }
 }
 
+function parseJsonObject<T = any>(val: any): T | null {
+  if (!val) return null;
+  if (typeof val === 'object') return val as T;
+  if (typeof val !== 'string') return null;
+  try {
+    return JSON.parse(val) as T;
+  } catch {
+    return null;
+  }
+}
+
 function rowToShareTour(row: ShareTourRow): ShareTourEntity {
   let highlightArr = parseJsonArray<string>(row.highlight);
   if (highlightArr.length === 0 && row.highlight && typeof row.highlight === 'string') {
@@ -67,6 +86,7 @@ function rowToShareTour(row: ShareTourRow): ShareTourEntity {
     slug: row.slug,
     location: row.location || '',
     category: row.category || 'Open Trip',
+    subcategory: row.subcategory || undefined,
     duration: row.duration || '1D',
     days: Number(row.days) || 1,
     nights: Number(row.nights) || 0,
@@ -76,6 +96,12 @@ function rowToShareTour(row: ShareTourRow): ShareTourEntity {
     highlight: highlightArr,
     included: parseJsonArray<string>(row.included),
     excluded: parseJsonArray<string>(row.excluded),
+    facilities: parseJsonArray<string>(row.facilities),
+    pickupLocation: row.pickup_location || undefined,
+    departureInfo: row.departure_info || undefined,
+    additionalInfo: row.additional_info || undefined,
+    bookingInfo: row.booking_info || undefined,
+    pricingConfig: parseJsonObject<ServicePricingConfig>(row.pricing_config),
     faq: parseJsonArray<any>(row.faq),
     status: row.status || 'published',
     startingPrice: Number(row.starting_price_usd) || 0,
@@ -130,7 +156,6 @@ export class ShareToursRepository {
     if (!idOrSlug) return null;
     const cleanId = String(idOrSlug).trim();
 
-    // 1. Primary: search by exact id
     const byIdRows = await client.query<ShareTourRow>(
       'SELECT * FROM share_tours WHERE id = ? LIMIT 1',
       [cleanId]
@@ -139,7 +164,6 @@ export class ShareToursRepository {
       return rowToShareTour(byIdRows[0]);
     }
 
-    // 2. Secondary: search by slug for friendly URLs
     const bySlugRows = await client.query<ShareTourRow>(
       'SELECT * FROM share_tours WHERE slug = ? LIMIT 1',
       [cleanId]
@@ -166,10 +190,11 @@ export class ShareToursRepository {
 
     const sql = `
       INSERT INTO share_tours (
-        id, title, slug, location, category, duration, days, nights, description,
-        cover_image, gallery, highlight, included, excluded, faq, status,
-        starting_price_idr, starting_price_usd, wna_price_idr, itinerary, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        id, title, slug, location, category, subcategory, duration, days, nights, description,
+        cover_image, gallery, highlight, included, excluded, facilities,
+        pickup_location, departure_info, additional_info, booking_info, pricing_config,
+        faq, status, starting_price_idr, starting_price_usd, wna_price_idr, itinerary, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `;
 
     const params = [
@@ -178,6 +203,7 @@ export class ShareToursRepository {
       slug,
       trip.location || '',
       trip.category || 'Open Trip',
+      trip.subcategory || null,
       trip.duration || '1D',
       Number(trip.days) || 1,
       Number(trip.nights) || 0,
@@ -187,6 +213,12 @@ export class ShareToursRepository {
       JSON.stringify(trip.highlight || []),
       JSON.stringify(trip.included || []),
       JSON.stringify(trip.excluded || []),
+      JSON.stringify(trip.facilities || []),
+      trip.pickupLocation || null,
+      trip.departureInfo || null,
+      trip.additionalInfo || null,
+      trip.bookingInfo || null,
+      trip.pricingConfig ? JSON.stringify(trip.pricingConfig) : null,
       JSON.stringify(trip.faq || []),
       trip.status || 'published',
       wniPriceIDR,
@@ -217,12 +249,15 @@ export class ShareToursRepository {
       ? Math.round(wnaPriceIDR / 16000) 
       : (wniPriceIDR > 0 ? Math.round(wniPriceIDR / 16000) : existing.startingPrice);
 
+    const nextPricingConfig = trip.pricingConfig !== undefined ? trip.pricingConfig : existing.pricingConfig;
+
     const sql = `
       UPDATE share_tours SET
         title = ?,
         slug = ?,
         location = ?,
         category = ?,
+        subcategory = ?,
         duration = ?,
         days = ?,
         nights = ?,
@@ -232,6 +267,12 @@ export class ShareToursRepository {
         highlight = ?,
         included = ?,
         excluded = ?,
+        facilities = ?,
+        pickup_location = ?,
+        departure_info = ?,
+        additional_info = ?,
+        booking_info = ?,
+        pricing_config = ?,
         faq = ?,
         status = ?,
         starting_price_idr = ?,
@@ -247,6 +288,7 @@ export class ShareToursRepository {
       trip.slug !== undefined ? trip.slug : existing.slug,
       trip.location !== undefined ? trip.location : existing.location,
       trip.category !== undefined ? trip.category : existing.category,
+      trip.subcategory !== undefined ? (trip.subcategory || null) : (existing.subcategory || null),
       trip.duration !== undefined ? trip.duration : existing.duration,
       trip.days !== undefined ? Number(trip.days) : existing.days,
       trip.nights !== undefined ? Number(trip.nights) : existing.nights,
@@ -256,6 +298,12 @@ export class ShareToursRepository {
       JSON.stringify(trip.highlight !== undefined ? trip.highlight : existing.highlight),
       JSON.stringify(trip.included !== undefined ? trip.included : existing.included),
       JSON.stringify(trip.excluded !== undefined ? trip.excluded : existing.excluded),
+      JSON.stringify(trip.facilities !== undefined ? trip.facilities : (existing.facilities || [])),
+      trip.pickupLocation !== undefined ? (trip.pickupLocation || null) : (existing.pickupLocation || null),
+      trip.departureInfo !== undefined ? (trip.departureInfo || null) : (existing.departureInfo || null),
+      trip.additionalInfo !== undefined ? (trip.additionalInfo || null) : (existing.additionalInfo || null),
+      trip.bookingInfo !== undefined ? (trip.bookingInfo || null) : (existing.bookingInfo || null),
+      nextPricingConfig ? JSON.stringify(nextPricingConfig) : null,
       JSON.stringify(trip.faq !== undefined ? trip.faq : existing.faq),
       trip.status !== undefined ? trip.status : existing.status,
       wniPriceIDR,
@@ -270,11 +318,62 @@ export class ShareToursRepository {
     return await this.getTripById(id);
   }
 
-  async deleteTrip(id: string): Promise<{ success: boolean; mode: 'archived' | 'deleted' }> {
+  async duplicateTrip(id: string): Promise<ShareTourEntity | null> {
+    const existing = await this.getTripById(id);
+    if (!existing) return null;
+    const suffix = `${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+    return await this.createTrip({
+      ...existing,
+      id: `trip-${suffix}`,
+      slug: `${existing.slug}-copy-${suffix}`,
+      title: `${existing.title} (Salinan)`,
+      status: 'draft',
+      createdAt: new Date().toISOString()
+    });
+  }
+
+  async getTripBookingCount(id: string): Promise<number> {
     const client = await this.db();
+    const batches = await this.getAllBatches(id);
+    const batchIds = batches.map(b => b.id);
+    let total = 0;
+    const directRows = await client.query<{ c: number }>(
+      'SELECT COUNT(*) AS c FROM bookings WHERE service_id = ? OR details LIKE ?',
+      [id, `%"tripId":"${id}"%`]
+    );
+    total += Number(directRows[0]?.c || 0);
+    for (const bid of batchIds) {
+      const bRows = await client.query<{ c: number }>(
+        'SELECT COUNT(*) AS c FROM bookings WHERE service_id = ?',
+        [bid]
+      );
+      total += Number(bRows[0]?.c || 0);
+    }
+    return total;
+  }
+
+  async deleteTrip(id: string): Promise<{ success: boolean; mode: 'archived' | 'deleted'; bookingCount: number }> {
+    const client = await this.db();
+    const existing = await this.getTripById(id);
+    if (!existing) return { success: false, mode: 'deleted', bookingCount: 0 };
+
+    const bookingCount = await this.getTripBookingCount(id);
+    if (bookingCount > 0) {
+      // Soft-archive to protect historical bookings
+      await client.execute(
+        'UPDATE share_tours SET status = ?, updated_at = ? WHERE id = ?',
+        ['archived', new Date().toISOString(), id]
+      );
+      await client.execute(
+        'UPDATE batches SET status = ?, updated_at = ? WHERE trip_id = ?',
+        ['archived', new Date().toISOString(), id]
+      );
+      return { success: true, mode: 'archived', bookingCount };
+    }
+
     await client.execute('DELETE FROM batches WHERE trip_id = ?', [id]);
     const res = await client.execute('DELETE FROM share_tours WHERE id = ?', [id]);
-    return { success: res.affectedRows > 0, mode: 'deleted' };
+    return { success: res.affectedRows > 0, mode: 'deleted', bookingCount: 0 };
   }
 
   // Batches

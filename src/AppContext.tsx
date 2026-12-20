@@ -9,6 +9,7 @@ import {
 import { TOURS, REVIEWS } from './data';
 import { EXCHANGE_RATE_USD_TO_IDR, EXCHANGE_RATE_USD_TO_CNY, ENABLE_FOREIGN_CURRENCIES } from './utils/pricingUtils';
 import { getAdminHeaders, handleAdminResponse, getAdminToken } from './utils/adminAuth';
+import { fetchWithBackoff } from './utils/rateLimitFetch';
 import type { BlogPost } from './blogData';
 
 interface AppContextProps {
@@ -31,10 +32,11 @@ interface AppContextProps {
   updateBookingStatus: (id: string, status: string, paymentStatus?: string) => Promise<void> | void;
   formatPrice: (usdPrice: number, idrPrice: number) => string;
   tours: Tour[];
-  addTour: (tour: Tour) => Promise<void> | void;
-  updateTour: (tour: Tour) => Promise<void> | void;
-  deleteTour: (id: string) => Promise<void> | void;
-  setTourStatus: (id: string, status: 'published' | 'draft' | 'unpublished') => Promise<void> | void;
+  addTour: (tour: Tour) => Promise<Tour> | Promise<void> | void;
+  updateTour: (tour: Tour) => Promise<Tour> | Promise<void> | void;
+  deleteTour: (id: string) => Promise<{ success?: boolean; mode?: string; bookingCount?: number; message?: string } | void> | void;
+  duplicateTour: (id: string) => Promise<Tour>;
+  setTourStatus: (id: string, status: 'published' | 'draft' | 'unpublished' | 'archived') => Promise<void> | void;
   refreshTours: () => Promise<void>;
   schedules: any[];
   addSchedule: (schedule: any) => void;
@@ -108,39 +110,45 @@ interface AppContextProps {
 
 const AppContext = createContext<AppContextProps | undefined>(undefined);
 
-// Clean Admin State migration: purge legacy dummy seeds
+// Clean Admin State migration: purge legacy dummy seeds (safe against restricted iframe storage)
 const CLEAN_STATE_KEY = 'sj_clean_state_v1';
-if (typeof window !== 'undefined' && localStorage.getItem(CLEAN_STATE_KEY) !== 'true') {
-  const dummyKeys = [
-    'smartjourney_tours',
-    'smartjourney_bookings',
-    'smartjourney_reviews',
-    'smartjourney_logs',
-    'sj_airport_routes',
-    'sj_taxi_master_areas',
-    'sj_taxi_master_destinations',
-    'sj_taxi_pricing_rules',
-    'sj_taxi_area_rules',
-    'sj_taxi_import_history',
-    'sj_rental_cities',
-    'sj_rental_locations',
-    'sj_rental_categories_v3',
-    'sj_rental_vehicles_v3',
-    'sj_rental_addons',
-    'sj_rental_zone_pricing',
-    'sj_promo_coupons',
-    'sj_finance_ledger',
-    'sj_fleet_vehicles',
-    'sj_driver_profiles',
-    'sj_tour_guides',
-    'sj_customer_profiles',
-    'sj_custom_ledger_tours',
-    'smartjourney_schedules'
-  ];
-  dummyKeys.forEach(k => {
-    try { localStorage.removeItem(k); } catch(e){}
-  });
-  try { localStorage.setItem(CLEAN_STATE_KEY, 'true'); } catch(e){}
+if (typeof window !== 'undefined') {
+  try {
+    if (localStorage.getItem(CLEAN_STATE_KEY) !== 'true') {
+      const dummyKeys = [
+        'smartjourney_tours',
+        'smartjourney_bookings',
+        'smartjourney_reviews',
+        'smartjourney_logs',
+        'sj_airport_routes',
+        'sj_taxi_master_areas',
+        'sj_taxi_master_destinations',
+        'sj_taxi_pricing_rules',
+        'sj_taxi_area_rules',
+        'sj_taxi_import_history',
+        'sj_rental_cities',
+        'sj_rental_locations',
+        'sj_rental_categories_v3',
+        'sj_rental_vehicles_v3',
+        'sj_rental_addons',
+        'sj_rental_zone_pricing',
+        'sj_promo_coupons',
+        'sj_finance_ledger',
+        'sj_fleet_vehicles',
+        'sj_driver_profiles',
+        'sj_tour_guides',
+        'sj_customer_profiles',
+        'sj_custom_ledger_tours',
+        'smartjourney_schedules'
+      ];
+      dummyKeys.forEach(k => {
+        try { localStorage.removeItem(k); } catch(e){}
+      });
+      try { localStorage.setItem(CLEAN_STATE_KEY, 'true'); } catch(e){}
+    }
+  } catch {
+    // Ignore SecurityError when third-party/iframe localStorage is blocked
+  }
 }
 
 /**
@@ -221,6 +229,9 @@ function getInitialActivePage(): ActivePage {
   if (cleanPath === 'bookings') {
     return 'bookings';
   }
+  if (cleanPath === 'admin') {
+    return 'admin';
+  }
   const validPages: ActivePage[] = ['home', 'tours', 'share-tour', 'event-gathering', 'airport', 'taxi', 'partnerships', 'contact', 'bookings', 'car-rental', 'about', 'admin', 'blog'];
   if (validPages.includes(hash as ActivePage)) {
     return hash as ActivePage;
@@ -252,7 +263,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       try { localStorage.setItem('sj_currency', 'IDR'); } catch(e){}
       return 'IDR';
     }
-    return (localStorage.getItem('sj_currency') as 'USD' | 'IDR' | 'CNY') || 'IDR';
+    try {
+      return (localStorage.getItem('sj_currency') as 'USD' | 'IDR' | 'CNY') || 'IDR';
+    } catch {
+      return 'IDR';
+    }
   });
 
   const setCurrency = (curr: 'USD' | 'IDR' | 'CNY') => {
@@ -261,7 +276,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return;
     }
     setCurrencyState(curr);
-    localStorage.setItem('sj_currency', curr);
+    try { localStorage.setItem('sj_currency', curr); } catch {}
   };
   const [isPrivacyOpen, setPrivacyOpen] = useState(false);
   const [isTermsOpen, setTermsOpen] = useState(false);
@@ -383,15 +398,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   // Server fetch for Main Website Tours (authoritative source)
   const refreshTours = useCallback(async () => {
     try {
-      const adminToken = typeof window !== 'undefined'
-        ? (localStorage.getItem('smart_journey_admin_token') || localStorage.getItem('smartjourney_admin_token') || '')
-        : '';
+      const adminToken = getAdminToken();
       const headers: Record<string, string> = {};
       if (adminToken) {
         headers['Authorization'] = `Bearer ${adminToken}`;
       }
       const url = adminToken ? '/api/main-tours?all=true' : '/api/main-tours';
-      const res = await fetch(url, { headers });
+      const res = await fetchWithBackoff(url, { headers, dedupe: true, maxRetries: 2 });
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data)) {
@@ -404,7 +417,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       } else if (adminToken && (res.status === 401 || res.status === 403)) {
         // Stale or expired admin token in localStorage must not block customer/public tour visibility
         console.warn(`[Auth Notice] Admin request with ?all=true returned HTTP ${res.status}. Falling back to public published tours.`);
-        const pubRes = await fetch('/api/main-tours');
+        const pubRes = await fetchWithBackoff('/api/main-tours', { dedupe: true, maxRetries: 2 });
         if (pubRes.ok) {
           const pubData = await pubRes.json();
           if (Array.isArray(pubData)) {
@@ -430,7 +443,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     try {
       const headers = getAdminHeaders();
-      const res = await fetch('/api/bookings', { headers });
+      const res = await fetchWithBackoff('/api/bookings', { headers, dedupe: true, maxRetries: 2 });
       if (res.ok) {
         const serverBookings = await res.json();
         if (Array.isArray(serverBookings)) {
@@ -438,7 +451,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       } else if (res.status === 401 || res.status === 403) {
         // Expected for unauthenticated public customers: full bookings list is admin-only
-      } else {
+      } else if (res.status !== 429) {
         console.error(`[API Error] Failed to fetch bookings from server: HTTP ${res.status}`);
       }
     } catch (err) {
@@ -449,8 +462,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   // Server fetch for Reviews
   const refreshReviews = useCallback(async () => {
     try {
-      const res = await fetch('/api/reviews', {
-        headers: getAdminHeaders()
+      const res = await fetchWithBackoff('/api/reviews', {
+        headers: getAdminHeaders(),
+        dedupe: true,
+        maxRetries: 2
       });
       if (res.ok) {
         const data = await res.json();
@@ -469,7 +484,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const refreshGoogleReviews = useCallback(async (force = false) => {
     setIsLoadingGoogleReviews(true);
     try {
-      const res = await fetch(`/api/reviews/google${force ? '?refresh=true' : ''}`);
+      const res = await fetchWithBackoff(`/api/reviews/google${force ? '?refresh=true' : ''}`, {
+        dedupe: !force,
+        maxRetries: 2
+      });
       if (res.ok) {
         const data: GoogleReviewsData = await res.json();
         setGoogleReviews(data);
@@ -484,7 +502,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   // Server fetch for Service Limits
   const refreshServiceLimits = useCallback(async () => {
     try {
-      const res = await fetch('/api/service-limits');
+      const res = await fetchWithBackoff('/api/service-limits', { dedupe: true, maxRetries: 2 });
       if (res.ok) {
         const data = await res.json();
         if (data && typeof data === 'object') {
@@ -501,13 +519,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [schedules, setSchedules] = useState<any[]>([]);
 
   const [logs, setLogs] = useState<any[]>(() => {
-    const stored = typeof window !== 'undefined' ? localStorage.getItem('smartjourney_logs') : null;
-    if (stored) {
-      try {
+    try {
+      const stored = typeof window !== 'undefined' ? localStorage.getItem('smartjourney_logs') : null;
+      if (stored) {
         return JSON.parse(stored);
-      } catch (e) {
-        console.error('Failed to parse logs', e);
       }
+    } catch (e) {
+      // Ignore parse or storage restriction errors
     }
     return [];
   });
@@ -544,7 +562,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const refreshRentals = useCallback(async () => {
     try {
-      const res = await fetch('/api/rentals?all=true');
+      const res = await fetchWithBackoff('/api/rentals?all=true', { dedupe: true, maxRetries: 2 });
       if (res.ok) {
         const data = await res.json();
         if (data && typeof data === 'object') {
@@ -566,8 +584,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const refreshAirports = useCallback(async () => {
     try {
       const [resAirports, resRoutes] = await Promise.all([
-        fetch('/api/airports'),
-        fetch('/api/airport-routes?all=true')
+        fetchWithBackoff('/api/airports', { dedupe: true, maxRetries: 2 }),
+        fetchWithBackoff('/api/airport-routes?all=true', { dedupe: true, maxRetries: 2 })
       ]);
       if (resAirports.ok) {
         const dataAirports = await resAirports.json();
@@ -590,7 +608,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const refreshTaxi = useCallback(async () => {
     try {
-      const res = await fetch('/api/taxi/all');
+      const res = await fetchWithBackoff('/api/taxi/all', { dedupe: true, maxRetries: 2 });
       if (res.ok) {
         const data = await res.json();
         if (data && typeof data === 'object') {
@@ -610,7 +628,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const refreshSchedules = useCallback(async () => {
     try {
-      const res = await fetch('/api/schedules');
+      const res = await fetchWithBackoff('/api/schedules', { dedupe: true, maxRetries: 2 });
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data)) {
@@ -622,8 +640,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   }, []);
 
-  // Mount effect: Fetch authoritative data from server for all services
-  useEffect(() => {
+  // Mount / route-aware bootstrap:
+  // Defer non-essential public catalog bursts while unauthenticated on /admin login screen
+  const hasBootstrappedPublicRef = useRef(false);
+  const bootstrapAllCatalogData = useCallback(() => {
+    if (hasBootstrappedPublicRef.current) return;
+    hasBootstrappedPublicRef.current = true;
     refreshTours();
     refreshBookings();
     refreshRentals();
@@ -634,6 +656,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     refreshGoogleReviews();
     refreshServiceLimits();
   }, [refreshTours, refreshBookings, refreshRentals, refreshAirports, refreshTaxi, refreshSchedules, refreshReviews, refreshGoogleReviews, refreshServiceLimits]);
+
+  useEffect(() => {
+    const isUnauthAdminLogin = activePage === 'admin' && !getAdminToken();
+    if (!isUnauthAdminLogin) {
+      bootstrapAllCatalogData();
+    }
+  }, [activePage, bootstrapAllCatalogData]);
+
+  // Also trigger bootstrap immediately when admin unlocks via login
+  useEffect(() => {
+    const onAdminUnlocked = () => {
+      bootstrapAllCatalogData();
+    };
+    window.addEventListener('sj:admin-unlocked', onAdminUnlocked);
+    return () => window.removeEventListener('sj:admin-unlocked', onAdminUnlocked);
+  }, [bootstrapAllCatalogData]);
 
   // Automated persistence sync effects to backend server
   useEffect(() => {
@@ -1170,26 +1208,48 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return saved;
   };
 
-  const deleteTour = async (id: string): Promise<void> => {
+  const deleteTour = async (id: string): Promise<{ success: boolean; id: string; mode: string; bookingCount?: number; message?: string }> => {
     const res = await fetch(`/api/main-tours/${encodeURIComponent(id)}`, {
       method: 'DELETE',
       headers: getAdminHeaders()
     });
-    const data = await handleAdminResponse<{ success: boolean; id: string; mode: string }>(res, 'Gagal menghapus tour pada database server.');
+    const data = await handleAdminResponse<{ success: boolean; id: string; mode: string; bookingCount?: number; message?: string }>(res, 'Gagal menghapus tour pada database server.');
     // If soft-deleted / archived on server to protect bookings, keep state in sync
     if (data && data.mode === 'archived') {
-      setTours(prev => prev.map(t => t.id === id ? { ...t, status: 'archived', isDeleted: true } : t));
+      setTours(prev => prev.map(t => t.id === id ? { ...t, status: 'archived', isArchived: true, isDeleted: true } : t));
     } else {
       setTours(prev => prev.filter(t => t.id !== id));
     }
-    addLog(`Paket tour ${id} berhasil dihapus dari database server`);
+    addLog(`Paket tour ${id} berhasil ${data?.mode === 'archived' ? 'diarsipkan' : 'dihapus'} di database server`);
+    return data;
   };
 
-  const setTourStatus = async (id: string, status: 'published' | 'draft' | 'unpublished') => {
-    const target = tours.find(t => t.id === id);
-    if (!target) return;
-    const updated: Tour = { ...target, status, updatedAt: new Date().toISOString() };
-    await updateTour(updated);
+  const duplicateTour = async (id: string): Promise<Tour> => {
+    const res = await fetch(`/api/main-tours/${encodeURIComponent(id)}/duplicate`, {
+      method: 'POST',
+      headers: getAdminHeaders()
+    });
+    const duplicated = await handleAdminResponse<Tour>(res, 'Gagal menggandakan paket tour.');
+    if (!duplicated || !duplicated.id) {
+      throw new Error('Respon server tidak valid saat menggandakan paket tour.');
+    }
+    setTours(prev => [duplicated, ...prev.filter(t => t.id !== duplicated.id)]);
+    addLog(`Paket tour berhasil digandakan: ${duplicated.name} (${duplicated.id})`);
+    return duplicated;
+  };
+
+  const setTourStatus = async (id: string, status: 'published' | 'draft' | 'unpublished' | 'archived') => {
+    const normalizedStatus = status === 'unpublished' ? 'draft' : status;
+    const res = await fetch(`/api/main-tours/${encodeURIComponent(id)}/status`, {
+      method: 'PATCH',
+      headers: getAdminHeaders(),
+      body: JSON.stringify({ status: normalizedStatus })
+    });
+    const saved = await handleAdminResponse<Tour>(res, 'Gagal memperbarui status paket tour.');
+    if (saved && saved.id) {
+      setTours(prev => prev.map(t => t.id === saved.id ? saved : t));
+      addLog(`Status paket tour ${saved.name} diubah menjadi ${normalizedStatus}`);
+    }
   };
 
   // Schedules with Persistent Backend API
@@ -1263,7 +1323,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const newLog = { time, event, type: detectedType };
     setLogs(prev => {
       const updated = [newLog, ...prev].slice(0, 100); // keep last 100 logs
-      localStorage.setItem('smartjourney_logs', JSON.stringify(updated));
+      try { localStorage.setItem('smartjourney_logs', JSON.stringify(updated)); } catch {}
       return updated;
     });
   };
@@ -1306,6 +1366,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         addTour,
         updateTour,
         deleteTour,
+        duplicateTour,
         setTourStatus,
         refreshTours,
         schedules,

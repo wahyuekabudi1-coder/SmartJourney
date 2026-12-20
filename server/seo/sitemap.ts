@@ -121,16 +121,18 @@ ${urlEntries.join('\n')}
   cachedSitemapXml = xml;
   lastCacheTime = now;
 
-  // Persist to public/sitemap.xml and dist/sitemap.xml so reverse-proxy disk cache stays synchronized
-  try {
-    const publicSitemapPath = path.resolve(process.cwd(), 'public', 'sitemap.xml');
-    fs.writeFileSync(publicSitemapPath, xml, 'utf8');
-    const distSitemapPath = path.resolve(process.cwd(), 'dist', 'sitemap.xml');
-    if (fs.existsSync(path.dirname(distSitemapPath))) {
-      fs.writeFileSync(distSitemapPath, xml, 'utf8');
+  // Persist to public/sitemap.xml and dist/sitemap.xml only on writable non-serverless filesystems
+  if (process.env.VERCEL !== '1' && !process.env.VERCEL_ENV) {
+    try {
+      const publicSitemapPath = path.resolve(process.cwd(), 'public', 'sitemap.xml');
+      fs.writeFileSync(publicSitemapPath, xml, 'utf8');
+      const distSitemapPath = path.resolve(process.cwd(), 'dist', 'sitemap.xml');
+      if (fs.existsSync(path.dirname(distSitemapPath))) {
+        fs.writeFileSync(distSitemapPath, xml, 'utf8');
+      }
+    } catch (fsErr: any) {
+      console.warn('[Sitemap Warning] Could not sync to sitemap.xml disk:', fsErr.message);
     }
-  } catch (fsErr: any) {
-    console.warn('[Sitemap Warning] Could not sync to sitemap.xml disk:', fsErr.message);
   }
 
   return xml;

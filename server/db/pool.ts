@@ -175,80 +175,102 @@ class SqlJsDatabaseClient implements DatabaseClient {
   }
 }
 
-let dbInstance: DatabaseClient | null = null;
-let initPromise: Promise<DatabaseClient> | null = null;
+const globalDbCache = globalThis as unknown as {
+  __smartJourneyDbInstance?: DatabaseClient | null;
+  __smartJourneyDbInitPromise?: Promise<DatabaseClient> | null;
+};
+
+function createMySqlPool(config: ReturnType<typeof getDbConfig>): mysql.Pool {
+  const poolOptions: mysql.PoolOptions = {
+    host: config.host,
+    port: config.port,
+    user: config.user,
+    password: config.password,
+    database: config.database,
+    waitForConnections: true,
+    connectionLimit: config.poolLimit,
+    maxIdle: Math.min(config.poolLimit, config.isVercel ? 2 : 5),
+    idleTimeout: 30000,
+    queueLimit: 0,
+    connectTimeout: config.connectTimeoutMs,
+    enableKeepAlive: !config.isVercel,
+    keepAliveInitialDelay: 10000,
+    multipleStatements: false,
+    dateStrings: true,
+    charset: 'utf8mb4',
+  };
+
+  if (config.ssl) {
+    poolOptions.ssl = {
+      rejectUnauthorized: config.sslRejectUnauthorized,
+    };
+  }
+
+  return mysql.createPool(poolOptions);
+}
 
 export async function getDB(): Promise<DatabaseClient> {
-  if (dbInstance) {
-    return dbInstance;
+  if (globalDbCache.__smartJourneyDbInstance) {
+    return globalDbCache.__smartJourneyDbInstance;
   }
-  if (initPromise) {
-    return initPromise;
+  if (globalDbCache.__smartJourneyDbInitPromise) {
+    return globalDbCache.__smartJourneyDbInitPromise;
   }
 
-  initPromise = (async () => {
+  const initPromise = (async () => {
     const config = getDbConfig();
 
-    // 1. In Production, attempt MySQL if configured, otherwise fallback to SQLite sandbox
-    if (config.isProduction && config.host && config.database && config.user) {
-      try {
-        console.log(`[DB Production] Connecting to MySQL at ${config.host}:${config.port} (DB: ${config.database})...`);
-        const pool = mysql.createPool({
-          host: config.host,
-          port: config.port,
-          user: config.user,
-          password: config.password,
-          database: config.database,
-          waitForConnections: true,
-          connectionLimit: 10,
-          queueLimit: 0,
-          enableKeepAlive: true,
-          keepAliveInitialDelay: 10000,
-          multipleStatements: false,
-          dateStrings: true
-        });
+    // 1. Production Mode: MySQL 8 is strictly mandatory (never silently fall back to SQLite)
+    if (config.isProduction) {
+      if (!config.host || !config.database || !config.user) {
+        throw new Error(
+          '[DB Production Fatal] Missing required MySQL environment variables (DB_HOST, DB_NAME, DB_USER, DB_PASSWORD). SQLite fallback is prohibited in production.'
+        );
+      }
 
+      console.log(
+        `[DB Production] Connecting to MySQL at ${config.host}:${config.port} (DB: ${config.database}, poolLimit=${config.poolLimit}, ssl=${config.ssl})...`
+      );
+      const pool = createMySqlPool(config);
+      try {
         const conn = await pool.getConnection();
         await conn.ping();
         conn.release();
-
-        console.log('[DB Production] ✅ Successfully connected to MySQL Pool.');
-        dbInstance = new MySqlDatabaseClient(pool);
-        await initSchema(dbInstance);
-        return dbInstance;
       } catch (err: any) {
-        console.warn('[DB Production Warning] ⚠️ Failed to connect to Production MySQL database:', err.message);
-        console.log('[DB Production] Gracefully falling back to SQLite sandbox engine...');
+        await pool.end().catch(() => {});
+        throw new Error(`[DB Production Fatal] Failed to connect to MySQL: ${err?.message || err}`);
       }
+
+      console.log('[DB Production] ✅ Successfully connected to MySQL Pool.');
+      const client = new MySqlDatabaseClient(pool);
+      globalDbCache.__smartJourneyDbInstance = client;
+
+      if (config.autoMigrate) {
+        await initSchema(client);
+      } else {
+        console.log('[DB Production] Skipping automatic schema DDL on serverless cold start (DB_AUTO_MIGRATE is disabled).');
+      }
+      return client;
     }
 
-    // 2. Development Mode: Connect to MySQL if credentials provided, else use SQLite sandbox
+    // 2. Preview / Development Mode: Connect to MySQL if credentials provided, else use SQLite sandbox
     if (config.host && config.user && config.database) {
       try {
-        console.log(`[DB Development] Connecting to MySQL at ${config.host}:${config.port} (DB: ${config.database})...`);
-        const pool = mysql.createPool({
-          host: config.host,
-          port: config.port,
-          user: config.user,
-          password: config.password,
-          database: config.database,
-          waitForConnections: true,
-          connectionLimit: 10,
-          queueLimit: 0,
-          enableKeepAlive: true,
-          keepAliveInitialDelay: 10000,
-          multipleStatements: false,
-          dateStrings: true
-        });
-
+        console.log(
+          `[DB Development] Connecting to MySQL at ${config.host}:${config.port} (DB: ${config.database}, poolLimit=${config.poolLimit})...`
+        );
+        const pool = createMySqlPool(config);
         const conn = await pool.getConnection();
         await conn.ping();
         conn.release();
 
         console.log('[DB Development] ✅ Successfully connected to MySQL Pool.');
-        dbInstance = new MySqlDatabaseClient(pool);
-        await initSchema(dbInstance);
-        return dbInstance;
+        const client = new MySqlDatabaseClient(pool);
+        globalDbCache.__smartJourneyDbInstance = client;
+        if (config.autoMigrate) {
+          await initSchema(client);
+        }
+        return client;
       } catch (err: any) {
         console.error('[DB Development] ⚠️ Could not connect to configured MySQL host:', err.message);
         console.log('[DB Development] Switching to SQLite development engine...');
@@ -257,34 +279,54 @@ export async function getDB(): Promise<DatabaseClient> {
       console.log('[DB Development] Notice: DB_HOST not specified in environment. Using SQLite Development Engine.');
     }
 
-    // 3. Initialize SQL.js Engine for local development
+    // 3. Initialize SQL.js Engine for local development / Vercel Preview without MySQL
     try {
       const SQL = await initSqlJs();
       let db: SqlJsDatabase;
 
-      if (!fs.existsSync(DATA_DIR)) {
-        fs.mkdirSync(DATA_DIR, { recursive: true });
+      // On Vercel Preview (read-only /var/task), store mutable SQLite file in /tmp
+      const targetSqliteFile = config.isVercel
+        ? path.join('/tmp', 'smartjourney.sqlite')
+        : SQLITE_FILE;
+      const targetDataDir = path.dirname(targetSqliteFile);
+
+      if (!fs.existsSync(targetDataDir)) {
+        fs.mkdirSync(targetDataDir, { recursive: true });
       }
 
-      if (fs.existsSync(SQLITE_FILE)) {
+      if (fs.existsSync(targetSqliteFile)) {
+        const filebuffer = fs.readFileSync(targetSqliteFile);
+        db = new SQL.Database(filebuffer);
+        console.log(`[DB] ✅ Loaded existing database from ${targetSqliteFile}`);
+      } else if (config.isVercel && fs.existsSync(SQLITE_FILE)) {
         const filebuffer = fs.readFileSync(SQLITE_FILE);
         db = new SQL.Database(filebuffer);
-        console.log(`[DB] ✅ Loaded existing database from ${SQLITE_FILE}`);
+        console.log(`[DB] ✅ Bootstrapped Preview SQLite from bundled seed into ${targetSqliteFile}`);
       } else {
         db = new SQL.Database();
-        console.log(`[DB] ✅ Initialized new SQLite database in memory, will persist to ${SQLITE_FILE}`);
+        console.log(`[DB] ✅ Initialized new SQLite database in memory, will persist to ${targetSqliteFile}`);
       }
 
-      dbInstance = new SqlJsDatabaseClient(db, SQLITE_FILE);
-      await initSchema(dbInstance);
-      return dbInstance;
+      const client = new SqlJsDatabaseClient(db, targetSqliteFile);
+      globalDbCache.__smartJourneyDbInstance = client;
+      await initSchema(client);
+      return client;
     } catch (err: any) {
       console.error('[DB Fatal] Failed to initialize Database Access Layer:', err);
       throw err;
     }
   })();
 
-  return initPromise;
+  globalDbCache.__smartJourneyDbInitPromise = initPromise;
+
+  try {
+    return await initPromise;
+  } catch (err) {
+    // Never poison a warm serverless container with a permanently rejected initPromise
+    globalDbCache.__smartJourneyDbInitPromise = null;
+    globalDbCache.__smartJourneyDbInstance = null;
+    throw err;
+  }
 }
 
 export interface IndexDefinition {
@@ -317,7 +359,8 @@ export const REQUIRED_INDEXES: IndexDefinition[] = [
   { name: 'idx_eg_packages_slug', table: 'event_gathering_packages', columns: ['slug'] },
   { name: 'idx_eg_requests_token', table: 'event_gathering_requests', columns: ['secure_token'] },
   { name: 'idx_eg_quotations_req', table: 'event_gathering_quotations', columns: ['request_id'] },
-  { name: 'idx_bookings_gath_quo', table: 'bookings', columns: ['gathering_quotation_id'] }
+  { name: 'idx_bookings_gath_quo', table: 'bookings', columns: ['gathering_quotation_id'] },
+  { name: 'idx_service_pricing_lookup', table: 'service_pricing_configs', columns: ['service_type', 'service_id'] }
 ];
 
 export const REQUIRED_TABLES = [
@@ -344,7 +387,8 @@ export const REQUIRED_TABLES = [
   'gathering_packages',
   'gathering_requests',
   'gathering_quotations',
-  'gathering_quotation_versions'
+  'gathering_quotation_versions',
+  'service_pricing_configs'
 ];
 
 export async function initSchema(client: DatabaseClient): Promise<void> {
@@ -363,7 +407,14 @@ export async function initSchema(client: DatabaseClient): Promise<void> {
     .map(s => s.trim())
     .filter(s => s.length > 0);
 
-  for (const stmt of statements) {
+  const isMySQL = client.isMySQL();
+
+  for (const rawStmt of statements) {
+    // MySQL 8.0 does NOT support "CREATE VIEW IF NOT EXISTS"; translate safely to "CREATE OR REPLACE VIEW"
+    const stmt = isMySQL
+      ? rawStmt.replace(/^CREATE\s+VIEW\s+IF\s+NOT\s+EXISTS\s+/i, 'CREATE OR REPLACE VIEW ')
+      : rawStmt;
+
     try {
       await client.execute(stmt);
     } catch (err: any) {
@@ -375,8 +426,6 @@ export async function initSchema(client: DatabaseClient): Promise<void> {
       }
     }
   }
-
-  const isMySQL = client.isMySQL();
 
   // Automatic column migration for existing tables that may lack recently added columns
   const columnMigrations = [
@@ -393,7 +442,22 @@ export async function initSchema(client: DatabaseClient): Promise<void> {
     { table: 'payments', column: 'payment_status', type: "VARCHAR(32) DEFAULT 'Pending'" },
     { table: 'payments', column: 'order_id', type: 'VARCHAR(64)' },
     { table: 'tours', column: 'wna_price_idr', type: 'DECIMAL(14,2) DEFAULT 0' },
+    { table: 'tours', column: 'gallery', type: 'TEXT' },
+    { table: 'tours', column: 'subcategory', type: 'VARCHAR(128)' },
+    { table: 'tours', column: 'pickup_location', type: 'TEXT' },
+    { table: 'tours', column: 'departure_info', type: 'TEXT' },
+    { table: 'tours', column: 'additional_info', type: 'TEXT' },
+    { table: 'tours', column: 'booking_info', type: 'TEXT' },
+    { table: 'tours', column: 'facilities', type: 'TEXT' },
+    { table: 'tours', column: 'pricing_config', type: 'TEXT' },
     { table: 'share_tours', column: 'wna_price_idr', type: 'DECIMAL(14,2) DEFAULT 0' },
+    { table: 'share_tours', column: 'subcategory', type: 'VARCHAR(128)' },
+    { table: 'share_tours', column: 'facilities', type: 'TEXT' },
+    { table: 'share_tours', column: 'pickup_location', type: 'TEXT' },
+    { table: 'share_tours', column: 'departure_info', type: 'TEXT' },
+    { table: 'share_tours', column: 'additional_info', type: 'TEXT' },
+    { table: 'share_tours', column: 'booking_info', type: 'TEXT' },
+    { table: 'share_tours', column: 'pricing_config', type: 'TEXT' },
     { table: 'batches', column: 'wna_price_idr', type: 'DECIMAL(14,2) DEFAULT 0' },
     { table: 'bookings', column: 'quotation_id', type: 'VARCHAR(64)' },
     { table: 'bookings', column: 'request_id', type: 'VARCHAR(64)' },

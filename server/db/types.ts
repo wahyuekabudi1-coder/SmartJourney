@@ -33,6 +33,14 @@ export interface TourRow {
   rating?: number | null;
   review_count?: number | null;
   image?: string | null;
+  gallery?: string | null;
+  subcategory?: string | null;
+  pickup_location?: string | null;
+  departure_info?: string | null;
+  additional_info?: string | null;
+  booking_info?: string | null;
+  facilities?: string | null;
+  pricing_config?: string | null;
   highlights?: string | null;
   itinerary?: string | null;
   includes?: string | null;
@@ -52,6 +60,7 @@ export interface ShareTourRow {
   slug: string;
   location?: string | null;
   category?: string | null;
+  subcategory?: string | null;
   duration?: string | null;
   days?: number | null;
   nights?: number | null;
@@ -61,6 +70,12 @@ export interface ShareTourRow {
   highlight?: string | null;
   included?: string | null;
   excluded?: string | null;
+  facilities?: string | null;
+  pickup_location?: string | null;
+  departure_info?: string | null;
+  additional_info?: string | null;
+  booking_info?: string | null;
+  pricing_config?: string | null;
   faq?: string | null;
   status?: string | null;
   starting_price_idr?: number | null;

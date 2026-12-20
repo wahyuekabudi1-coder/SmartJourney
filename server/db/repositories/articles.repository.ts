@@ -122,12 +122,12 @@ export class ArticlesRepository {
 
     sql += ' ORDER BY created_at DESC';
 
-    if (typeof options.limit === 'number' && options.limit > 0) {
-      sql += ' LIMIT ?';
-      params.push(options.limit);
-      if (typeof options.offset === 'number' && options.offset >= 0) {
-        sql += ' OFFSET ?';
-        params.push(options.offset);
+    if (typeof options.limit === 'number' && Number.isFinite(options.limit) && options.limit > 0) {
+      const safeLimit = Math.max(1, Math.min(500, Math.floor(options.limit)));
+      sql += ` LIMIT ${safeLimit}`;
+      if (typeof options.offset === 'number' && Number.isFinite(options.offset) && options.offset >= 0) {
+        const safeOffset = Math.max(0, Math.floor(options.offset));
+        sql += ` OFFSET ${safeOffset}`;
       }
     }
 

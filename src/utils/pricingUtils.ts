@@ -9,6 +9,13 @@
  * 4. OJIRE Payment Gateway settles in IDR (Indonesian Rupiah).
  */
 
+import {
+  ServicePricingConfig,
+  PublicServicePricing,
+  calculateServicePricing,
+  calculateFromPublicPricing
+} from './servicePricingEngine';
+
 export const EXCHANGE_RATE_USD_TO_IDR = 16000;
 export const EXCHANGE_RATE_USD_TO_CNY = 7.2;
 
@@ -26,6 +33,9 @@ export interface TourPricingResult {
   totalPriceUSD: number;
   totalPriceIDR: number;
   paymentAmountIDR: number; // The exact whole-Rupiah amount to be charged by OJIRE Payment Gateway
+  pricingMethod?: 'manual' | 'automatic' | 'tiered' | 'legacy';
+  vehicleUnitsSummary?: string;
+  matchedTierLabel?: string;
 }
 
 /**
@@ -54,11 +64,10 @@ export function usdToCNY(usd: number): number {
 
 /**
  * Canonical Pricing Calculator for Private Tours.
- * 
- * - WNI (Wisatawan Domestik): Base is tour.startingPriceIDR (or tour.wniPrice) in IDR.
- * - WNA (Wisatawan Mancanegara): Authoritative base is tour.wnaPriceIDR in IDR.
- *   Do NOT calculate from WNI price, do NOT apply 1.25x rule, do NOT guess.
- *   USD is strictly a read-only display conversion (IDR / 16,000).
+ *
+ * 1. If the tour has `pricingConfig` (server/admin) or `publicPricing` (customer frontend),
+ *    calculates dynamically using Manual, Automatic (Cost Components + Margin), or Tiered Pricing.
+ * 2. Otherwise falls back to exact legacy pricing behavior (100% backward compatible).
  */
 export function calculatePrivateTourPricing(
   tour: {
@@ -67,15 +76,59 @@ export function calculatePrivateTourPricing(
     wnaPrice?: number;
     wniPrice?: number;
     wnaPriceIDR?: number;
+    pricingConfig?: ServicePricingConfig | null;
+    publicPricing?: PublicServicePricing | null;
   },
   nationalityType: 'WNI' | 'WNA' | 'WNA_CHINA' | 'WNA_EUROPE' = 'WNI',
   pax: number = 1,
   surchargeMultiplier: number = 1.0
 ): TourPricingResult {
-  const isWNI = nationalityType === 'WNI';
-  const safePax = Math.max(1, Number(pax) || 1);
+  const safePax = Math.max(1, Math.floor(Number(pax) || 1));
   const mult = Math.max(1.0, Number(surchargeMultiplier) || 1.0);
 
+  // Dynamic Pricing Config (Server-Side / Admin Full Config)
+  if (tour?.pricingConfig && tour.pricingConfig.method) {
+    const res = calculateServicePricing(tour.pricingConfig, safePax, nationalityType, mult);
+    const totalPriceIDR = Math.round(res.totalSellingIDR);
+    const unitPriceIDR = Math.round(res.pricePerPersonIDR);
+    const unitPriceUSD = unitPriceIDR > 0 ? Math.round(unitPriceIDR / EXCHANGE_RATE_USD_TO_IDR) : 0;
+    const totalPriceUSD = totalPriceIDR > 0 ? Math.round(totalPriceIDR / EXCHANGE_RATE_USD_TO_IDR) : 0;
+    return {
+      unitPriceUSD,
+      unitPriceIDR,
+      pax: safePax,
+      surchargeMultiplier: mult,
+      totalPriceUSD,
+      totalPriceIDR,
+      paymentAmountIDR: totalPriceIDR,
+      pricingMethod: res.method,
+      vehicleUnitsSummary: res.vehicleUnitsSummary,
+      matchedTierLabel: res.matchedTier ? `${res.matchedTier.minPax}–${res.matchedTier.maxPax} Pax` : undefined
+    };
+  }
+
+  // Dynamic Public Pricing (Sanitized Customer Frontend Projection — zero cost/margin leakage)
+  if (tour?.publicPricing && tour.publicPricing.method) {
+    const res = calculateFromPublicPricing(tour.publicPricing, safePax, nationalityType, mult);
+    const totalPriceIDR = Math.round(res.totalPriceIDR);
+    const unitPriceIDR = Math.round(res.unitPriceIDR);
+    const unitPriceUSD = unitPriceIDR > 0 ? Math.round(unitPriceIDR / EXCHANGE_RATE_USD_TO_IDR) : 0;
+    const totalPriceUSD = totalPriceIDR > 0 ? Math.round(totalPriceIDR / EXCHANGE_RATE_USD_TO_IDR) : 0;
+    return {
+      unitPriceUSD,
+      unitPriceIDR,
+      pax: safePax,
+      surchargeMultiplier: mult,
+      totalPriceUSD,
+      totalPriceIDR,
+      paymentAmountIDR: totalPriceIDR,
+      pricingMethod: tour.publicPricing.method,
+      matchedTierLabel: res.matchedTier ? `${res.matchedTier.minPax}–${res.matchedTier.maxPax} Pax` : undefined
+    };
+  }
+
+  // Legacy Tour Pricing (100% unchanged behavior for existing tours without pricingConfig)
+  const isWNI = nationalityType === 'WNI';
   const baseStartingPriceIDR = Number(tour?.startingPriceIDR || tour?.wniPrice) || 0;
 
   let unitPriceUSD = 0;
@@ -110,18 +163,14 @@ export function calculatePrivateTourPricing(
     surchargeMultiplier: mult,
     totalPriceUSD,
     totalPriceIDR,
-    paymentAmountIDR: totalPriceIDR
+    paymentAmountIDR: totalPriceIDR,
+    pricingMethod: 'legacy'
   };
 }
 
 /**
  * Canonical Pricing Calculator for Share Tours / Open Trips.
- * 
- * - WNI (Wisatawan Domestik): Base is batch.price (or trip.startingPriceIDR / trip.wniPrice) in IDR.
- * - WNA (Wisatawan Mancanegara): Authoritative base is batch.wnaPriceIDR (or trip.wnaPriceIDR) in IDR if set;
- *   otherwise falls back to authoritative batch.price / trip IDR.
- *   Do NOT apply 1.25x rule, do NOT guess price from USD.
- *   USD is strictly a read-only display conversion (IDR / 16,000).
+ * Supports batch-level overrides, dynamic pricingConfig / publicPricing, and legacy trip pricing.
  */
 export function calculateShareTourPricing(
   trip: {
@@ -132,6 +181,8 @@ export function calculateShareTourPricing(
     wniPrice?: number;
     startingPriceIDR?: number;
     wnaPriceIDR?: number;
+    pricingConfig?: ServicePricingConfig | null;
+    publicPricing?: PublicServicePricing | null;
   },
   batch: {
     price?: number;
@@ -142,14 +193,51 @@ export function calculateShareTourPricing(
   pax: number = 1
 ): TourPricingResult {
   const isWNI = nationalityType === 'WNI';
-  const safePax = Math.max(1, Number(pax) || 1);
+  const safePax = Math.max(1, Math.floor(Number(pax) || 1));
 
-  let unitPriceIDR = 0;
-
-  // Authoritative IDR prices must be valid transactional IDR values (>= 10,000)
-  // Legacy USD values (< 10,000, e.g. 150) must NEVER be treated as IDR or used as fallback
   const rawBatchPrice = (batch && Number(batch.price) >= 10000) ? Number(batch.price) : 0;
   const rawBatchWnaIDR = (batch && Number(batch.wnaPriceIDR) >= 10000) ? Number(batch.wnaPriceIDR) : 0;
+
+  // If no batch-specific override price exists and trip has dynamic pricingConfig/publicPricing, use it
+  const hasBatchOverride = isWNI ? rawBatchPrice > 0 : (rawBatchWnaIDR > 0 || rawBatchPrice > 0);
+  if (!hasBatchOverride) {
+    if (trip?.pricingConfig && trip.pricingConfig.method) {
+      const res = calculateServicePricing(trip.pricingConfig, safePax, nationalityType, 1.0);
+      const totalPriceIDR = Math.round(res.totalSellingIDR);
+      const unitPriceIDR = Math.round(res.pricePerPersonIDR);
+      const unitPriceUSD = unitPriceIDR > 0 ? Math.round(unitPriceIDR / EXCHANGE_RATE_USD_TO_IDR) : 0;
+      const totalPriceUSD = totalPriceIDR > 0 ? Math.round(totalPriceIDR / EXCHANGE_RATE_USD_TO_IDR) : 0;
+      return {
+        unitPriceUSD,
+        unitPriceIDR,
+        pax: safePax,
+        surchargeMultiplier: 1.0,
+        totalPriceUSD,
+        totalPriceIDR,
+        paymentAmountIDR: totalPriceIDR,
+        pricingMethod: res.method
+      };
+    }
+    if (trip?.publicPricing && trip.publicPricing.method) {
+      const res = calculateFromPublicPricing(trip.publicPricing, safePax, nationalityType, 1.0);
+      const totalPriceIDR = Math.round(res.totalPriceIDR);
+      const unitPriceIDR = Math.round(res.unitPriceIDR);
+      const unitPriceUSD = unitPriceIDR > 0 ? Math.round(unitPriceIDR / EXCHANGE_RATE_USD_TO_IDR) : 0;
+      const totalPriceUSD = totalPriceIDR > 0 ? Math.round(totalPriceIDR / EXCHANGE_RATE_USD_TO_IDR) : 0;
+      return {
+        unitPriceUSD,
+        unitPriceIDR,
+        pax: safePax,
+        surchargeMultiplier: 1.0,
+        totalPriceUSD,
+        totalPriceIDR,
+        paymentAmountIDR: totalPriceIDR,
+        pricingMethod: trip.publicPricing.method
+      };
+    }
+  }
+
+  let unitPriceIDR = 0;
 
   const explicitTripIDR = Number(trip?.startingPriceIDR || trip?.wniPrice || 0);
   const rawTripPriceIDR = explicitTripIDR >= 10000 ? explicitTripIDR : (Number(trip?.price) >= 10000 ? Number(trip?.price) : 0);
@@ -158,7 +246,6 @@ export function calculateShareTourPricing(
   if (isWNI) {
     unitPriceIDR = rawBatchPrice > 0 ? rawBatchPrice : rawTripPriceIDR;
   } else {
-    // International / WNA: Explicit authoritative IDR price if available
     const explicitWnaIDR = rawBatchWnaIDR > 0 ? rawBatchWnaIDR : rawTripWnaIDR;
     if (explicitWnaIDR > 0) {
       unitPriceIDR = explicitWnaIDR;
@@ -180,7 +267,8 @@ export function calculateShareTourPricing(
     surchargeMultiplier: 1.0,
     totalPriceUSD,
     totalPriceIDR,
-    paymentAmountIDR: totalPriceIDR
+    paymentAmountIDR: totalPriceIDR,
+    pricingMethod: 'legacy'
   };
 }
 

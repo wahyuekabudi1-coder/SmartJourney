@@ -9,6 +9,8 @@ import {
 import { motion, AnimatePresence } from 'motion/react';
 import { UnifiedBookingDetail } from './BookingDetailModal';
 import { Batch as ShareTourBatch, Trip as ShareTourTrip } from '../../sharetour/types';
+import { getAdminHeaders } from '../../utils/adminAuth';
+import { fetchWithBackoff, getRateLimitCooldownMs, recordRateLimitCooldown } from '../../utils/rateLimitFetch';
 
 export interface AnalyticsDashboardProps {
   isDark?: boolean;
@@ -158,28 +160,23 @@ export default function AnalyticsDashboard({
     setErrorMessage(null);
 
     try {
-      const token = localStorage.getItem('smart_journey_admin_token') || 
-                    localStorage.getItem('smartjourney_admin_token') || '';
-
       let queryUrl = `/api/analytics/dashboard?range=${dateRange}`;
       if (dateRange === 'custom' && customStartDate && customEndDate) {
         queryUrl += `&startDate=${customStartDate}&endDate=${customEndDate}`;
       }
 
-      const headers: Record<string, string> = {};
-      if (token) {
-        headers['Authorization'] = `Bearer ${token}`;
-      }
-      if (typeof window !== 'undefined') {
-        const role = localStorage.getItem('smartjourney_active_role');
-        if (role) {
-          headers['X-Admin-Role'] = role;
-        }
-      }
-
-      const res = await fetch(queryUrl, { headers });
+      const res = await fetchWithBackoff(queryUrl, {
+        headers: getAdminHeaders(),
+        maxRetries: 2,
+        baseDelayMs: 1500,
+        dedupe: true
+      });
 
       if (!res.ok) {
+        if (res.status === 429) {
+          const waitMs = recordRateLimitCooldown(res, 10000);
+          throw new Error(`Permintaan analitik dibatasi sementara (HTTP 429). Coba lagi dalam ${Math.ceil(waitMs / 1000)} detik.`);
+        }
         if (res.status === 401) {
           throw new Error('Autentikasi admin diperlukan untuk mengakses data analitik.');
         }
@@ -191,22 +188,51 @@ export default function AnalyticsDashboard({
       if (data.realtime?.activeNow !== undefined) {
         setRealtimeActiveCount(data.realtime.activeNow);
       }
+      return true;
     } catch (err: any) {
       console.error('Error fetching analytics:', err);
       setErrorMessage(err.message || 'Terjadi kesalahan saat memuat analitik.');
+      return false;
     } finally {
       setIsLoading(false);
       setIsRefreshing(false);
     }
   };
 
-  // Periodic polling for real-time visitor pulses
+  // Visibility-aware periodic polling with exponential backoff & Retry-After respect (45s base)
   useEffect(() => {
-    fetchAnalytics(true);
-    const interval = setInterval(() => {
-      fetchAnalytics(false);
-    }, 15000);
-    return () => clearInterval(interval);
+    let active = true;
+    let timerId: ReturnType<typeof setTimeout> | null = null;
+    let consecutiveFailures = 0;
+
+    const scheduleNext = () => {
+      if (!active) return;
+      const baseMs = 45_000;
+      const backoffMs = Math.min(baseMs * Math.pow(2, consecutiveFailures), 180_000);
+      const cooldownMs = getRateLimitCooldownMs();
+      const delayMs = Math.max(backoffMs, cooldownMs);
+      timerId = setTimeout(async () => {
+        if (!active) return;
+        if (typeof document !== 'undefined' && document.hidden) {
+          scheduleNext();
+          return;
+        }
+        const ok = await fetchAnalytics(false);
+        consecutiveFailures = ok ? 0 : Math.min(consecutiveFailures + 1, 3);
+        scheduleNext();
+      }, delayMs);
+    };
+
+    fetchAnalytics(true).then((ok) => {
+      if (!active) return;
+      consecutiveFailures = ok ? 0 : 1;
+      scheduleNext();
+    });
+
+    return () => {
+      active = false;
+      if (timerId) clearTimeout(timerId);
+    };
   }, [dateRange, customStartDate, customEndDate]);
 
   // Export analytics data as CSV

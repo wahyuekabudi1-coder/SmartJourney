@@ -11,6 +11,7 @@ import { Batch as ShareTourBatch, Trip as ShareTourTrip } from '../../sharetour/
 import { VEHICLES } from '../../data';
 import { useApp } from '../../AppContext';
 import { getAdminHeaders, handleAdminResponse } from '../../utils/adminAuth';
+import { fetchDedupedJson } from '../../utils/rateLimitFetch';
 
 interface OperationsViewProps {
   bookings: UnifiedBookingDetail[];
@@ -153,13 +154,13 @@ export default function OperationsView({
   useEffect(() => {
     let isMounted = true;
 
-    // 1. Fetch persistent assignments from SQL backend
-    fetch('/api/operations/assignments', {
-      headers: getAdminHeaders()
+    // 1. Fetch persistent assignments from SQL backend (deduplicated + backoff)
+    fetchDedupedJson<{ assignments?: Record<string, any> }>('/api/operations/assignments', {
+      headers: getAdminHeaders(),
+      ttlMs: 8000
     })
-      .then(res => res.ok ? res.json() : null)
-      .then(data => {
-        if (isMounted && data?.assignments && typeof data.assignments === 'object') {
+      .then(({ ok, data }) => {
+        if (isMounted && ok && data?.assignments && typeof data.assignments === 'object') {
           setAssignments(data.assignments);
         }
       })
@@ -168,12 +169,12 @@ export default function OperationsView({
       });
 
     // 2. Fetch persistent operational resources (fleet, drivers, guides) from SQL backend
-    fetch('/api/operations/resources', {
-      headers: getAdminHeaders()
+    fetchDedupedJson<{ fleet?: any[]; drivers?: any[]; guides?: any[] }>('/api/operations/resources', {
+      headers: getAdminHeaders(),
+      ttlMs: 8000
     })
-      .then(res => res.ok ? res.json() : null)
-      .then(data => {
-        if (!isMounted || !data) return;
+      .then(({ ok, data }) => {
+        if (!isMounted || !ok || !data) return;
         if (Array.isArray(data.fleet) && data.fleet.length > 0) {
           setFleetList(data.fleet);
         }

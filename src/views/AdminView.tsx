@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { Suspense, useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { useApp } from '../AppContext';
 import { 
   LayoutDashboard, ClipboardList, Layers, Truck, MapPin, Globe, 
@@ -13,13 +13,8 @@ import {
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { Airport } from '../types';
-import TaxiExcelManager from '../components/admin/TaxiExcelManager';
-import RentalAdminWorkspace from '../components/admin/RentalAdminWorkspace';
-import AirportBookingCalendar from '../components/admin/AirportBookingCalendar';
-import ShareTourAdminDashboard from '../sharetour/components/AdminDashboard';
-import { fetchDB as fetchShareTourDB, updateBooking as updateShareTourBooking } from '../sharetour/api';
+import { updateBooking as updateShareTourBooking } from '../sharetour/api';
 import { Trip as ShareTourTrip, Batch as ShareTourBatch, Booking as ShareTourBooking } from '../sharetour/types';
-import AnalyticsDashboard from '../components/admin/AnalyticsDashboard';
 import { formatTourDuration, parseTourDays, parseTourNights } from '../utils/tourFilterUtils';
 import { 
   useAutoSaveDraft, 
@@ -28,22 +23,42 @@ import {
 } from '../components/admin/AutoSaveDraftComponents';
 import { clearDraft } from '../utils/adminDraftStorage';
 import { 
+  getAdminToken,
+  getAdminHeaders,
   verifyAdminSession, 
   clearAdminSession, 
   saveAdminSessionToken, 
   ADMIN_AUTH_EXPIRED_EVENT 
 } from '../utils/adminAuth';
+import { fetchWithBackoff, getRateLimitCooldownMs } from '../utils/rateLimitFetch';
+import { safeLazyImport } from '../utils/preloadRecovery';
+import ErrorBoundary from '../components/ErrorBoundary';
 import Sidebar, { AdminModule } from '../components/admin/Sidebar';
 import BookingDetailModal, { UnifiedBookingDetail } from '../components/admin/BookingDetailModal';
-import OrdersView from '../admin/components/OrdersView';
-import OperationsView from '../admin/components/OperationsView';
-import FinanceView from '../admin/components/FinanceView';
-import CustomersView from '../admin/components/CustomersView';
-import DashboardView from '../admin/components/DashboardView';
-import MarketingView from '../admin/components/MarketingView';
-import SettingsView from '../admin/components/SettingsView';
-import GatheringAdminWorkspace from '../gathering/components/GatheringAdminWorkspace';
 import { getActiveRole, checkModulePermission, getRequiredPermissionLabel } from '../utils/rbac';
+
+// Lazy-load heavy Admin module workspaces on demand so /admin login never triggers a massive burst of module requests
+const TaxiExcelManager = safeLazyImport(() => import('../components/admin/TaxiExcelManager'), 'TaxiExcelManager');
+const RentalAdminWorkspace = safeLazyImport(() => import('../components/admin/RentalAdminWorkspace'), 'RentalAdminWorkspace');
+const AirportBookingCalendar = safeLazyImport(() => import('../components/admin/AirportBookingCalendar'), 'AirportBookingCalendar');
+const ShareTourAdminDashboard = safeLazyImport(() => import('../sharetour/components/AdminDashboard'), 'ShareTourAdminDashboard');
+const AnalyticsDashboard = safeLazyImport(() => import('../components/admin/AnalyticsDashboard'), 'AnalyticsDashboard');
+const OrdersView = safeLazyImport(() => import('../admin/components/OrdersView'), 'OrdersView');
+const OperationsView = safeLazyImport(() => import('../admin/components/OperationsView'), 'OperationsView');
+const FinanceView = safeLazyImport(() => import('../admin/components/FinanceView'), 'FinanceView');
+const CustomersView = safeLazyImport(() => import('../admin/components/CustomersView'), 'CustomersView');
+const DashboardView = safeLazyImport(() => import('../admin/components/DashboardView'), 'DashboardView');
+const MarketingView = safeLazyImport(() => import('../admin/components/MarketingView'), 'MarketingView');
+const SettingsView = safeLazyImport(() => import('../admin/components/SettingsView'), 'SettingsView');
+const ServiceHubView = safeLazyImport(() => import('../admin/components/ServiceHubView'), 'ServiceHubView');
+const GatheringAdminWorkspace = safeLazyImport(() => import('../gathering/components/GatheringAdminWorkspace'), 'GatheringAdminWorkspace');
+
+const AdminModuleFallback = () => (
+  <div className="flex flex-col items-center justify-center py-20 space-y-3">
+    <div className="w-7 h-7 border-3 border-[#315B4F] border-t-transparent rounded-full animate-spin" />
+    <span className="text-xs font-medium text-neutral-500">Memuat modul admin...</span>
+  </div>
+);
 
 interface ItineraryFormItem {
   id: string;
@@ -64,6 +79,9 @@ export default function AdminView() {
     addTour, 
     updateTour, 
     deleteTour, 
+    duplicateTour,
+    setTourStatus,
+    refreshTours,
     schedules, 
     addSchedule, 
     updateSchedule,
@@ -107,19 +125,26 @@ export default function AdminView() {
     rejectReview
   } = useApp();
 
-  // Theme State - Default to clean light mode
+  // Theme State - Default to clean light mode (safe against iframe storage restrictions)
   const [isDark, setIsDark] = useState(() => {
-    const saved = localStorage.getItem('sj_admin_theme');
-    // If not set or explicitly requested light, default to false (clean light mode)
-    if (!saved || saved === 'dark') {
-      localStorage.setItem('sj_admin_theme', 'light');
+    try {
+      const saved = localStorage.getItem('sj_admin_theme');
+      if (!saved) {
+        localStorage.setItem('sj_admin_theme', 'light');
+        return false;
+      }
+      return saved === 'dark';
+    } catch {
       return false;
     }
-    return saved === 'dark';
   });
 
   useEffect(() => {
-    localStorage.setItem('sj_admin_theme', isDark ? 'dark' : 'light');
+    try {
+      localStorage.setItem('sj_admin_theme', isDark ? 'dark' : 'light');
+    } catch {
+      // Ignore storage restriction errors in sandboxed iframe
+    }
   }, [isDark]);
 
   // Authorization wall: Authoritative server session verification
@@ -132,14 +157,24 @@ export default function AdminView() {
   const [showPassword, setShowPassword] = useState(false);
   const [isLoggingIn, setIsLoggingIn] = useState(false);
 
-  // Authoritative session verification on component mount
+  // Authoritative session verification on component mount (guaranteed to resolve)
   useEffect(() => {
     let isMounted = true;
     const checkAuth = async () => {
-      const isValid = await verifyAdminSession();
-      if (isMounted) {
-        setIsAdminUnlocked(isValid);
-        setIsVerifyingSession(false);
+      try {
+        const isValid = await verifyAdminSession();
+        if (isMounted) {
+          setIsAdminUnlocked(isValid);
+        }
+      } catch (err) {
+        console.error('[AdminView] Unexpected error during session verification:', err);
+        if (isMounted) {
+          setIsAdminUnlocked(false);
+        }
+      } finally {
+        if (isMounted) {
+          setIsVerifyingSession(false);
+        }
       }
     };
     checkAuth();
@@ -193,70 +228,137 @@ export default function AdminView() {
   const [activeAccountSubTab, setActiveAccountSubTab] = useState<'profile' | 'password' | 'logout'>('profile');
   const [currentRole, setCurrentRole] = useState<string>(() => getActiveRole());
 
-  const [activeSubTab, setActiveSubTab] = useState<string>('dashboard');
+  const [activeSubTab, setActiveSubTab] = useState<string>('management');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+  const [wizardTriggerCount, setWizardTriggerCount] = useState(0);
+
+  // Ensure full admin catalog (including drafts & pricingConfig) loads once admin unlocks
+  useEffect(() => {
+    if (isAdminUnlocked) {
+      refreshTours();
+    }
+  }, [isAdminUnlocked, refreshTours]);
   // Booking Detail Modal State
   const [selectedBookingDetail, setSelectedBookingDetail] = useState<UnifiedBookingDetail | null>(null);
   const [isBookingModalOpen, setIsBookingModalOpen] = useState(false);
 
-  // ShareTour / Open Trip Data State
+  // ShareTour / Open Trip Catalog & Batch State (Bookings come from single authoritative /api/bookings source)
   const [shareTourTrips, setShareTourTrips] = useState<ShareTourTrip[]>([]);
   const [shareTourBatches, setShareTourBatches] = useState<ShareTourBatch[]>([]);
-  const [shareTourBookings, setShareTourBookings] = useState<ShareTourBooking[]>([]);
   const [shareTourTripsRevision, setShareTourTripsRevision] = useState<number>(1);
   const [shareTourLoading, setShareTourLoading] = useState(false);
 
-  const loadShareTourData = async () => {
+  // Derive ShareTour bookings directly from single authoritative bookings list (zero duplicate fetch)
+  const shareTourBookings = useMemo<ShareTourBooking[]>(() => {
+    return bookings
+      .filter((b: any) => {
+        const sType = String(b.serviceType || b.bookingType || b.type || '').toLowerCase();
+        return sType === 'shared' || sType === 'sharetour' || Boolean(b.batchId);
+      })
+      .map((b: any) => ({
+        ...b,
+        bookingCode: b.bookingCode || b.id,
+        participantCount: Number(b.participantsCount || b.participantCount || b.details?.guests || 1),
+        totalAmountIDR: Number(b.paymentAmount || b.totalPriceIDR || 0),
+        totalAmountUSD: Number(b.totalPrice || 0),
+        leadFullName: b.customerName || b.fullName || 'Anonim',
+        phoneNumber: b.customerPhone || b.phone || '-',
+        email: b.customerEmail || b.email || '-'
+      })) as ShareTourBooking[];
+  }, [bookings]);
+
+  const loadShareTourData = useCallback(async () => {
     setShareTourLoading(true);
     try {
-      const db = await fetchShareTourDB();
-      setShareTourTrips(db.trips || []);
-      setShareTourBatches(db.batches || []);
-      setShareTourBookings(db.bookings || []);
-      if (typeof db.tripsRevision === 'number') {
-        setShareTourTripsRevision(db.tripsRevision);
+      const headers = getAdminHeaders();
+      const [tripsRes, batchesRes] = await Promise.all([
+        fetchWithBackoff('/api/trips', { headers, dedupe: true, maxRetries: 2 }),
+        fetchWithBackoff('/api/batches', { headers, dedupe: true, maxRetries: 2 })
+      ]);
+      if (tripsRes.ok) {
+        const tripsData = await tripsRes.json();
+        setShareTourTrips(Array.isArray(tripsData) ? tripsData : []);
+        setShareTourTripsRevision((prev) => prev + 1);
+      }
+      if (batchesRes.ok) {
+        const batchesData = await batchesRes.json();
+        setShareTourBatches(Array.isArray(batchesData) ? batchesData : []);
       }
     } catch (err) {
-      console.error("Error fetching ShareTour database in AdminView:", err);
+      console.error('Error fetching Open Trip catalog/batches in AdminView:', err);
     } finally {
       setShareTourLoading(false);
     }
-  };
+  }, []);
 
   useEffect(() => {
     if (!isAdminUnlocked) return;
 
+    let active = true;
+    let pollTimer: ReturnType<typeof setTimeout> | null = null;
+    let backoffLevel = 0;
+
     refreshBookings();
     loadShareTourData();
 
-    // Live polling every 4 seconds to guarantee real-time updates for payments & webhooks
-    const pollInterval = setInterval(() => {
-      refreshBookings();
-      loadShareTourData();
-    }, 4000);
+    // Visibility-aware booking polling (30s base) with Retry-After & exponential backoff on HTTP 429
+    const scheduleNextPoll = () => {
+      if (!active) return;
+      const baseMs = 30_000;
+      const cooldownMs = getRateLimitCooldownMs();
+      const computedMs = Math.min(baseMs * Math.pow(2, backoffLevel), 120_000);
+      const delayMs = Math.max(computedMs, cooldownMs);
+
+      pollTimer = setTimeout(async () => {
+        if (!active) return;
+        if (typeof document !== 'undefined' && document.hidden) {
+          scheduleNextPoll();
+          return;
+        }
+        await refreshBookings();
+        backoffLevel = getRateLimitCooldownMs() > 0 ? Math.min(backoffLevel + 1, 2) : 0;
+        scheduleNextPoll();
+      }, delayMs);
+    };
+
+    scheduleNextPoll();
 
     // Cross-component & cross-tab immediate refresh
     const handleBookingUpdate = () => {
-      refreshBookings();
-      loadShareTourData();
+      if (getRateLimitCooldownMs() === 0) {
+        refreshBookings();
+      }
     };
 
     const handleStorage = (e: StorageEvent) => {
-      if (e.key === 'sj_last_webhook_event' || e.key === 'sj_booking_updated') {
+      if ((e.key === 'sj_last_webhook_event' || e.key === 'sj_booking_updated') && getRateLimitCooldownMs() === 0) {
         refreshBookings();
-        loadShareTourData();
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (typeof document !== 'undefined' && !document.hidden && getRateLimitCooldownMs() === 0) {
+        refreshBookings();
       }
     };
 
     window.addEventListener('sj_booking_updated', handleBookingUpdate);
     window.addEventListener('storage', handleStorage);
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
 
     return () => {
-      clearInterval(pollInterval);
+      active = false;
+      if (pollTimer) clearTimeout(pollTimer);
       window.removeEventListener('sj_booking_updated', handleBookingUpdate);
       window.removeEventListener('storage', handleStorage);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
     };
-  }, [isAdminUnlocked, activeModule]);
+  }, [isAdminUnlocked, refreshBookings, loadShareTourData]);
 
   // Unified Bookings List across all channels (Strict 5 Services & Official Departure Date)
   const unifiedBookingsList = useMemo<UnifiedBookingDetail[]>(() => {
@@ -366,90 +468,8 @@ export default function AdminView() {
       });
     }
 
-    for (const sb of shareTourBookings) {
-      const code = sb.bookingCode || sb.id;
-      if (!code || seenCodes.has(code) || (sb.id && seenCodes.has(sb.id))) continue;
-      seenCodes.add(code);
-      if (sb.id) seenCodes.add(sb.id);
-
-      // Payment Status: Strict Pending / Paid
-      const rawPaymentStatus = ((sb as any).paymentStatus || (sb as any).payment_status || '').trim().toLowerCase();
-      const rawBookingStatus = (sb.status || (sb as any).bookingStatus || (sb as any).booking_status || '').trim();
-      const rawBookingLower = rawBookingStatus.toLowerCase();
-
-      const isPaid = 
-        rawPaymentStatus === 'paid' || 
-        rawPaymentStatus === 'settlement' || 
-        rawPaymentStatus === 'success' || 
-        rawPaymentStatus === 'capture' || 
-        rawPaymentStatus === 'lunas' ||
-        rawBookingLower === 'paid' ||
-        rawBookingLower.includes('pending confirmation') ||
-        rawBookingLower === 'confirmed' || 
-        rawBookingLower === 'completed' ||
-        Boolean((sb as any).paidAt || (sb as any).paid_at);
-
-      let paymentStatus: 'Pending' | 'Paid' = isPaid ? 'Paid' : 'Pending';
-
-      // Booking Status: Strict Pending Payment / Pending Confirmation / Confirmed / Completed / Cancelled
-      let bookingStatus: 'Pending Payment' | 'Pending Confirmation' | 'Confirmed' | 'Completed' | 'Cancelled' = 'Pending Payment';
-      if (rawBookingLower === 'cancelled' || rawBookingLower === 'rejected' || rawBookingLower === 'refunded') {
-        bookingStatus = 'Cancelled';
-      } else if (rawBookingLower === 'completed') {
-        bookingStatus = 'Completed';
-      } else if (rawBookingLower === 'confirmed') {
-        bookingStatus = 'Confirmed';
-      } else if (paymentStatus === 'Paid' || rawBookingLower.includes('pending confirmation')) {
-        bookingStatus = 'Pending Confirmation';
-      } else {
-        bookingStatus = 'Pending Payment';
-      }
-
-      // Open Trip mandatory official departureDate
-      const officialDepartureDate = (sb as any).departureDate || (sb.batchId ? shareTourBatches.find(b => b.id === sb.batchId)?.departureDate : undefined) || (sb as any).details?.departureDate || (sb as any).details?.date || (sb as any).createdAt || '-';
-
-      list.push({
-        id: sb.id || sb.bookingCode,
-        bookingCode: sb.bookingCode || sb.id,
-        source: 'sharetour',
-        serviceType: 'sharetour',
-        serviceTitle: (sb as any).tripTitle || sb.serviceName || 'Open Trip / Share Tour',
-        customerName: (sb as any).leadFullName || (sb as any).fullName || (sb as any).customerName || 'Anonim',
-        customerEmail: (sb as any).email || (sb as any).customerEmail || '-',
-        customerPhone: (sb as any).phoneNumber || (sb as any).phone || (sb as any).customerPhone || '-',
-        emergencyContact: (sb as any).weChatId || (sb as any).whatsapp || (sb as any).emergencyContact,
-        flightNumber: (sb as any).flightNumber || (sb as any).participantData?.flightNumber,
-        date: officialDepartureDate,
-        departureDate: officialDepartureDate,
-        time: (sb as any).details?.time || (sb as any).time,
-        passengers: Number((sb as any).participantsCount || (sb as any).participantCount || 1),
-        participantNames: (sb as any).participantsNames || ((sb as any).participantData?.members ? (sb as any).participantData.members.map((m: any) => m.name || m.fullName).filter(Boolean) : []),
-        pickupLocation: (sb as any).pickupLocation || (sb as any).participantData?.pickupLocation,
-        dropoffLocation: (sb as any).dropoffLocation || (sb as any).participantData?.dropoffLocation,
-        meetingPoint: (sb as any).meetingPoint || (sb as any).pickupLocation || (sb as any).participantData?.pickupLocation,
-        batchId: (sb as any).batchId,
-        nationalityType: (sb as any).nationalityType || (sb as any).participantData?.nationalityType,
-        specialRequests: (sb as any).specialRequests || (sb as any).participantData?.specialRequests || (sb as any).adminNotes,
-        totalAmountIDR: Number((sb as any).paymentAmount) || Number((sb as any).totalPriceIDR) || Number((sb as any).totalAmountIDR) || 0,
-        totalAmountUSD: (sb as any).totalPrice || (sb as any).totalAmountUSD,
-        uniqueCode: (sb as any).uniqueCode,
-        baseAmount: (sb as any).baseAmount,
-        discount: Number((sb as any).discount) || 0,
-        promoCode: (sb as any).promoCode || (sb as any).details?.promoCode,
-        paymentAmount: Number((sb as any).paymentAmount) || Number((sb as any).totalPriceIDR) || Number((sb as any).totalAmountIDR) || 0,
-        finalPaymentAmount: Number((sb as any).paymentAmount) || Number((sb as any).totalPriceIDR) || Number((sb as any).totalAmountIDR) || 0,
-        paymentStatus,
-        bookingStatus,
-        createdAt: (sb as any).createdAt,
-        paidAt: (sb as any).paidAt,
-        confirmedAt: (sb as any).confirmedAt,
-        paymentMethod: (sb as any).paymentMethod,
-        rawBooking: sb
-      });
-    }
-
     return list.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
-  }, [bookings, shareTourBookings, shareTourBatches]);
+  }, [bookings, shareTourBatches]);
 
   // Attention buckets
   const pendingConfirmationBookings = useMemo(() => {
@@ -922,24 +942,30 @@ export default function AdminView() {
   
   // Calendar View Month Navigation (defaults to July 2026 matching system timelines)
   const [calendarYear, setCalendarYear] = useState(() => {
-    const stored = localStorage.getItem('smartjourney_selected_date');
-    if (stored) {
-      const parts = stored.split('-');
-      if (parts.length === 3) return parseInt(parts[0], 10);
-    }
+    try {
+      const stored = localStorage.getItem('smartjourney_selected_date');
+      if (stored) {
+        const parts = stored.split('-');
+        if (parts.length === 3) return parseInt(parts[0], 10);
+      }
+    } catch {}
     return 2026;
   });
   const [calendarMonth, setCalendarMonth] = useState(() => {
-    const stored = localStorage.getItem('smartjourney_selected_date');
-    if (stored) {
-      const parts = stored.split('-');
-      if (parts.length === 3) return parseInt(parts[1], 10) - 1; // 0-indexed
-    }
+    try {
+      const stored = localStorage.getItem('smartjourney_selected_date');
+      if (stored) {
+        const parts = stored.split('-');
+        if (parts.length === 3) return parseInt(parts[1], 10) - 1; // 0-indexed
+      }
+    } catch {}
     return 6; // 0-indexed, 6 is July
   });
   const [selectedCalendarDate, setSelectedCalendarDate] = useState<string>(() => {
-    const stored = localStorage.getItem('smartjourney_selected_date');
-    if (stored) return stored;
+    try {
+      const stored = localStorage.getItem('smartjourney_selected_date');
+      if (stored) return stored;
+    } catch {}
     return '2026-07-12';
   });
   
@@ -951,14 +977,6 @@ export default function AdminView() {
   const [overviewMonth, setOverviewMonth] = useState(6); // 6 is July
   const [overviewYear, setOverviewYear] = useState(2026);
   const [selectedDashDate, setSelectedDashDate] = useState('2026-07-14');
-  const [liveTime, setLiveTime] = useState(new Date());
-
-  useEffect(() => {
-    const timer = setInterval(() => {
-      setLiveTime(new Date());
-    }, 1000);
-    return () => clearInterval(timer);
-  }, []);
 
   // UI Interactive States (Placeholders)
   const [searchQuery, setSearchQuery] = useState('');
@@ -967,6 +985,7 @@ export default function AdminView() {
   const [showNotifications, setShowNotifications] = useState(false);
   const [notificationCount, setNotificationCount] = useState(3);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // States for Tour Packages new sub-tabs: payment, finance, reports
   const [paymentStatusFilter, setPaymentStatusFilter] = useState<string>('all');
@@ -974,10 +993,10 @@ export default function AdminView() {
   const [financeSubView, setFinanceSubView] = useState<'jurnal' | 'per-booking'>('per-booking'); // Default to per-booking so user instantly sees the newly linked report!
   const [ledgerBookingIdInput, setLedgerBookingIdInput] = useState<string>('general');
   const [customLedger, setCustomLedger] = useState<any[]>(() => {
-    const saved = localStorage.getItem('sj_custom_ledger_tours');
-    if (saved) {
-      try { return JSON.parse(saved); } catch (e) {}
-    }
+    try {
+      const saved = localStorage.getItem('sj_custom_ledger_tours');
+      if (saved) return JSON.parse(saved);
+    } catch {}
     return [];
   });
   const [ledgerDateInput, setLedgerDateInput] = useState<string>('2026-07-15');
@@ -987,7 +1006,9 @@ export default function AdminView() {
   const [ledgerDescInput, setLedgerDescInput] = useState<string>('');
 
   useEffect(() => {
-    localStorage.setItem('sj_custom_ledger_tours', JSON.stringify(customLedger));
+    try {
+      localStorage.setItem('sj_custom_ledger_tours', JSON.stringify(customLedger));
+    } catch {}
   }, [customLedger]);
 
   const [reportDateRange, setReportDateRange] = useState<'month' | 'prev-month' | 'all'>('month');
@@ -1000,12 +1021,13 @@ export default function AdminView() {
   const [airportReportDateRange, setAirportReportDateRange] = useState<'month' | 'prev-month' | 'all'>('month');
   const [airportReportFilter, setAirportReportFilter] = useState<string>('all');
 
-  const triggerToast = (msg: string) => {
+  const triggerToast = useCallback((msg: string) => {
     setToastMessage(msg);
-    setTimeout(() => {
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => {
       setToastMessage(null);
     }, 3000);
-  };
+  }, []);
 
   const handleAdminPasswordSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1033,6 +1055,7 @@ export default function AdminView() {
         const data = await res.json();
         if (data.success && data.token) {
           saveAdminSessionToken(data.token);
+          try { window.dispatchEvent(new CustomEvent('sj:admin-unlocked')); } catch {}
           setIsAdminUnlocked(true);
           setPasswordError(false);
           setPasswordErrorMessage('');
@@ -1040,6 +1063,17 @@ export default function AdminView() {
           triggerToast('Akses Admin Berhasil Dibuka');
           return;
         }
+      }
+
+      if (res.status === 429) {
+        const retrySec = res.headers.get('Retry-After');
+        const errData = await res.json().catch(() => null);
+        setPasswordError(true);
+        setPasswordErrorMessage(
+          errData?.error ||
+            `Terlalu banyak percobaan login (HTTP 429). Silakan tunggu ${retrySec || 'beberapa'} detik lalu coba lagi.`
+        );
+        return;
       }
 
       const errData = await res.json().catch(() => null);
@@ -1054,7 +1088,7 @@ export default function AdminView() {
   };
 
   const handleLogout = async () => {
-    const token = localStorage.getItem('smart_journey_admin_token') || localStorage.getItem('smartjourney_admin_token');
+    const token = getAdminToken();
     if (token) {
       try {
         await fetch('/api/auth/logout', {
@@ -1144,92 +1178,108 @@ export default function AdminView() {
     );
   }
 
-  // Lockscreen View (Stage 1)
+  // Clean Smart Journey Admin Login View
   if (!isAdminUnlocked) {
     return (
-      <div 
-        data-admin-portal="true" 
-        className={`min-h-screen ${theme.bg} transition-colors duration-300 relative flex flex-col justify-between overflow-hidden font-sans admin-portal ${isDark ? 'admin-dark' : 'admin-light'}`}
+      <div
+        data-admin-portal="true"
+        className={`min-h-screen ${isDark ? 'bg-neutral-950 text-neutral-100' : 'bg-[#F7F8F7] text-neutral-900'} transition-colors flex flex-col justify-between font-sans admin-portal ${isDark ? 'admin-dark' : 'admin-light'}`}
       >
-        {/* Decorative Grid Gradients */}
-        <div className="absolute top-10 left-10 w-96 h-96 bg-amber-500/[0.04] rounded-full blur-3xl pointer-events-none" />
-        <div className="absolute bottom-10 right-10 w-96 h-96 bg-blue-500/[0.04] rounded-full blur-3xl pointer-events-none" />
-
-        <header className={`border-b ${theme.border} py-6 px-8 flex items-center justify-between z-10 bg-transparent`}>
+        <header className={`border-b ${isDark ? 'border-neutral-800 bg-neutral-900/80' : 'border-neutral-200/80 bg-white'} py-4 px-5 sm:px-8 flex items-center justify-between`}>
           <div className="flex items-center gap-3">
-            <div className="h-10 w-10 rounded-xl bg-gradient-to-br from-amber-500 to-amber-600 flex items-center justify-center text-neutral-950 font-black shadow-lg">
-              <Shield className="h-5.5 w-5.5" />
+            <div className="h-9 w-9 rounded-xl bg-[#315B4F] flex items-center justify-center text-[#D6B16D] shrink-0">
+              <Compass className="h-5 w-5" />
             </div>
-            <div>
-              <h1 className="text-sm font-black tracking-widest font-mono">PT. SAWAH JAYA TRANS</h1>
-              <span className="text-[10px] font-mono font-bold text-neutral-500">ADMIN GATEWAY</span>
+            <div className="text-left">
+              <h1 className={`text-sm font-bold tracking-tight ${isDark ? 'text-white' : 'text-neutral-900'}`}>Smart Journey</h1>
+              <p className={`text-[11px] ${isDark ? 'text-neutral-400' : 'text-neutral-500'}`}>Admin Dashboard</p>
             </div>
           </div>
-          <button 
+          <button
+            type="button"
             onClick={() => setPage('home')}
-            className={`flex items-center gap-2 border ${theme.border} ${theme.hover} transition-all text-xs font-bold px-4 py-2 rounded-xl cursor-pointer`}
+            className={`inline-flex items-center gap-2 border rounded-xl text-xs font-semibold px-3.5 py-2 transition-colors cursor-pointer ${
+              isDark
+                ? 'border-neutral-800 text-neutral-300 hover:bg-neutral-800'
+                : 'border-neutral-200 text-neutral-700 hover:bg-neutral-50'
+            }`}
           >
-            <span>← Ke Website Utama</span>
+            <span>← Kembali ke Website</span>
           </button>
         </header>
 
-        <main className="max-w-md w-full mx-auto px-6 py-12 space-y-8 z-10 flex-grow flex flex-col justify-center">
-          <div className={`${theme.card} border rounded-3xl p-8 space-y-6 shadow-2xl relative`}>
+        <main className="w-full max-w-md mx-auto px-5 py-10 flex-grow flex flex-col justify-center">
+          <div className={`border rounded-2xl p-6 sm:p-8 space-y-6 shadow-sm ${isDark ? 'bg-neutral-900 border-neutral-800' : 'bg-white border-neutral-200/90'}`}>
             <div className="text-center space-y-2">
-              <div className="mx-auto h-12 w-12 rounded-full bg-amber-500/10 text-amber-500 flex items-center justify-center mb-2">
-                <Lock className="h-6 w-6" />
+              <div className="mx-auto h-12 w-12 rounded-2xl bg-[#315B4F] text-[#D6B16D] flex items-center justify-center">
+                <Lock className="h-5 w-5" />
               </div>
-              <h3 className="font-extrabold text-base uppercase tracking-wider font-mono">PORTAL ADMIN SKELETON</h3>
-              <p className={`text-xs ${theme.textSecondary}`}>
-                Akses satu pintu untuk arsitektur visual dasbor dan manajemen bisnis Smart Journey.
+              <h2 className={`text-lg font-bold tracking-tight ${isDark ? 'text-white' : 'text-neutral-900'}`}>
+                Masuk ke Admin Dashboard
+              </h2>
+              <p className={`text-xs leading-relaxed ${isDark ? 'text-neutral-400' : 'text-neutral-500'}`}>
+                Kelola layanan wisata, biaya operasional, harga jual, dan pemesanan Smart Journey.
               </p>
             </div>
 
-            <form onSubmit={handleAdminPasswordSubmit} className="space-y-4">
+            <form onSubmit={handleAdminPasswordSubmit} className="space-y-4 text-left">
               <div className="space-y-1.5">
-                <label className="text-[10px] font-black text-neutral-500 tracking-wider">EMAIL ADMIN (OPSIONAL)</label>
-                <input 
+                <label className={`block text-xs font-semibold ${isDark ? 'text-neutral-300' : 'text-neutral-700'}`}>
+                  Email Admin
+                </label>
+                <input
                   type="email"
+                  autoComplete="email"
                   value={roleEmailInput}
                   onChange={(e) => {
                     setRoleEmailInput(e.target.value);
                     setPasswordError(false);
                   }}
-                  placeholder="admin@smartjourney.id"
-                  className={`w-full ${theme.input} rounded-xl px-4 py-2.5 text-xs focus:outline-none focus:border-amber-500 text-center border`}
+                  placeholder="nama@email.com"
+                  className={`w-full rounded-xl px-3.5 py-2.5 text-sm border focus:outline-none transition-colors ${
+                    isDark
+                      ? 'bg-neutral-950 border-neutral-800 text-white focus:border-[#D6B16D]'
+                      : 'bg-white border-neutral-200 text-neutral-900 focus:border-[#315B4F]'
+                  }`}
                 />
               </div>
 
-              <div className="space-y-2">
-                <div className="flex justify-between items-center">
-                  <label className="text-[10px] font-black text-neutral-500 tracking-wider">SANDI OPERASIONAL / KUNCI RAHASIA</label>
-                </div>
-                
+              <div className="space-y-1.5">
+                <label className={`block text-xs font-semibold ${isDark ? 'text-neutral-300' : 'text-neutral-700'}`}>
+                  Kata Sandi
+                </label>
                 <div className="relative">
-                  <input 
-                    type={showPassword ? "text" : "password"}
+                  <input
+                    type={showPassword ? 'text' : 'password'}
                     required
+                    autoComplete="current-password"
                     autoFocus
                     value={rolePasswordInput}
                     onChange={(e) => {
                       setRolePasswordInput(e.target.value);
                       setPasswordError(false);
                     }}
-                    placeholder="Masukkan sandi atau kunci..."
-                    className={`w-full ${theme.input} rounded-xl px-4 py-3 text-xs focus:outline-none focus:border-amber-500 font-mono tracking-widest text-center border`}
+                    placeholder="Masukkan kata sandi admin"
+                    className={`w-full rounded-xl pl-3.5 pr-16 py-2.5 text-sm border focus:outline-none transition-colors ${
+                      isDark
+                        ? 'bg-neutral-950 border-neutral-800 text-white focus:border-[#D6B16D]'
+                        : 'bg-white border-neutral-200 text-neutral-900 focus:border-[#315B4F]'
+                    }`}
                   />
                   <button
                     type="button"
                     onClick={() => setShowPassword(!showPassword)}
-                    className={`absolute right-3.5 top-3 text-xs font-black ${theme.textSecondary} hover:text-amber-500 font-mono`}
+                    className={`absolute right-3 top-1/2 -translate-y-1/2 text-xs font-semibold cursor-pointer ${
+                      isDark ? 'text-neutral-400 hover:text-white' : 'text-neutral-500 hover:text-[#315B4F]'
+                    }`}
                   >
-                    {showPassword ? "HIDE" : "SHOW"}
+                    {showPassword ? 'Tutup' : 'Lihat'}
                   </button>
                 </div>
 
                 {passwordError && (
-                  <p className="text-[11px] font-extrabold text-rose-500 text-center">
-                    {passwordErrorMessage || 'Sandi atau kredensial yang Anda masukkan tidak valid.'}
+                  <p className="text-xs font-medium text-rose-600 pt-1">
+                    {passwordErrorMessage || 'Email atau kata sandi admin tidak valid.'}
                   </p>
                 )}
               </div>
@@ -1237,23 +1287,23 @@ export default function AdminView() {
               <button
                 type="submit"
                 disabled={isLoggingIn}
-                className="w-full py-3 rounded-xl bg-amber-500 hover:bg-amber-600 disabled:opacity-50 text-neutral-950 font-black text-xs transition-all tracking-wider text-center cursor-pointer shadow-md uppercase font-mono flex items-center justify-center gap-2"
+                className="w-full py-2.5 px-4 rounded-xl bg-[#315B4F] hover:bg-[#274a40] disabled:opacity-50 text-white font-semibold text-sm transition-colors cursor-pointer flex items-center justify-center gap-2"
               >
                 {isLoggingIn ? (
                   <>
-                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                    <span>MEMVERIFIKASI...</span>
+                    <RefreshCw className="w-4 h-4 animate-spin" />
+                    <span>Memverifikasi...</span>
                   </>
                 ) : (
-                  <span>MASUK KE ARCHITECTURE PREVIEW</span>
+                  <span>Masuk ke Dashboard</span>
                 )}
               </button>
             </form>
           </div>
         </main>
 
-        <footer className={`border-t ${theme.border} py-4 px-8 text-center text-[10px] text-neutral-600 font-mono`}>
-          Smart Journey © 2026 • Secure Architecture Hub • Phase 1 Core v1.1
+        <footer className={`border-t ${isDark ? 'border-neutral-800 text-neutral-500' : 'border-neutral-200/80 text-neutral-500'} py-4 px-6 text-center text-xs`}>
+          Smart Journey © {new Date().getFullYear()} · Portal Pengelola
         </footer>
       </div>
     );
@@ -7008,6 +7058,14 @@ export default function AdminView() {
         }}
         collapsed={sidebarCollapsed}
         setCollapsed={setSidebarCollapsed}
+        mobileOpen={mobileSidebarOpen}
+        onCloseMobile={() => setMobileSidebarOpen(false)}
+        onQuickCreateService={() => {
+          setActiveModule('services');
+          setActiveService('private-tour');
+          setActiveSubTab('management');
+          setWizardTriggerCount((c) => c + 1);
+        }}
         pendingConfirmationCount={pendingConfirmationBookings.length}
         pendingPaymentCount={pendingPaymentBookings.length}
         onExit={() => setPage('home')}
@@ -7017,108 +7075,93 @@ export default function AdminView() {
       {/* --- MAIN FRAMEWORK CONTENT AREA --- */}
       <div className="flex-grow flex flex-col min-h-screen relative overflow-hidden">
         
-        {/* --- STICKY TOP NAVIGATION --- */}
-        <header className={`sticky top-0 z-20 ${theme.header} border-b backdrop-blur-md px-8 py-3.5 flex items-center justify-between`}>
-          {/* Breadcrumbs */}
-          <div className="flex items-center gap-2 text-xs font-mono">
-            <span className={theme.textMuted}>SMART JOURNEY</span>
-            <ChevronRight className="h-3.5 w-3.5 text-neutral-600" />
-            <span className="text-amber-500 uppercase font-black tracking-wider">{activeModule}</span>
-            {activeModule === 'orders' && (
-              <>
-                <ChevronRight className="h-3.5 w-3.5 text-neutral-600" />
-                <span className={`${theme.textSecondary} uppercase font-bold`}>{activeOrdersTab.replace('_', ' ')}</span>
-              </>
-            )}
-            {activeModule === 'operations' && (
-              <>
-                <ChevronRight className="h-3.5 w-3.5 text-neutral-600" />
-                <span className={`${theme.textSecondary} uppercase font-bold`}>{activeOperationsTab}</span>
-              </>
-            )}
-            {activeModule === 'services' && (
-              <>
-                <ChevronRight className="h-3.5 w-3.5 text-neutral-600" />
-                <span className="text-amber-500/90 uppercase font-mono text-[10px] font-bold">
-                  {['event-gathering', 'private-tour', 'open-trip'].includes(activeService) ? 'TOURS' : 'TRANSPORTATION'}
-                </span>
-                <ChevronRight className="h-3.5 w-3.5 text-neutral-600" />
-                <span className={`${theme.textSecondary} uppercase font-bold`}>
-                  {activeService === 'event-gathering' ? 'Event & Gathering' :
-                   activeService === 'private-tour' ? 'Private Tour' :
-                   activeService === 'open-trip' ? 'Open Trip / Share Tour' :
-                   activeService === 'airport' ? 'Airport Transfer' :
-                   activeService === 'taxi' ? 'Taxi Service' : 'Car Rental'}
-                </span>
-                <ChevronRight className="h-3.5 w-3.5 text-neutral-600" />
-                <span className="text-amber-500/80 uppercase font-mono text-[10px] font-bold">{activeSubTab}</span>
-              </>
-            )}
-            {activeModule === 'finance' && (
-              <>
-                <ChevronRight className="h-3.5 w-3.5 text-neutral-600" />
-                <span className={`${theme.textSecondary} uppercase font-bold`}>{activeFinanceTab}</span>
-              </>
-            )}
-            {activeModule === 'customers' && (
-              <>
-                <ChevronRight className="h-3.5 w-3.5 text-neutral-600" />
-                <span className={`${theme.textSecondary} uppercase font-bold`}>{activeCustomersTab}</span>
-              </>
-            )}
-            {activeModule === 'marketing' && (
-              <>
-                <ChevronRight className="h-3.5 w-3.5 text-neutral-600" />
-                <span className={`${theme.textSecondary} uppercase font-bold`}>{activeMarketingTab}</span>
-              </>
-            )}
-            {activeModule === 'settings' && (
-              <>
-                <ChevronRight className="h-3.5 w-3.5 text-neutral-600" />
-                <span className={`${theme.textSecondary} uppercase font-bold`}>{activeSettingsTab}</span>
-              </>
-            )}
+        {/* --- CLEAN STICKY TOP NAVIGATION --- */}
+        <header className={`sticky top-0 z-20 ${theme.header} border-b backdrop-blur-md px-4 sm:px-6 lg:px-8 py-3 flex items-center justify-between gap-3`}>
+          {/* Left: Mobile Menu + Human-Readable Breadcrumbs */}
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              type="button"
+              onClick={() => setMobileSidebarOpen(true)}
+              className={`lg:hidden p-2 rounded-xl border ${theme.border} ${theme.hover} ${theme.textPrimary} cursor-pointer`}
+              aria-label="Buka menu navigasi"
+            >
+              <Menu className="h-4 w-4" />
+            </button>
+
+            <div className="flex items-center gap-1.5 text-xs truncate">
+              <span className={`font-semibold ${theme.textPrimary}`}>
+                {activeModule === 'dashboard' ? 'Ringkasan' :
+                 activeModule === 'orders' ? 'Booking & Pesanan' :
+                 activeModule === 'operations' ? 'Operasional' :
+                 activeModule === 'services' ? 'Kelola Servis & Harga' :
+                 activeModule === 'customers' ? 'Pelanggan & Ulasan' :
+                 activeModule === 'finance' ? 'Keuangan' :
+                 activeModule === 'analytics' ? 'Analitik' :
+                 activeModule === 'marketing' ? 'Promosi & Konten' :
+                 activeModule === 'settings' ? 'Pengaturan' : 'Akun'}
+              </span>
+              {activeModule === 'services' && (
+                <>
+                  <ChevronRight className="h-3.5 w-3.5 text-neutral-400 shrink-0" />
+                  <span className={`${theme.textSecondary} truncate`}>
+                    {activeService === 'event-gathering' ? 'Event & Gathering' :
+                     activeService === 'private-tour' ? 'Private Tour' :
+                     activeService === 'open-trip' ? 'Open Trip' :
+                     activeService === 'airport' ? 'Airport Transfer' :
+                     activeService === 'taxi' ? 'Taxi Service' : 'Car Rental'}
+                  </span>
+                </>
+              )}
+              {activeModule === 'orders' && (
+                <>
+                  <ChevronRight className="h-3.5 w-3.5 text-neutral-400 shrink-0" />
+                  <span className={`${theme.textSecondary} capitalize truncate`}>{activeOrdersTab.replace('_', ' ')}</span>
+                </>
+              )}
+              {activeModule === 'operations' && (
+                <>
+                  <ChevronRight className="h-3.5 w-3.5 text-neutral-400 shrink-0" />
+                  <span className={`${theme.textSecondary} capitalize truncate`}>{activeOperationsTab}</span>
+                </>
+              )}
+              {activeModule === 'finance' && (
+                <>
+                  <ChevronRight className="h-3.5 w-3.5 text-neutral-400 shrink-0" />
+                  <span className={`${theme.textSecondary} capitalize truncate`}>{activeFinanceTab}</span>
+                </>
+              )}
+            </div>
           </div>
 
-          {/* Action Tools */}
-          <div className="flex items-center gap-4">
-            {/* Search Bar */}
-            <div className="relative hidden sm:block">
-              <Search className={`absolute left-3.5 top-2.5 h-4 w-4 ${theme.textMuted}`} />
-              <input 
-                type="text" 
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Pencarian cepat sistem..." 
-                className={`w-48 md:w-64 ${theme.input} pl-10 pr-4 py-1.5 text-xs rounded-xl focus:outline-none focus:border-amber-500 border transition-all`} 
-              />
-            </div>
-
+          {/* Right: Action Tools */}
+          <div className="flex items-center gap-2.5 sm:gap-3 shrink-0">
             {/* Dark/Light Theme Switcher */}
             <button 
+              type="button"
               onClick={() => {
                 setIsDark(!isDark);
                 triggerToast(`Mengubah ke ${!isDark ? 'Tema Gelap' : 'Tema Terang'}`);
               }}
-              className={`p-2 rounded-xl border ${theme.border} ${theme.hover} ${theme.textSecondary} ${isDark ? 'hover:text-white' : 'hover:text-neutral-900'} transition-all cursor-pointer`}
+              className={`p-2 rounded-xl border ${theme.border} ${theme.hover} ${theme.textSecondary} transition-colors cursor-pointer`}
               title="Ganti Tema Visual"
             >
-              {isDark ? <Sun className="h-4 w-4 text-amber-400" /> : <Moon className="h-4 w-4 text-neutral-600" />}
+              {isDark ? <Sun className="h-4 w-4 text-[#D6B16D]" /> : <Moon className="h-4 w-4 text-neutral-600" />}
             </button>
 
             {/* Real Notification Center */}
             <div className="relative">
               <button 
+                type="button"
                 onClick={() => {
                   setShowNotifications(!showNotifications);
                   setShowProfileDropdown(false);
                 }}
-                className={`p-2 rounded-xl border ${theme.border} ${theme.hover} ${theme.textSecondary} ${isDark ? 'hover:text-white' : 'hover:text-neutral-900'} transition-all cursor-pointer relative`}
-                title="Pusat Tindakan & Notifikasi"
+                className={`p-2 rounded-xl border ${theme.border} ${theme.hover} ${theme.textSecondary} transition-colors cursor-pointer relative`}
+                title="Pesanan Butuh Konfirmasi"
               >
                 <Bell className="h-4 w-4" />
                 {pendingConfirmationBookings.length > 0 && (
-                  <span className="absolute -top-1 -right-1 h-4 w-4 bg-rose-500 text-white rounded-full text-[8px] font-black flex items-center justify-center animate-pulse">
+                  <span className="absolute -top-1 -right-1 min-w-[16px] h-4 px-1 bg-[#315B4F] text-white rounded-full text-[10px] font-bold tabular-nums flex items-center justify-center">
                     {pendingConfirmationBookings.length}
                   </span>
                 )}
@@ -7254,7 +7297,7 @@ export default function AdminView() {
         </header>
 
         {/* --- MAIN PAGE VIEW ROUTER --- */}
-        <main className="flex-grow p-8 overflow-y-auto no-scrollbar space-y-8 z-10">
+        <main className="flex-grow p-4 sm:p-6 lg:p-8 overflow-y-auto no-scrollbar space-y-6 z-10">
           
           <AnimatePresence mode="wait">
             {!checkModulePermission(activeModule, currentRole) ? (
@@ -7296,6 +7339,13 @@ export default function AdminView() {
                 </div>
               </motion.div>
             ) : (
+              <ErrorBoundary
+                resetKey={activeModule}
+                title="Modul Admin Mengalami Kendala"
+                subtitle="Terjadi kesalahan pada modul ini, namun sidebar dan modul admin lainnya tetap aktif dan aman digunakan."
+                onReset={() => setActiveModule('dashboard')}
+              >
+              <Suspense fallback={<AdminModuleFallback />}>
               <>
             {/* 1. VIEW: GLOBAL CENTRAL DASHBOARD (CANONICAL TAHAP 7) */}
             {activeModule === 'dashboard' && (
@@ -7371,162 +7421,71 @@ export default function AdminView() {
               </motion.div>
             )}
 
-            {/* 4. VIEW: SERVICES MANAGEMENT (CANONICAL) */}
+            {/* 4. VIEW: UNIFIED SERVICE MANAGEMENT HUB & 4-STEP WIZARD */}
             {activeModule === 'services' && (
               <motion.div
                 key="services-module"
-                initial={{ opacity: 0, y: 15 }}
+                initial={{ opacity: 0, y: 12 }}
                 animate={{ opacity: 1, y: 0 }}
                 exit={{ opacity: 0 }}
-                className="space-y-6 text-left"
+                className="text-left"
               >
-                {/* Services Top Hub Navigation */}
-                <div className={`p-4 rounded-2xl border ${theme.card} flex flex-col md:flex-row md:items-center justify-between gap-4 shadow-sm`}>
-                  <div className="space-y-0.5">
-                    <h3 className="text-sm font-black uppercase tracking-wider font-mono text-amber-500 flex items-center gap-2">
-                      <Layers className="h-4 w-4" />
-                      <span>SERVICES &amp; FLEET HUBS</span>
-                    </h3>
-                    <p className={`text-xs ${theme.textSecondary}`}>
-                      Kelola paket wisata, jadwal open trip, tarif bandara, taksi argo, dan armada rental.
-                    </p>
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-2.5">
-                    {/* TOURS Group */}
-                    <div className="flex items-center gap-1 p-1 rounded-xl bg-neutral-900 border border-neutral-800">
-                      <span className="text-[9px] font-mono font-black uppercase tracking-wider text-amber-500/90 px-2 select-none flex items-center gap-1">
-                        <span className="h-1.5 w-1.5 rounded-full bg-amber-500"></span>
-                        TOURS
-                      </span>
-                      {[
-                        { id: 'event-gathering', label: 'Event & Gathering', icon: Building2 },
-                        { id: 'private-tour', label: 'Private Tour', icon: Compass },
-                        { id: 'open-trip', label: 'Open Trip / Share Tour', icon: Users },
-                      ].map((svc) => {
-                        const Icon = svc.icon;
-                        const isActive = activeService === svc.id;
-                        return (
-                          <button
-                            key={svc.id}
-                            onClick={() => {
-                              setActiveService(svc.id as any);
-                              if (svc.id === 'event-gathering') setActiveSubTab('packages');
-                              else if (svc.id === 'private-tour') setActiveSubTab('management');
-                              else if (svc.id === 'open-trip') setActiveSubTab('catalog');
-                            }}
-                            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all whitespace-nowrap cursor-pointer ${
-                              isActive
-                                ? 'bg-amber-500 text-neutral-950 font-black shadow-sm'
-                                : 'text-neutral-400 hover:text-neutral-200 hover:bg-neutral-800/60'
-                            }`}
-                          >
-                            <Icon className="h-3.5 w-3.5" />
-                            <span>{svc.label}</span>
-                          </button>
-                        );
-                      })}
-                    </div>
-
-                    {/* TRANSPORTATION Group */}
-                    <div className="flex items-center gap-1 p-1 rounded-xl bg-neutral-900 border border-neutral-800">
-                      <span className="text-[9px] font-mono font-black uppercase tracking-wider text-amber-500/90 px-2 select-none flex items-center gap-1">
-                        <span className="h-1.5 w-1.5 rounded-full bg-amber-500"></span>
-                        TRANSPORTATION
-                      </span>
-                      {[
-                        { id: 'airport', label: 'Airport Transfer', icon: Plane },
-                        { id: 'taxi', label: 'Taxi Service', icon: MapPin },
-                        { id: 'rental', label: 'Car Rental', icon: Truck },
-                      ].map((svc) => {
-                        const Icon = svc.icon;
-                        const isActive = activeService === svc.id;
-                        return (
-                          <button
-                            key={svc.id}
-                            onClick={() => {
-                              setActiveService(svc.id as any);
-                              if (svc.id === 'airport') setActiveSubTab('routes');
-                              else if (svc.id === 'taxi') setActiveSubTab('master-data');
-                              else if (svc.id === 'rental') setActiveSubTab('vehicles');
-                            }}
-                            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all whitespace-nowrap cursor-pointer ${
-                              isActive
-                                ? 'bg-amber-500 text-neutral-950 font-black shadow-sm'
-                                : 'text-neutral-400 hover:text-neutral-200 hover:bg-neutral-800/60'
-                            }`}
-                          >
-                            <Icon className="h-3.5 w-3.5" />
-                            <span>{svc.label}</span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-                </div>
-
-                {/* Secondary Sub-Service Navigation for Private Tour */}
-                {activeService === 'private-tour' && (
-                  <div className="flex items-center gap-1.5 p-1 rounded-xl bg-neutral-900 border border-neutral-800 overflow-x-auto no-scrollbar shadow-sm">
-                    {[
-                      { id: 'management', label: 'Katalog & Detail Paket', icon: Briefcase },
-                      { id: 'calendar', label: 'Ketersediaan & Kalender (Availability & Blackout)', icon: Calendar },
-                      { id: 'dashboard', label: 'Analitik & Performa Wisata', icon: BarChart3 },
-                    ].map((tab) => {
-                      const Icon = tab.icon;
-                      const isActive = activeSubTab === tab.id;
-                      return (
-                        <button
-                          key={tab.id}
-                          type="button"
-                          onClick={() => setActiveSubTab(tab.id as any)}
-                          className={`flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-bold transition-all whitespace-nowrap cursor-pointer ${
-                            isActive
-                              ? 'bg-amber-500 text-neutral-950 font-black shadow-sm'
-                              : 'text-neutral-400 hover:text-neutral-200 hover:bg-neutral-800/60'
-                          }`}
-                        >
-                          <Icon className="h-3.5 w-3.5" />
-                          <span>{tab.label}</span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-
-                {/* Secondary Sub-Service Navigation for Airport Transfer */}
-                {activeService === 'airport' && (
-                  <div className="flex items-center gap-1.5 p-1 rounded-xl bg-neutral-900 border border-neutral-800 overflow-x-auto no-scrollbar shadow-sm">
-                    {[
-                      { id: 'routes', label: 'Rute & Tarif Transfer', icon: Globe },
-                      { id: 'airports', label: 'Master Bandara & Surcharge', icon: Plane },
-                      { id: 'calendar', label: 'Ketersediaan & Jadwal Penjemputan', icon: Calendar },
-                      { id: 'dashboard', label: 'Analitik & Live Flight Monitor', icon: BarChart3 },
-                    ].map((tab) => {
-                      const Icon = tab.icon;
-                      const isActive = activeSubTab === tab.id;
-                      return (
-                        <button
-                          key={tab.id}
-                          type="button"
-                          onClick={() => setActiveSubTab(tab.id as any)}
-                          className={`flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-bold transition-all whitespace-nowrap cursor-pointer ${
-                            isActive
-                              ? 'bg-amber-500 text-neutral-950 font-black shadow-sm'
-                              : 'text-neutral-400 hover:text-neutral-200 hover:bg-neutral-800/60'
-                          }`}
-                        >
-                          <Icon className="h-3.5 w-3.5" />
-                          <span>{tab.label}</span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-
-                {/* Sub-Service Active Workspace */}
-                <div>
-                  {activeService === 'event-gathering' && (
+                <ServiceHubView
+                  activeService={activeService}
+                  setActiveService={setActiveService}
+                  activeSubTab={activeSubTab}
+                  setActiveSubTab={setActiveSubTab}
+                  tours={tours}
+                  onAddTour={async (tourPayload) => {
+                    await addTour(tourPayload);
+                  }}
+                  onUpdateTour={async (tourPayload) => {
+                    await updateTour(tourPayload);
+                  }}
+                  onDuplicateTour={async (id) => {
+                    await duplicateTour(id);
+                  }}
+                  onToggleTourStatus={async (id, nextStatus) => {
+                    await setTourStatus(id, nextStatus);
+                    triggerToast(`Status servis diperbarui menjadi ${nextStatus === 'published' ? 'Aktif' : nextStatus === 'draft' ? 'Draft' : 'Arsip'}.`);
+                  }}
+                  onDeleteTour={async (id) => {
+                    return await deleteTour(id);
+                  }}
+                  shareTourTrips={shareTourTrips}
+                  shareTourBatches={shareTourBatches}
+                  onRefreshShareTours={loadShareTourData}
+                  wizardTriggerCount={wizardTriggerCount}
+                  isDark={isDark}
+                  triggerToast={triggerToast}
+                  renderPrivateTourCalendar={() => <div>{renderModuleTabContent('Tour Packages')}</div>}
+                  renderPrivateTourAnalytics={() => <div>{renderModuleTabContent('Tour Packages')}</div>}
+                  renderOpenTripBatchWorkspace={() => (
+                    shareTourLoading && shareTourTrips.length === 0 ? (
+                      <div className="flex flex-col items-center justify-center py-20 space-y-4">
+                        <RefreshCw className="w-7 h-7 text-[#315B4F] animate-spin" />
+                        <p className={`text-xs ${theme.textSecondary}`}>Memuat data jadwal Open Trip...</p>
+                      </div>
+                    ) : (
+                      <ShareTourAdminDashboard
+                        trips={shareTourTrips}
+                        batches={shareTourBatches}
+                        bookings={shareTourBookings}
+                        tripsRevision={shareTourTripsRevision}
+                        onRefreshDB={loadShareTourData}
+                        onLogout={handleLogout}
+                        embedded={true}
+                        theme={theme}
+                        isDark={isDark}
+                        currency={currency}
+                        formatPrice={formatPrice}
+                        triggerToast={triggerToast}
+                        activeSubTab={activeSubTab === 'catalog' ? 'batches' : activeSubTab}
+                        setActiveSubTab={setActiveSubTab}
+                      />
+                    )
+                  )}
+                  renderGatheringWorkspace={() => (
                     <GatheringAdminWorkspace
                       isDark={isDark}
                       triggerToast={triggerToast}
@@ -7534,70 +7493,29 @@ export default function AdminView() {
                       formatPrice={formatPrice}
                     />
                   )}
-
-                  {activeService === 'private-tour' && (
-                    <div>{renderModuleTabContent('Tour Packages')}</div>
+                  renderAirportWorkspace={() => <div>{renderModuleTabContent('Airport Transfer')}</div>}
+                  renderTaxiWorkspace={() => (
+                    <TaxiExcelManager
+                      taxiMasterAreas={taxiMasterAreas}
+                      setTaxiMasterAreas={setTaxiMasterAreas}
+                      taxiMasterDestinations={taxiMasterDestinations}
+                      setTaxiMasterDestinations={setTaxiMasterDestinations}
+                      taxiPricingRules={taxiPricingRules}
+                      setTaxiPricingRules={setTaxiPricingRules}
+                      taxiAreaRules={taxiAreaRules}
+                      setTaxiAreaRules={setTaxiAreaRules}
+                      taxiImportHistory={taxiImportHistory}
+                      setTaxiImportHistory={setTaxiImportHistory}
+                      currency={currency}
+                      formatPrice={formatPrice}
+                      triggerToast={triggerToast}
+                      activeTab={activeSubTab as any}
+                      setActiveTab={(tab) => setActiveSubTab(tab as any)}
+                      isDark={isDark}
+                    />
                   )}
-
-                  {activeService === 'open-trip' && (
-                    <div>
-                      {shareTourLoading && shareTourTrips.length === 0 ? (
-                        <div className="flex flex-col items-center justify-center py-20 space-y-4">
-                          <RefreshCw className="w-8 h-8 text-amber-500 animate-spin" />
-                          <p className={`text-xs font-mono ${theme.textSecondary}`}>Memuat Database Share Tour / Open Trip...</p>
-                        </div>
-                      ) : (
-                        <ShareTourAdminDashboard
-                          trips={shareTourTrips}
-                          batches={shareTourBatches}
-                          bookings={shareTourBookings}
-                          tripsRevision={shareTourTripsRevision}
-                          onRefreshDB={loadShareTourData}
-                          onLogout={handleLogout}
-                          embedded={true}
-                          theme={theme}
-                          isDark={isDark}
-                          currency={currency}
-                          formatPrice={formatPrice}
-                          triggerToast={triggerToast}
-                          activeSubTab={activeSubTab}
-                          setActiveSubTab={setActiveSubTab}
-                        />
-                      )}
-                    </div>
-                  )}
-
-                  {activeService === 'airport' && (
-                    <div>{renderModuleTabContent('Airport Transfer')}</div>
-                  )}
-
-                  {activeService === 'taxi' && (
-                    <div>
-                      <TaxiExcelManager
-                        taxiMasterAreas={taxiMasterAreas}
-                        setTaxiMasterAreas={setTaxiMasterAreas}
-                        taxiMasterDestinations={taxiMasterDestinations}
-                        setTaxiMasterDestinations={setTaxiMasterDestinations}
-                        taxiPricingRules={taxiPricingRules}
-                        setTaxiPricingRules={setTaxiPricingRules}
-                        taxiAreaRules={taxiAreaRules}
-                        setTaxiAreaRules={setTaxiAreaRules}
-                        taxiImportHistory={taxiImportHistory}
-                        setTaxiImportHistory={setTaxiImportHistory}
-                        currency={currency}
-                        formatPrice={formatPrice}
-                        triggerToast={triggerToast}
-                        activeTab={activeSubTab as any}
-                        setActiveTab={(tab) => setActiveSubTab(tab as any)}
-                        isDark={isDark}
-                      />
-                    </div>
-                  )}
-
-                  {activeService === 'rental' && (
-                    <div>{renderModuleTabContent('Car Rental')}</div>
-                  )}
-                </div>
+                  renderRentalWorkspace={() => <div>{renderModuleTabContent('Car Rental')}</div>}
+                />
               </motion.div>
             )}
 
@@ -7672,82 +7590,7 @@ export default function AdminView() {
               </motion.div>
             )}
 
-            {/* 2. VIEWS: BUSINESS MANAGEMENT WORKSPACES (TOURS) */}
-            {activeModule === 'tours' && (
-              <motion.div 
-                key="tours-module"
-                initial={{ opacity: 0, y: 15 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0 }}
-                className="space-y-6 text-left"
-              >
-                <div>
-                  {renderModuleTabContent('Tour Packages')}
-                </div>
-              </motion.div>
-            )}
 
-            {/* 3. VIEWS: BUSINESS MANAGEMENT WORKSPACES (AIRPORT) */}
-            {activeModule === 'airport' && (
-              <motion.div 
-                key="airport-module"
-                initial={{ opacity: 0, y: 15 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0 }}
-                className="space-y-6 text-left"
-              >
-                <div>
-                  {renderModuleTabContent('Airport Transfer')}
-                </div>
-              </motion.div>
-            )}
-
-            {/* 4. VIEWS: BUSINESS MANAGEMENT WORKSPACES (TAXI) */}
-            {activeModule === 'taxi' && (
-              <motion.div 
-                key="taxi-module"
-                initial={{ opacity: 0, y: 15 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0 }}
-                className="space-y-6 text-left"
-              >
-                <div>
-                  <TaxiExcelManager
-                    taxiMasterAreas={taxiMasterAreas}
-                    setTaxiMasterAreas={setTaxiMasterAreas}
-                    taxiMasterDestinations={taxiMasterDestinations}
-                    setTaxiMasterDestinations={setTaxiMasterDestinations}
-                    taxiPricingRules={taxiPricingRules}
-                    setTaxiPricingRules={setTaxiPricingRules}
-                    taxiAreaRules={taxiAreaRules}
-                    setTaxiAreaRules={setTaxiAreaRules}
-                    taxiImportHistory={taxiImportHistory}
-                    setTaxiImportHistory={setTaxiImportHistory}
-                    currency={currency}
-                    formatPrice={formatPrice}
-                    triggerToast={triggerToast}
-                    activeTab={activeSubTab as any}
-                    setActiveTab={(tab) => setActiveSubTab(tab as any)}
-                    isDark={isDark}
-                  />
-                </div>
-              </motion.div>
-            )}
-
-            {/* 5. VIEWS: BUSINESS MANAGEMENT WORKSPACES (RENTAL) */}
-            {activeModule === 'rental' && (
-              <motion.div 
-                key="rental-module"
-                initial={{ opacity: 0, y: 15 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0 }}
-                className="space-y-6 text-left"
-              >
-                <div>
-                  {renderModuleTabContent('Car Rental')}
-                </div>
-              </motion.div>
-            )}
 
             {/* 8. VIEW: MARKETING & PROMO (CANONICAL) */}
             {(activeModule === 'marketing' || activeModule === 'cms') && (
@@ -7764,478 +7607,7 @@ export default function AdminView() {
               />
             )}
 
-            {/* 6. VIEW: SHARE TOUR / OPEN TRIP BACK-OFFICE MODULE */}
-            {activeModule === 'sharetour' && (
-              <motion.div
-                key="sharetour-module"
-                initial={{ opacity: 0, y: 15 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0 }}
-                className="space-y-6 text-left"
-              >
-                {shareTourLoading && shareTourTrips.length === 0 ? (
-                  <div className="flex flex-col items-center justify-center py-20 space-y-4">
-                    <RefreshCw className="w-8 h-8 text-amber-500 animate-spin" />
-                    <p className={`text-xs font-mono ${theme.textSecondary}`}>Memuat Database Share Tour / Open Trip...</p>
-                  </div>
-                ) : (
-                  <ShareTourAdminDashboard
-                    trips={shareTourTrips}
-                    batches={shareTourBatches}
-                    bookings={shareTourBookings}
-                    tripsRevision={shareTourTripsRevision}
-                    onRefreshDB={loadShareTourData}
-                    onLogout={handleLogout}
-                    embedded={true}
-                    theme={theme}
-                    isDark={isDark}
-                    currency={currency}
-                    formatPrice={formatPrice}
-                    triggerToast={triggerToast}
-                    activeSubTab={activeSubTab}
-                    setActiveSubTab={setActiveSubTab}
-                  />
-                )}
-              </motion.div>
-            )}
-
-            {/* 7. VIEW: UNIFIED ALL-CHANNELS BOOKINGS MASTER */}
-            {activeModule === 'bookings' && (
-              <motion.div
-                key="unified-bookings-module"
-                initial={{ opacity: 0, y: 15 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0 }}
-                className="space-y-6 text-left"
-              >
-                <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
-                  <div className="space-y-1">
-                    <h2 className="text-xl font-black tracking-tight font-mono text-amber-500 flex items-center gap-2">
-                      <ClipboardList className="h-5 w-5" />
-                      <span>MASTER BOOKINGS &amp; ORDERS CONTROL</span>
-                    </h2>
-                    <p className={`text-xs ${theme.textSecondary}`}>
-                      Pusat kendali seluruh transaksi pemesanan lintas saluran: Private Tour, Share Tour, Airport Transfer, Taxi Service, dan Car Rental.
-                    </p>
-                  </div>
-
-                  <div className="flex items-center gap-2">
-                    <button
-                      onClick={() => {
-                        const csvContent = "data:text/csv;charset=utf-8," + 
-                          ["ID,Service,Guest Name,Phone,Email,Date,Pax,Amount,Status",
-                            ...bookings.map(b => `"${b.id}","${b.type}","${b.guestDetails?.name || ''}","${b.guestDetails?.phone || ''}","${b.guestDetails?.email || ''}","${b.details?.date || b.bookingDate || ''}","${b.details?.passengers || 1}","${b.pricing?.totalPrice || 0}","${b.status}"`),
-                            ...shareTourBookings.map(sb => `"${sb.bookingCode}","share-tour","${sb.leadFullName}","${sb.phoneNumber}","${sb.email}","${sb.createdAt}","${sb.participantCount}","${sb.totalAmountIDR}","${sb.status}"`)
-                          ].join("\n");
-                        const encodedUri = encodeURI(csvContent);
-                        const link = document.createElement("a");
-                        link.setAttribute("href", encodedUri);
-                        link.setAttribute("download", `smartjourney_master_bookings_${new Date().toISOString().slice(0,10)}.csv`);
-                        document.body.appendChild(link);
-                        link.click();
-                        document.body.removeChild(link);
-                        triggerToast('Master CSV Bookings berhasil diunduh');
-                      }}
-                      className="px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-neutral-950 font-black text-xs transition-all shadow-md flex items-center gap-2 cursor-pointer"
-                    >
-                      <Download className="h-4 w-4" />
-                      <span>Export Master CSV</span>
-                    </button>
-                  </div>
-                </div>
-
-                {/* KPI Summary Cards */}
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
-                  {[
-                    { label: 'Total Pemesanan', count: bookings.length + shareTourBookings.length, icon: ClipboardList, color: 'text-blue-500' },
-                    { label: 'Perlu Konfirmasi', count: bookings.filter(b => b.status === 'Pending').length + shareTourBookings.filter(b => b.status === 'Pending').length, icon: AlertTriangle, color: 'text-amber-500' },
-                    { label: 'Terkonfirmasi (Aktif)', count: bookings.filter(b => b.status === 'Confirmed').length + shareTourBookings.filter(b => b.status === 'Confirmed').length, icon: CheckCircle2, color: 'text-emerald-500' },
-                    { label: 'Selesai Beroperasi', count: bookings.filter(b => b.status === 'Completed').length + shareTourBookings.filter(b => b.status === 'Completed').length, icon: ShieldCheck, color: 'text-purple-500' }
-                  ].map((stat, idx) => (
-                    <div key={idx} className={`${theme.innerCard} border rounded-2xl p-4 space-y-1`}>
-                      <span className={`text-[10px] font-mono font-bold ${theme.textSecondary} uppercase block`}>{stat.label}</span>
-                      <div className="flex items-center justify-between">
-                        <span className="text-2xl font-black font-mono">{stat.count}</span>
-                        <stat.icon className={`h-5 w-5 ${stat.color}`} />
-                      </div>
-                    </div>
-                  ))}
-                </div>
-
-                {/* Filter & Search Bar */}
-                <div className={`${theme.card} border rounded-2xl p-4 space-y-4`}>
-                  <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
-                    {/* Search Field */}
-                    <div className="relative flex-grow max-w-md">
-                      <Search className="h-4 w-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-neutral-500" />
-                      <input
-                        type="text"
-                        value={bookingSearchQuery}
-                        onChange={(e) => setBookingSearchQuery(e.target.value)}
-                        placeholder="Cari ID booking, nama tamu, no. telepon, atau email..."
-                        className={`w-full ${theme.input} pl-10 pr-4 py-2.5 rounded-xl text-xs focus:outline-none focus:border-amber-500`}
-                      />
-                    </div>
-
-                    {/* Status Filter */}
-                    <div className="flex items-center gap-2 overflow-x-auto no-scrollbar">
-                      <span className="text-[10px] font-mono text-neutral-500 font-bold uppercase shrink-0">Status:</span>
-                      {(['all', 'Confirmed', 'Pending', 'Completed', 'Cancelled'] as const).map((st) => (
-                        <button
-                          key={st}
-                          onClick={() => setBookingStatusFilter(st)}
-                          className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer whitespace-nowrap ${
-                            bookingStatusFilter === st
-                              ? 'bg-amber-500 text-neutral-950 font-black'
-                              : `${theme.innerCard} border ${isDark ? 'text-neutral-400 hover:text-white' : 'text-neutral-600 hover:text-neutral-900'}`
-                          }`}
-                        >
-                          {st === 'all' ? 'Semua' : st}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  {/* Channel Filter Pills */}
-                  <div className="flex items-center gap-2 border-t border-neutral-850 pt-3 overflow-x-auto no-scrollbar">
-                    <span className="text-[10px] font-mono text-neutral-500 font-bold uppercase shrink-0">Saluran:</span>
-                    {[
-                      { id: 'all', label: 'Semua Saluran' },
-                      { id: 'tour', label: 'Private Tour' },
-                      { id: 'sharetour', label: 'Share Tour / Open Trip' },
-                      { id: 'airport', label: 'Airport Transfer' },
-                      { id: 'taxi', label: 'Taxi Service' },
-                      { id: 'car-rental', label: 'Car Rental' }
-                    ].map((ch) => (
-                      <button
-                        key={ch.id}
-                        onClick={() => setBookingChannelFilter(ch.id as any)}
-                        className={`px-3 py-1 rounded-lg text-[11px] font-bold transition-all cursor-pointer whitespace-nowrap ${
-                          bookingChannelFilter === ch.id
-                            ? 'bg-amber-500/15 border border-amber-500/30 text-amber-500 font-extrabold'
-                            : 'text-neutral-400 hover:text-neutral-200'
-                        }`}
-                      >
-                        {ch.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                {/* Master Bookings Table */}
-                <div className={`${theme.card} border rounded-2xl overflow-hidden shadow-sm`}>
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-left text-xs">
-                      <thead className={`${theme.innerCard} border-b text-[10px] font-mono uppercase text-neutral-400 font-black`}>
-                        <tr>
-                          <th className="p-3.5">ID / Kode</th>
-                          <th className="p-3.5">Layanan</th>
-                          <th className="p-3.5">Nama Tamu</th>
-                          <th className="p-3.5">Kontak</th>
-                          <th className="p-3.5">Tanggal Operasional</th>
-                          <th className="p-3.5 text-right">Nilai Transaksi</th>
-                          <th className="p-3.5 text-center">Status</th>
-                          <th className="p-3.5 text-right">Aksi</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-neutral-850">
-                        {(() => {
-                          // Read from authoritative bookings database without duplication
-                          const seenIds = new Set<string>();
-                          const unifiedList: any[] = [];
-
-                          for (const b of bookings) {
-                            const code = b.bookingCode || b.id;
-                            if (!code || seenIds.has(code) || seenIds.has(b.id)) continue;
-                            seenIds.add(code);
-                            seenIds.add(b.id);
-
-                            const isShared = (b as any).serviceType === 'shared' || (b as any).bookingType === 'shared' || Boolean((b as any).batchId);
-                            const channel = isShared 
-                              ? 'Share Tour / Open Trip' 
-                              : b.type === 'tour' 
-                                ? 'Private Tour' 
-                                : b.type === 'airport' 
-                                  ? 'Airport Transfer' 
-                                  : b.type === 'taxi' 
-                                    ? 'Taxi Service' 
-                                    : b.type === 'car-rental' || (b.type as any) === 'rental' 
-                                      ? 'Car Rental' 
-                                      : (b.serviceName || b.type);
-
-                            unifiedList.push({
-                              source: 'main' as const,
-                              id: b.bookingCode || b.id,
-                              bookingCode: b.bookingCode || b.id,
-                              channel,
-                              channelRaw: isShared ? 'sharetour' : b.type,
-                              guestName: b.customerName || (b as any).fullName || b.guestDetails?.name || 'Anonim',
-                              phone: b.customerPhone || (b as any).phone || b.guestDetails?.phone || '-',
-                              email: b.customerEmail || (b as any).email || b.guestDetails?.email || '-',
-                              date: (b as any).departureDate || b.details?.departureDate || b.details?.date || b.bookingDate || '-',
-                              amount: b.totalPriceIDR ? `Rp ${Number(b.totalPriceIDR).toLocaleString('id-ID')}` : (b.totalPrice ? formatPrice(b.totalPrice, b.totalPriceIDR) : '-'),
-                              status: b.status,
-                              paymentStatus: b.paymentStatus || 'Pending',
-                              original: b
-                            });
-                          }
-
-                          for (const sb of shareTourBookings) {
-                            const code = sb.bookingCode || sb.id;
-                            if (!code || seenIds.has(code) || (sb.id && seenIds.has(sb.id))) continue;
-                            seenIds.add(code);
-                            if (sb.id) seenIds.add(sb.id);
-
-                            unifiedList.push({
-                              source: 'sharetour' as const,
-                              id: sb.bookingCode || sb.id,
-                              bookingCode: sb.bookingCode || sb.id,
-                              channel: 'Share Tour / Open Trip',
-                              channelRaw: 'sharetour',
-                              guestName: (sb as any).leadFullName || (sb as any).customerName || (sb as any).fullName || 'Anonim',
-                              phone: (sb as any).phoneNumber || (sb as any).customerPhone || (sb as any).phone || '-',
-                              email: (sb as any).email || (sb as any).customerEmail || '-',
-                              date: (sb as any).departureDate || (sb as any).details?.date || (sb as any).createdAt || '-',
-                              amount: (sb as any).totalAmountIDR ? `Rp ${Number((sb as any).totalAmountIDR).toLocaleString('id-ID')}` : ((sb as any).totalPriceIDR ? `Rp ${Number((sb as any).totalPriceIDR).toLocaleString('id-ID')}` : '-'),
-                              status: sb.status,
-                              paymentStatus: (sb as any).paymentStatus || 'Pending',
-                              original: sb
-                            });
-                          }
-
-                          const filtered = unifiedList.filter(item => {
-                            const matchQuery = !bookingSearchQuery || 
-                              item.id.toLowerCase().includes(bookingSearchQuery.toLowerCase()) ||
-                              item.guestName.toLowerCase().includes(bookingSearchQuery.toLowerCase()) ||
-                              item.phone.toLowerCase().includes(bookingSearchQuery.toLowerCase()) ||
-                              item.email.toLowerCase().includes(bookingSearchQuery.toLowerCase());
-                            
-                            const matchStatus = bookingStatusFilter === 'all' || item.status === bookingStatusFilter;
-                            
-                            const matchChannel = bookingChannelFilter === 'all' || 
-                              (bookingChannelFilter === 'tour' && item.channelRaw === 'tour') ||
-                              (bookingChannelFilter === 'sharetour' && item.channelRaw === 'sharetour') ||
-                              (bookingChannelFilter === 'airport' && item.channelRaw === 'airport') ||
-                              (bookingChannelFilter === 'taxi' && item.channelRaw === 'taxi') ||
-                              (bookingChannelFilter === 'car-rental' && item.channelRaw === 'car-rental');
-
-                            return matchQuery && matchStatus && matchChannel;
-                          });
-
-                          if (filtered.length === 0) {
-                            return (
-                              <tr>
-                                <td colSpan={8} className="p-8 text-center text-neutral-500 font-mono">
-                                  Tidak ada data pemesanan yang cocok dengan kriteria filter.
-                                </td>
-                              </tr>
-                            );
-                          }
-
-                          return filtered.map((item, idx) => (
-                            <tr key={idx} className={`${theme.hover} transition-colors`}>
-                              <td className="p-3.5 font-mono font-bold text-amber-500">
-                                #{item.id.slice(-8)}
-                              </td>
-                              <td className="p-3.5">
-                                <span className={`px-2 py-0.5 rounded text-[10px] font-bold font-mono ${
-                                  item.channelRaw === 'tour' ? 'bg-amber-500/10 text-amber-400 border border-amber-500/20' :
-                                  item.channelRaw === 'sharetour' ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20' :
-                                  item.channelRaw === 'airport' ? 'bg-blue-500/10 text-blue-400 border border-blue-500/20' :
-                                  item.channelRaw === 'taxi' ? 'bg-indigo-500/10 text-indigo-400 border border-indigo-500/20' :
-                                  'bg-purple-500/10 text-purple-400 border border-purple-500/20'
-                                }`}>
-                                  {item.channel}
-                                </span>
-                              </td>
-                              <td className="p-3.5 font-bold">
-                                {item.guestName}
-                              </td>
-                              <td className="p-3.5 text-[11px] font-mono text-neutral-400">
-                                <div>{item.phone}</div>
-                                <div className="text-[10px] text-neutral-500">{item.email}</div>
-                              </td>
-                              <td className="p-3.5 font-mono text-neutral-300">
-                                {item.date}
-                              </td>
-                              <td className="p-3.5 font-mono font-black text-right text-neutral-100">
-                                {item.amount}
-                              </td>
-                              <td className="p-3.5 text-center">
-                                <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold font-mono uppercase ${
-                                  item.status === 'Confirmed' ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20' :
-                                  (item.status === 'Pending' || item.status === 'Pending Confirmation') ? 'bg-amber-500/10 text-amber-400 border border-amber-500/20 animate-pulse' :
-                                  item.status === 'Completed' ? 'bg-blue-500/10 text-blue-400 border border-blue-500/20' :
-                                  'bg-rose-500/10 text-rose-400 border border-rose-500/20'
-                                }`}>
-                                  {item.status}
-                                </span>
-                              </td>
-                              <td className="p-3.5 text-right space-x-1.5">
-                                {item.source === 'main' ? (
-                                  <>
-                                    {(item.status === 'Pending' || item.status === 'Pending Confirmation') && (
-                                      <button
-                                        disabled={item.paymentStatus !== 'Paid'}
-                                        onClick={() => {
-                                          if (item.paymentStatus !== 'Paid') {
-                                            triggerToast('Gagal: Admin hanya boleh konfirmasi jika status pembayaran sudah "Paid".');
-                                            return;
-                                          }
-                                          updateBookingStatus(item.id, 'Confirmed', 'Paid');
-                                          triggerToast(`Booking #${item.bookingCode || item.id.slice(-6)} telah dikonfirmasi`);
-                                        }}
-                                        className={`p-1.5 rounded-lg border ${
-                                          item.paymentStatus === 'Paid'
-                                            ? 'bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400 border-emerald-500/30 cursor-pointer shadow-xs'
-                                            : 'bg-neutral-800 text-neutral-500 border-neutral-700 opacity-60 cursor-not-allowed'
-                                        }`}
-                                        title={item.paymentStatus === 'Paid' ? 'Konfirmasi Booking' : 'Menunggu Pembayaran (Harus Paid)'}
-                                      >
-                                        <Check className="h-3.5 w-3.5" />
-                                      </button>
-                                    )}
-                                    {item.status === 'Confirmed' && (
-                                      <button
-                                        onClick={() => {
-                                          updateBookingStatus(item.id, 'Completed');
-                                          triggerToast(`Booking #${item.id.slice(-6)} ditandai selesai`);
-                                        }}
-                                        className="p-1.5 rounded-lg bg-blue-500/10 hover:bg-blue-500/20 text-blue-400 border border-blue-500/30 cursor-pointer"
-                                        title="Tandai Selesai"
-                                      >
-                                        <ShieldCheck className="h-3.5 w-3.5" />
-                                      </button>
-                                    )}
-                                  </>
-                                ) : (
-                                  <button
-                                    onClick={() => {
-                                      setActiveModule('sharetour');
-                                      triggerToast('Beralih ke Audit Queue Share Tour');
-                                    }}
-                                    className="p-1.5 rounded-lg bg-amber-500/10 hover:bg-amber-500/20 text-amber-400 border border-amber-500/30 cursor-pointer"
-                                    title="Audit di Modul Share Tour"
-                                  >
-                                    <FileCheck className="h-3.5 w-3.5" />
-                                  </button>
-                                )}
-                              </td>
-                            </tr>
-                          ));
-                        })()}
-                      </tbody>
-                    </table>
-                  </div>
-                </div>
-              </motion.div>
-            )}
-
-            {/* 8. VIEW: FINANCIAL & OPERATIONAL REPORTS */}
-            {activeModule === 'reports' && (
-              <motion.div
-                key="reports-analytics-module"
-                initial={{ opacity: 0, y: 15 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0 }}
-                className="space-y-6 text-left"
-              >
-                <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
-                  <div className="space-y-1">
-                    <h2 className="text-xl font-black tracking-tight font-mono text-amber-500 flex items-center gap-2">
-                      <BarChart3 className="h-5 w-5" />
-                      <span>FINANCIAL &amp; BUSINESS INTELLIGENCE REPORTS</span>
-                    </h2>
-                    <p className={`text-xs ${theme.textSecondary}`}>
-                      Ringkasan analitik pendapatan kotor, volume penumpang, utilisasi armada, dan buku besar keuangan Smart Journey.
-                    </p>
-                  </div>
-
-                  <div className="flex items-center gap-2">
-                    <button
-                      onClick={() => triggerToast('Laporan PDF Keuangan sedang di-generate...')}
-                      className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-neutral-950 font-black text-xs transition-all shadow-md flex items-center gap-2 cursor-pointer"
-                    >
-                      <Download className="h-4 w-4" />
-                      <span>Unduh Laporan Keuangan</span>
-                    </button>
-                  </div>
-                </div>
-
-                {/* Revenue Overview KPIs */}
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
-                  <div className={`${theme.card} border rounded-2xl p-6 space-y-2`}>
-                    <span className="text-[10px] font-mono font-bold text-neutral-500 uppercase tracking-wider block">
-                      Total Estimasi Omset (Semua Saluran)
-                    </span>
-                    <div className="text-3xl font-black font-mono text-amber-500">
-                      {formatPrice(bookings.reduce((sum, b) => sum + (b.pricing?.totalPrice || 0), 0) + (shareTourBookings.filter(b => b.status === 'Confirmed').reduce((sum, b) => sum + (b.totalAmountIDR || 0), 0) / 15000))}
-                    </div>
-                    <p className={`text-[11px] ${theme.textSecondary}`}>
-                      Akumulasi omset dari Private Tours, Share Tour, Airport Transfer, Taxi, dan Rental.
-                    </p>
-                  </div>
-
-                  <div className={`${theme.card} border rounded-2xl p-6 space-y-2`}>
-                    <span className="text-[10px] font-mono font-bold text-neutral-500 uppercase tracking-wider block">
-                      Tingkat Keberhasilan Konfirmasi
-                    </span>
-                    <div className="text-3xl font-black font-mono text-emerald-400">
-                      {(() => {
-                        const total = bookings.length + shareTourBookings.length;
-                        if (total === 0) return '100%';
-                        const confirmed = bookings.filter(b => b.status === 'Confirmed' || b.status === 'Completed').length + shareTourBookings.filter(b => b.status === 'Confirmed' || b.status === 'Completed').length;
-                        return `${Math.round((confirmed / total) * 100)}%`;
-                      })()}
-                    </div>
-                    <p className={`text-[11px] ${theme.textSecondary}`}>
-                      Persentase booking yang berstatus terkonfirmasi dan berhasil beroperasi.
-                    </p>
-                  </div>
-
-                  <div className={`${theme.card} border rounded-2xl p-6 space-y-2`}>
-                    <span className="text-[10px] font-mono font-bold text-neutral-500 uppercase tracking-wider block">
-                      Total Tamu &amp; Penumpang
-                    </span>
-                    <div className="text-3xl font-black font-mono text-purple-400">
-                      {bookings.reduce((sum, b) => sum + (b.details?.passengers || 1), 0) + shareTourBookings.reduce((sum, b) => sum + (b.participantCount || 1), 0)} Pax
-                    </div>
-                    <p className={`text-[11px] ${theme.textSecondary}`}>
-                      Jumlah wisatawan dan pengguna jasa transportasi yang telah dilayani.
-                    </p>
-                  </div>
-                </div>
-
-                {/* Channel Breakdown Breakdown Bars */}
-                <div className={`${theme.card} border rounded-2xl p-6 space-y-6`}>
-                  <h4 className="text-xs font-black uppercase tracking-widest font-mono text-amber-500 border-b border-neutral-850 pb-3">
-                    Distribusi Kontribusi Saluran Bisnis
-                  </h4>
-
-                  <div className="space-y-4">
-                    {[
-                      { name: 'Private Tour Packages', count: bookings.filter(b => b.type === 'tour').length, percent: '45%', color: 'bg-amber-500' },
-                      { name: 'Share Tour / Open Trip', count: shareTourBookings.length, percent: '30%', color: 'bg-emerald-500' },
-                      { name: 'Airport Transfer (DPS/SUB/YIA/CGK)', count: bookings.filter(b => b.type === 'airport').length, percent: '15%', color: 'bg-blue-500' },
-                      { name: 'Car Rental & Charter', count: bookings.filter(b => b.type === 'car-rental').length, percent: '7%', color: 'bg-purple-500' },
-                      { name: 'Taxi Direct Service', count: bookings.filter(b => b.type === 'taxi').length, percent: '3%', color: 'bg-indigo-500' }
-                    ].map((item, idx) => (
-                      <div key={idx} className="space-y-1.5">
-                        <div className="flex justify-between text-xs font-bold">
-                          <span className="text-neutral-200">{item.name}</span>
-                          <span className="font-mono text-neutral-400">{item.count} Transaksi ({item.percent})</span>
-                        </div>
-                        <div className="h-2 w-full bg-neutral-850 rounded-full overflow-hidden">
-                          <div className={`h-full ${item.color} rounded-full`} style={{ width: item.percent }} />
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              </motion.div>
-            )}
-
-            {/* 9. VIEW: SETTINGS & RBAC (CANONICAL) */}
+            {/* 6. VIEW: SETTINGS & RBAC (CANONICAL) */}
             {(activeModule === 'settings' || activeModule === 'account') && (
               <SettingsView
                 theme={theme}
@@ -8248,12 +7620,14 @@ export default function AdminView() {
                 currentRole={currentRole}
                 setCurrentRole={setCurrentRole}
                 onLogout={handleLogout}
-                adminEmail={roleEmailInput || 'sawahjayagroup@gmail.com'}
+                adminEmail={roleEmailInput || 'admin@smartjourney.id'}
                 accountSubTab={activeAccountSubTab}
                 setAccountSubTab={setActiveAccountSubTab}
               />
             )}
               </>
+              </Suspense>
+              </ErrorBoundary>
             )}
           </AnimatePresence>
 
@@ -8267,18 +7641,20 @@ export default function AdminView() {
           onConfirmBooking={handleConfirmUnifiedBooking}
           onCompleteBooking={handleCompleteUnifiedBooking}
           onCancelBooking={handleCancelUnifiedBooking}
+          onAssignOperations={(b) => {
+            setIsBookingModalOpen(false);
+            setActiveModule('operations');
+            setActiveOperationsTab('assignment');
+            triggerToast(`Membuka Penugasan Operasional untuk booking #${b.bookingCode}`);
+          }}
           formatPrice={formatPrice}
           isDark={isDark}
         />
 
-        {/* --- DYNAMIC METADATA FOOTER --- */}
-        <footer className={`border-t ${theme.border} py-4 px-8 flex flex-col md:flex-row justify-between items-center text-[10px] text-neutral-500 font-mono gap-2`}>
-          <span>Smart Journey © 2026 • Premium Admin Dashboard Framework</span>
-          <div className="flex gap-4">
-            <span>Uptime: 99.98%</span>
-            <span>API Status: Operational</span>
-            <span>Version: v2.0-SaaS-Skeleton</span>
-          </div>
+        {/* --- CLEAN BRANDED FOOTER --- */}
+        <footer className={`border-t ${theme.border} py-3.5 px-6 flex flex-col sm:flex-row justify-between items-center text-[11px] text-neutral-500 gap-2`}>
+          <span>Smart Journey Indonesia • Panel Operasional &amp; Layanan</span>
+          <span>© {new Date().getFullYear()} Smart Journey</span>
         </footer>
 
       </div>

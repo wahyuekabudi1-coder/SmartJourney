@@ -100,6 +100,13 @@ export class SessionsRepository {
     const res = await client.execute('DELETE FROM admin_sessions WHERE token = ?', [token]);
     return res.affectedRows > 0;
   }
+
+  async pruneExpiredSessions(): Promise<number> {
+    const client = await this.db();
+    const nowIso = new Date().toISOString();
+    const res = await client.execute('DELETE FROM admin_sessions WHERE expires_at <= ?', [nowIso]);
+    return res.affectedRows || 0;
+  }
 }
 
 export const sessionsRepo = new SessionsRepository();

@@ -1053,7 +1053,11 @@ export const LanguageCurrencyProvider: React.FC<{ children: React.ReactNode }> =
         return paramLang as Language;
       }
     } catch (e) {}
-    return (localStorage.getItem("sj_lang") as Language) || "en";
+    try {
+      return (localStorage.getItem("sj_lang") as Language) || "en";
+    } catch {
+      return "en";
+    }
   });
 
   const [currency, setCurrencyState] = useState<Currency>(() => {
@@ -1062,12 +1066,16 @@ export const LanguageCurrencyProvider: React.FC<{ children: React.ReactNode }> =
       try { localStorage.setItem("sj_currency", "IDR"); } catch (e) {}
       return "IDR";
     }
-    return (localStorage.getItem("sj_currency") as Currency) || "IDR";
+    try {
+      return (localStorage.getItem("sj_currency") as Currency) || "IDR";
+    } catch {
+      return "IDR";
+    }
   });
 
   const setLanguage = (lang: Language) => {
     setLanguageState(lang);
-    localStorage.setItem("sj_lang", lang);
+    try { localStorage.setItem("sj_lang", lang); } catch {}
   };
 
   const setCurrency = (curr: Currency) => {
@@ -1076,7 +1084,7 @@ export const LanguageCurrencyProvider: React.FC<{ children: React.ReactNode }> =
       return;
     }
     setCurrencyState(curr);
-    localStorage.setItem("sj_currency", curr);
+    try { localStorage.setItem("sj_currency", curr); } catch {}
   };
 
   // Safe client translation translator

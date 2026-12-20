@@ -1,3 +1,5 @@
+import type { ServicePricingConfig, PublicServicePricing } from './utils/servicePricingEngine';
+
 export interface Tour {
   id: string;
   slug?: string;
@@ -6,6 +8,9 @@ export interface Tour {
   duration: string;
   days?: number;
   nights?: number;
+  durationDays?: number;
+  durationNights?: number;
+  location?: string;
   startingPrice: number; // in USD (WNA Price)
   startingPriceIDR: number; // in IDR (WNI Price)
   wniPrice?: number; // explicit alias for startingPriceIDR
@@ -17,13 +22,23 @@ export interface Tour {
   highlights: string[];
   itinerary: string[];
   category: 'Adventure' | 'Nature' | 'Culture' | 'City' | string;
+  subcategory?: string;
   experienceCategory?: 'Adventure' | 'Nature' | 'Culture' | 'City' | string;
   includes?: string[];
   excludes?: string[];
+  facilities?: string[];
   gallery?: string[];
   whatToBring?: string[];
+  pickupLocation?: string;
+  departureInfo?: string;
+  additionalInfo?: string;
+  bookingInfo?: string;
   faq?: Array<{ question: string; answer: string; q?: string; a?: string }>;
+  pricingConfig?: ServicePricingConfig | null;
+  publicPricing?: PublicServicePricing | null;
   status?: 'published' | 'draft' | 'unpublished' | 'archived';
+  isArchived?: boolean;
+  isDeleted?: boolean;
   createdAt?: string;
   updatedAt?: string;
 }

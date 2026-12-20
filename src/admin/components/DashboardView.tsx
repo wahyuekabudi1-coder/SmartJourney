@@ -9,6 +9,7 @@ import {
 import { UnifiedBookingDetail } from '../../components/admin/BookingDetailModal';
 import { Batch as ShareTourBatch, Trip as ShareTourTrip } from '../../sharetour/types';
 import { getAdminHeaders } from '../../utils/adminAuth';
+import { fetchDedupedJson } from '../../utils/rateLimitFetch';
 
 interface DashboardViewProps {
   bookings: UnifiedBookingDetail[];
@@ -66,12 +67,12 @@ export default function DashboardView({
   const [operationalAssignments, setOperationalAssignments] = useState<Record<string, any>>({});
   useEffect(() => {
     let isMounted = true;
-    fetch('/api/operations/assignments', {
-      headers: getAdminHeaders()
+    fetchDedupedJson<{ assignments?: Record<string, any> }>('/api/operations/assignments', {
+      headers: getAdminHeaders(),
+      ttlMs: 8000
     })
-      .then(res => res.ok ? res.json() : null)
-      .then(data => {
-        if (isMounted && data?.assignments && typeof data.assignments === 'object') {
+      .then(({ ok, data }) => {
+        if (isMounted && ok && data?.assignments && typeof data.assignments === 'object') {
           setOperationalAssignments(data.assignments);
         }
       })

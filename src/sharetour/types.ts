@@ -33,6 +33,8 @@ export interface FAQItem {
   answer: string;
 }
 
+import type { ServicePricingConfig, PublicServicePricing } from '../utils/servicePricingEngine';
+
 export interface Trip {
   id: string;
   title: string;
@@ -42,6 +44,7 @@ export interface Trip {
   days?: number;
   nights?: number;
   category?: 'Adventure' | 'Nature' | 'Culture' | 'City' | string;
+  subcategory?: string;
   experienceCategory?: 'Adventure' | 'Nature' | 'Culture' | 'City' | string;
   description: string;
   coverImage: string;
@@ -56,6 +59,13 @@ export interface Trip {
   faq?: FAQItem[];
   gallery?: string[];
   whatsToBring?: string[];
+  pickupLocation?: string;
+  departureInfo?: string;
+  additionalInfo?: string;
+  bookingInfo?: string;
+  facilities?: string[];
+  pricingConfig?: ServicePricingConfig | null;
+  publicPricing?: PublicServicePricing | null;
   status?: "draft" | "published" | "archived";
   isArchived?: boolean;
   isDeleted?: boolean;

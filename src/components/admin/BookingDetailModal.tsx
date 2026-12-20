@@ -68,6 +68,7 @@ interface BookingDetailModalProps {
   onConfirmBooking?: (id: string, source: 'main' | 'sharetour') => void;
   onCompleteBooking?: (id: string, source: 'main' | 'sharetour') => void;
   onCancelBooking?: (id: string, source: 'main' | 'sharetour') => void;
+  onAssignOperations?: (booking: UnifiedBookingDetail) => void;
   formatPrice: (usdPrice: number, idrPrice: number) => string;
   isDark?: boolean;
 }
@@ -79,6 +80,7 @@ export default function BookingDetailModal({
   onConfirmBooking,
   onCompleteBooking,
   onCancelBooking,
+  onAssignOperations,
   formatPrice,
   isDark = false
 }: BookingDetailModalProps) {
@@ -680,13 +682,68 @@ export default function BookingDetailModal({
                   </div>
                 );
               })()}
+
+              {/* Immutable Pricing Snapshot (Captured at Booking Creation) */}
+              {(() => {
+                const snap =
+                  raw?.tourSnapshot?.pricingSnapshot ||
+                  raw?.details?.pricingSnapshot ||
+                  booking.pricingBreakdown?.pricingSnapshot;
+                if (!snap) return null;
+                return (
+                  <div
+                    className={`p-3 rounded-xl border text-xs space-y-2 ${
+                      isDark ? 'border-[#D6B16D]/30 bg-[#315B4F]/15 text-neutral-200' : 'border-[#315B4F]/25 bg-[#315B4F]/5 text-neutral-900'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold flex items-center gap-1.5 text-[#315B4F] dark:text-[#D6B16D]">
+                        <Shield className="h-3.5 w-3.5" />
+                        <span>Snapshot Harga Terkunci (Immutable)</span>
+                      </span>
+                      {snap.capturedAt && (
+                        <span className={`text-[10px] font-mono ${subtextColor}`}>
+                          {new Date(snap.capturedAt).toLocaleString('id-ID')}
+                        </span>
+                      )}
+                    </div>
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
+                      <div>
+                        <span className={`block ${labelColor}`}>Metode</span>
+                        <span className="font-semibold capitalize">{snap.method || snap.pricingMethod || 'Standar'}</span>
+                      </div>
+                      <div>
+                        <span className={`block ${labelColor}`}>Peserta</span>
+                        <span className="font-semibold tabular-nums">
+                          {snap.pax || booking.passengers} Pax ({snap.nationalityType || booking.nationalityType || 'WNI'})
+                        </span>
+                      </div>
+                      <div>
+                        <span className={`block ${labelColor}`}>Harga / Orang</span>
+                        <span className="font-semibold tabular-nums">
+                          Rp {Math.round(Number(snap.unitPriceIDR || snap.pricePerPersonIDR || 0)).toLocaleString('id-ID')}
+                        </span>
+                      </div>
+                      <div>
+                        <span className={`block ${labelColor}`}>Total Terkunci</span>
+                        <span className="font-bold tabular-nums text-[#315B4F] dark:text-[#D6B16D]">
+                          Rp {Math.round(Number(snap.totalPriceIDR || snap.totalSellingIDR || 0)).toLocaleString('id-ID')}
+                        </span>
+                      </div>
+                    </div>
+                    <p className={`text-[10px] ${subtextColor}`}>
+                      Nominal ini dikunci saat pesanan dibuat. Perubahan harga produk di masa depan tidak akan memengaruhi transaksi ini.
+                    </p>
+                  </div>
+                );
+              })()}
             </div>
           );
         })()}
 
         {/* ACTION BUTTONS FOOTER */}
         <div className={`flex flex-col sm:flex-row items-center justify-between gap-3 pt-4 border-t ${isDark ? 'border-neutral-800' : 'border-neutral-200'}`}>
-          <div className="flex items-center gap-2 text-xs">
+          <div className="flex flex-wrap items-center gap-2 text-xs">
             <button
               onClick={() => window.print()}
               className={`px-3 py-2 rounded-xl border ${
@@ -696,6 +753,16 @@ export default function BookingDetailModal({
               <Printer className="h-4 w-4" />
               <span>Cetak Ringkasan</span>
             </button>
+            {onAssignOperations && !isCancelled && (
+              <button
+                type="button"
+                onClick={() => onAssignOperations(booking)}
+                className="px-3 py-2 rounded-xl bg-[#315B4F] hover:bg-[#274a40] text-white flex items-center gap-1.5 font-semibold cursor-pointer transition-all"
+              >
+                <Car className="h-4 w-4 text-[#D6B16D]" />
+                <span>Tugaskan Armada / Driver</span>
+              </button>
+            )}
           </div>
 
           <div className="flex items-center gap-2.5 w-full sm:w-auto">

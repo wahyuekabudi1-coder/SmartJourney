@@ -75,7 +75,9 @@ export default function BookingForm({
   const [specialRequests, setSpecialRequests] = useState(""); // Catatan Khusus
 
   // Participants Counter
-  const maxSeatsAllowed = isPrivate ? 25 : (batch ? Math.min(12, batch.availableSeats) : 12);
+  const maxSeatsAllowed = isPrivate
+    ? Math.max(100, trip.publicPricing?.maxPax || trip.pricingConfig?.maxPax || 100)
+    : (batch ? Math.min(12, batch.availableSeats) : 12);
   const [numParticipants, setNumParticipants] = useState(() => Math.max(1, Math.min(initialParticipants, maxSeatsAllowed)));
   const [companionNames, setCompanionNames] = useState<string[]>([]);
 
@@ -124,7 +126,10 @@ export default function BookingForm({
           startingPrice: initialUnitPriceUSD || trip.startingPrice || trip.price || 135,
           startingPriceIDR: initialUnitPriceIDR || trip.startingPriceIDR || trip.wniPrice,
           wnaPrice: initialUnitPriceUSD || trip.wnaPrice || trip.wnaStartingPrice,
-          wniPrice: initialUnitPriceIDR || trip.wniPrice || trip.startingPriceIDR
+          wniPrice: initialUnitPriceIDR || trip.wniPrice || trip.startingPriceIDR,
+          wnaPriceIDR: trip.wnaPriceIDR,
+          pricingConfig: trip.pricingConfig || null,
+          publicPricing: trip.publicPricing || null
         },
         currentNationality,
         numParticipants,

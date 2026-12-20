@@ -110,14 +110,25 @@ export function saveStoredRoles(roles: RolePermissions[]): void {
   }
 }
 
+let inMemoryActiveRole = 'Super Administrator';
+
 export function getActiveRole(): string {
-  if (typeof window === 'undefined') return 'Super Administrator';
-  return localStorage.getItem('smartjourney_active_role') || 'Super Administrator';
+  if (typeof window === 'undefined') return inMemoryActiveRole;
+  try {
+    return localStorage.getItem('smartjourney_active_role') || inMemoryActiveRole;
+  } catch {
+    return inMemoryActiveRole;
+  }
 }
 
 export function saveActiveRole(role: string): void {
+  inMemoryActiveRole = role;
   if (typeof window === 'undefined') return;
-  localStorage.setItem('smartjourney_active_role', role);
+  try {
+    localStorage.setItem('smartjourney_active_role', role);
+  } catch {
+    // Fallback to in-memory role when storage is restricted
+  }
 }
 
 /**

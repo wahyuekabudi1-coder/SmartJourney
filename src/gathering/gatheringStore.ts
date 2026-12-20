@@ -5,6 +5,7 @@ import {
   GatheringQuotationVersion
 } from './types';
 import { SEED_GATHERING_PACKAGES } from './gatheringData';
+import { fetchWithBackoff } from '../utils/rateLimitFetch';
 
 export const GATHERING_STORAGE_EVENT = 'sj_gathering_storage_updated';
 
@@ -24,20 +25,26 @@ function getAuthHeaders(): HeadersInit {
     'Content-Type': 'application/json'
   };
   if (typeof window !== 'undefined') {
-    const token = localStorage.getItem('smart_journey_admin_token') || 
-                  localStorage.getItem('smartjourney_admin_token') || 
-                  localStorage.getItem('sj_admin_token') || '';
-    const secret = localStorage.getItem('smart_journey_admin_secret') || '';
-    const role = localStorage.getItem('smart_journey_admin_role') || '';
+    try {
+      const token =
+        localStorage.getItem('smart_journey_admin_token') ||
+        localStorage.getItem('smartjourney_admin_token') ||
+        localStorage.getItem('sj_admin_token') ||
+        '';
+      const secret = localStorage.getItem('smart_journey_admin_secret') || '';
+      const role = localStorage.getItem('smart_journey_admin_role') || localStorage.getItem('smartjourney_active_role') || '';
 
-    if (token) {
-      headers['Authorization'] = `Bearer ${token}`;
-    }
-    if (secret) {
-      headers['x-secret-key'] = secret;
-    }
-    if (role) {
-      headers['x-admin-role'] = role;
+      if (token) {
+        headers['Authorization'] = `Bearer ${token}`;
+      }
+      if (secret) {
+        headers['x-secret-key'] = secret;
+      }
+      if (role) {
+        headers['x-admin-role'] = role;
+      }
+    } catch {
+      // Storage restricted in iframe; continue safely
     }
   }
   return headers;
@@ -50,12 +57,11 @@ function getAuthHeaders(): HeadersInit {
 export async function fetchGatheringPackages(includeAll = false): Promise<GatheringPackage[]> {
   try {
     const url = `/api/gathering/packages${includeAll ? '?all=true' : ''}`;
-    const res = await fetch(url, { headers: getAuthHeaders() });
+    const res = await fetchWithBackoff(url, { headers: getAuthHeaders(), dedupe: true, maxRetries: 2 });
     if (res.ok) {
       const data: GatheringPackage[] = await res.json();
       if (Array.isArray(data)) {
         cachedPackages = data;
-        notifyChange();
         return data;
       }
     }
@@ -193,12 +199,11 @@ export function deleteGatheringPackage(id: string): void {
 
 export async function fetchGatheringRequests(): Promise<GatheringQuotationRequest[]> {
   try {
-    const res = await fetch('/api/gathering/requests', { headers: getAuthHeaders() });
+    const res = await fetchWithBackoff('/api/gathering/requests', { headers: getAuthHeaders(), dedupe: true, maxRetries: 2 });
     if (res.ok) {
       const data: GatheringQuotationRequest[] = await res.json();
       if (Array.isArray(data)) {
         cachedRequests = data;
-        notifyChange();
         return data;
       }
     }
@@ -293,12 +298,11 @@ export function updateGatheringQuotationRequestStatus(
 
 export async function fetchGatheringQuotations(): Promise<GatheringQuotation[]> {
   try {
-    const res = await fetch('/api/gathering/quotations', { headers: getAuthHeaders() });
+    const res = await fetchWithBackoff('/api/gathering/quotations', { headers: getAuthHeaders(), dedupe: true, maxRetries: 2 });
     if (res.ok) {
       const data: GatheringQuotation[] = await res.json();
       if (Array.isArray(data)) {
         cachedQuotations = data;
-        notifyChange();
         return data;
       }
     }

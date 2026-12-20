@@ -320,7 +320,7 @@ export async function adminLogin(email: string, password: string): Promise<{ tok
   const res = await fetch(`${API_BASE}/auth/login`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ email, password })
+    body: JSON.stringify({ email, password, secretKey: password })
   });
   if (!res.ok) {
     const errData = await res.json().catch(() => ({ error: "Email atau password administrator tidak valid." }));

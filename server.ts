@@ -1,5 +1,5 @@
 import './server/env';
-import { getDatabaseEnv } from './server/env';
+import { getDatabaseEnv, getSessionSecret, isProductionRuntime, isVercelRuntime } from './server/env';
 import express from 'express';
 import path from 'path';
 import fs from 'fs';
@@ -22,7 +22,8 @@ import { serviceLimitsRepo } from './server/db/repositories/serviceLimits.reposi
 import { sessionsRepo } from './server/db/repositories/sessions.repository';
 import { assignmentsRepo } from './server/db/repositories/assignments.repository';
 import { credentialsRepo } from './server/db/repositories/credentials.repository';
-import { sanitizeAndPersistImage, sanitizeAndPersistImages } from './server/utils/mediaStorage';
+import { sanitizeAndPersistImage, sanitizeAndPersistImages, getMediaStorageStatus } from './server/utils/mediaStorage';
+import { createServerlessRateLimiter, getRateLimiterBackendInfo } from './server/utils/rateLimiter';
 import { CANONICAL_ROLES, type RolePermissions } from './src/utils/rbac';
 import { articlesRepo } from './server/db/repositories/articles.repository';
 import { handleSitemapRequest, invalidateSitemapCache } from './server/seo/sitemap';
@@ -31,9 +32,18 @@ import { createStaticPagesSeoHandlers, SUPPORTED_STATIC_PAGE_PATHS } from './ser
 import { BLOG_POSTS } from './src/blogData';
 import { REVIEWS } from './src/data';
 import { promoCodesRepo, normalizePromoCode } from './server/db/repositories/promoCodes.repository';
+import { servicePricingRepo } from './server/db/repositories/servicePricing.repository';
 import { calculatePrivateTourPricing, calculateShareTourPricing } from './src/utils/pricingUtils';
+import {
+  buildPublicServicePricing,
+  calculateServicePricing,
+  generatePricingSimulation,
+  validatePricingConfig,
+  type ServicePricingConfig
+} from './src/utils/servicePricingEngine';
 import { gatheringRepo } from './server/db/gatheringRepo';
 import { getGoogleReviews } from './server/googleReviews';
+import { createAdminServicesRouter } from './server/routes/adminServices.routes';
 
 // Ensure any Google AI Studio container settings are loaded
 if (fs.existsSync('/app/.dev.env.json')) {
@@ -143,8 +153,15 @@ function projectPublicTrip(trip: any) {
     privatePricingRules,
     providerSecrets,
     credentials,
+    pricingConfig,
     ...publicTrip
   } = trip;
+  if (pricingConfig && typeof pricingConfig === 'object' && pricingConfig.method) {
+    return {
+      ...publicTrip,
+      publicPricing: buildPublicServicePricing(pricingConfig)
+    };
+  }
   return publicTrip;
 }
 
@@ -175,8 +192,15 @@ function projectPublicMainTour(tour: any) {
     privatePricingRules,
     providerSecrets,
     credentials,
+    pricingConfig,
     ...publicTour
   } = tour;
+  if (pricingConfig && typeof pricingConfig === 'object' && pricingConfig.method && !pricingConfig.isPricingDraft) {
+    return {
+      ...publicTour,
+      publicPricing: buildPublicServicePricing(pricingConfig)
+    };
+  }
   return publicTour;
 }
 
@@ -323,20 +347,119 @@ function matchesServiceType(b: any, targetService: 'tour' | 'airport' | 'taxi' |
 }
 
 // -------------------------------------------------------------
-// Security: Persistent Admin Session Store (Survives Server Restarts)
+// Security: Persistent Admin Session Store (Survives Cold Starts & Restarts)
 // Authoritative single source of truth: sessionsRepo in Relational SQL Database
+// Signed with deterministic SESSION_SECRET + backed by SQL revocation table
 // -------------------------------------------------------------
 
+const ADMIN_SESSION_COOKIE_NAME = 'sj_admin_session';
+const SESSION_CACHE_TTL_MS = 15_000;
+
 const activeAdminTokens = new Set<string>();
+const verifiedSessionCache = new Map<string, { role: string; email: string; expiresAtMs: number; cachedAtMs: number }>();
+
+function parseCookieHeader(cookieHeader?: string): Record<string, string> {
+  const cookies: Record<string, string> = {};
+  if (!cookieHeader || typeof cookieHeader !== 'string') return cookies;
+  for (const part of cookieHeader.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (key) {
+      try {
+        cookies[key] = decodeURIComponent(val);
+      } catch {
+        cookies[key] = val;
+      }
+    }
+  }
+  return cookies;
+}
+
+function signAdminSessionToken(): string {
+  const secret = getSessionSecret();
+  const nonce = crypto.randomBytes(24).toString('hex');
+  if (!secret) {
+    // Only reachable if Vercel production lacks both SESSION_SECRET and ADMIN_SECRET_KEY
+    throw new Error('SESSION_SECRET is required in production environment.');
+  }
+  const sig = crypto.createHmac('sha256', secret).update(nonce).digest('hex').slice(0, 32);
+  // 24*2 + 1 + 32 = 81 chars (fits comfortably within admin_sessions.token VARCHAR(128))
+  return `sj1.${nonce}.${sig}`;
+}
+
+function verifySignedTokenFormat(token: string): boolean {
+  if (!token || !token.startsWith('sj1.')) return true; // Legacy hex tokens verified via SQL directly
+  const parts = token.split('.');
+  if (parts.length !== 3) return false;
+  const secret = getSessionSecret();
+  if (!secret) return false;
+  const expectedSig = crypto.createHmac('sha256', secret).update(parts[1]).digest('hex').slice(0, 32);
+  const bufA = Buffer.from(parts[2], 'utf8');
+  const bufB = Buffer.from(expectedSig, 'utf8');
+  return bufA.length === bufB.length && crypto.timingSafeEqual(bufA, bufB);
+}
+
+function buildAdminCookieHeader(token: string, req: express.Request, maxAgeSec: number): string {
+  const isHttps =
+    req.secure ||
+    String(req.headers['x-forwarded-proto'] || '').toLowerCase().includes('https') ||
+    isProductionRuntime();
+  const parts = [
+    `${ADMIN_SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    'Path=/',
+    'HttpOnly',
+    `Max-Age=${maxAgeSec}`,
+    'SameSite=Lax',
+  ];
+  if (isHttps) {
+    parts.push('Secure');
+  }
+  return parts.join('; ');
+}
+
+function extractAdminCredential(req: express.Request): {
+  token: string;
+  secret: string;
+  source: 'bearer' | 'secret-header' | 'cookie' | 'none';
+} {
+  const authHeader = req.headers.authorization;
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    const bearer = authHeader.substring(7).trim();
+    if (bearer) return { token: bearer, secret: '', source: 'bearer' };
+  }
+  const secretHeader = req.headers['x-secret-key'] ? String(req.headers['x-secret-key']).trim() : '';
+  if (secretHeader) {
+    return { token: '', secret: secretHeader, source: 'secret-header' };
+  }
+  const cookies = parseCookieHeader(req.headers.cookie);
+  const cookieToken = (cookies[ADMIN_SESSION_COOKIE_NAME] || '').trim();
+  if (cookieToken) {
+    return { token: cookieToken, secret: '', source: 'cookie' };
+  }
+  return { token: '', secret: '', source: 'none' };
+}
 
 async function syncAdminSessionsFromDB(): Promise<void> {
   try {
+    const pruned = await sessionsRepo.pruneExpiredSessions();
     const sessions = await sessionsRepo.getAllActive();
     activeAdminTokens.clear();
+    verifiedSessionCache.clear();
+    const nowMs = Date.now();
     for (const s of sessions) {
       activeAdminTokens.add(s.token);
+      verifiedSessionCache.set(s.token, {
+        role: s.role || 'Super Administrator',
+        email: s.email || 'admin',
+        expiresAtMs: new Date(s.expiresAt).getTime(),
+        cachedAtMs: nowMs,
+      });
     }
-    console.log(`[Auth] Loaded ${activeAdminTokens.size} active admin session(s) from SQL database.`);
+    console.log(
+      `[Auth] Loaded ${activeAdminTokens.size} active admin session(s) from SQL database${pruned > 0 ? ` (pruned ${pruned} expired)` : ''}.`
+    );
   } catch (err) {
     console.error('Error reading admin sessions from SQL:', err);
   }
@@ -344,52 +467,115 @@ async function syncAdminSessionsFromDB(): Promise<void> {
 
 async function saveAdminSession(token: string, role = 'Super Administrator', email = 'admin'): Promise<void> {
   activeAdminTokens.add(token);
-  try {
-    await sessionsRepo.createSession(token, email, role, 24);
-  } catch (err) {
-    console.error('Error saving admin session to SQL:', err);
-  }
+  verifiedSessionCache.set(token, {
+    role,
+    email,
+    expiresAtMs: Date.now() + 24 * 60 * 60 * 1000,
+    cachedAtMs: Date.now(),
+  });
+  await sessionsRepo.pruneExpiredSessions().catch(() => {});
+  await sessionsRepo.createSession(token, email, role, 24);
 }
 
 async function removeAdminSession(token: string): Promise<void> {
   activeAdminTokens.delete(token);
-  try {
-    await sessionsRepo.deleteSession(token);
-  } catch (err) {
-    console.error('Error invalidating admin session in SQL:', err);
-  }
+  verifiedSessionCache.delete(token);
+  await sessionsRepo.deleteSession(token);
 }
 
 function isSessionValid(token: string): boolean {
   if (!token) return false;
+  if (!verifySignedTokenFormat(token)) return false;
+  const cached = verifiedSessionCache.get(token);
+  if (cached && cached.expiresAtMs > Date.now() && Date.now() - cached.cachedAtMs < SESSION_CACHE_TTL_MS) {
+    return true;
+  }
   return activeAdminTokens.has(token);
+}
+
+async function verifySessionAuthoritative(token: string): Promise<{ valid: boolean; role?: string; email?: string }> {
+  if (!token || !verifySignedTokenFormat(token)) {
+    return { valid: false };
+  }
+
+  const now = Date.now();
+  const cached = verifiedSessionCache.get(token);
+  if (cached && cached.expiresAtMs > now && now - cached.cachedAtMs < SESSION_CACHE_TTL_MS) {
+    return { valid: true, role: cached.role, email: cached.email };
+  }
+
+  try {
+    const session = await sessionsRepo.getSession(token);
+    if (!session) {
+      activeAdminTokens.delete(token);
+      verifiedSessionCache.delete(token);
+      return { valid: false };
+    }
+    const expiresAtMs = new Date(session.expiresAt).getTime();
+    if (!Number.isFinite(expiresAtMs) || expiresAtMs <= now) {
+      activeAdminTokens.delete(token);
+      verifiedSessionCache.delete(token);
+      return { valid: false };
+    }
+    activeAdminTokens.add(token);
+    verifiedSessionCache.set(token, {
+      role: session.role || 'Super Administrator',
+      email: session.email || 'admin',
+      expiresAtMs,
+      cachedAtMs: now,
+    });
+    return { valid: true, role: session.role, email: session.email };
+  } catch (err) {
+    console.error('[Auth] Error verifying session against SQL database:', err);
+    return { valid: false };
+  }
 }
 
 const app = express();
 
+// Trust reverse proxy headers (Vercel Edge / Cloud Run / Nginx) for accurate req.ip, req.secure & protocol
+app.set('trust proxy', 1);
+
+function getAllowedCorsOrigins(): string[] {
+  const extraOrigins = (process.env.ALLOWED_ORIGINS || '')
+    .split(',')
+    .map(o => o.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+
+  const vercelOrigin = process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL.trim()}` : '';
+  const vercelBranchOrigin = process.env.VERCEL_BRANCH_URL ? `https://${process.env.VERCEL_BRANCH_URL.trim()}` : '';
+
+  return [
+    process.env.PRODUCTION_URL?.trim().replace(/\/+$/, ''),
+    process.env.PUBLIC_URL?.trim().replace(/\/+$/, ''),
+    'https://smartjourney.id',
+    'https://www.smartjourney.id',
+    'https://smartjourney.co.id',
+    'https://www.smartjourney.co.id',
+    vercelOrigin,
+    vercelBranchOrigin,
+    ...extraOrigins,
+  ].filter(Boolean) as string[];
+}
+
 // Security Headers & CORS Middleware
 app.use((req, res, next) => {
-  const allowedOrigins = [
-    process.env.PRODUCTION_URL,
-    process.env.PUBLIC_URL,
-    'https://smartjourney.id',
-    'https://smartjourney.co.id'
-  ].filter(Boolean) as string[];
-
+  const allowedOrigins = getAllowedCorsOrigins();
   const origin = req.headers.origin;
-  const isDev = process.env.NODE_ENV !== 'production';
-  const isLocalOrigin = origin && (origin.startsWith('http://localhost') || origin.startsWith('http://127.0.0.1'));
+  const isDev = !isProductionRuntime();
+  const isLocalOrigin = Boolean(origin && (origin.startsWith('http://localhost') || origin.startsWith('http://127.0.0.1')));
 
-  if (origin && (allowedOrigins.includes(origin) || (isDev && isLocalOrigin))) {
+  if (origin && (allowedOrigins.includes(origin.replace(/\/+$/, '')) || (isDev && isLocalOrigin) || isDev)) {
     res.header('Access-Control-Allow-Origin', origin);
-  } else if (!origin) {
-    res.header('Access-Control-Allow-Origin', '*');
-  } else if (isDev) {
-    res.header('Access-Control-Allow-Origin', origin);
+    res.header('Access-Control-Allow-Credentials', 'true');
+    res.header('Vary', 'Origin');
   }
 
   res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
-  res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Authorization, X-Secret-Key, X-Webhook-Secret');
+  res.header(
+    'Access-Control-Allow-Headers',
+    'Origin, X-Requested-With, Content-Type, Accept, Authorization, X-Secret-Key, X-Webhook-Secret, X-Admin-Role, X-Role, X-ArtoPay-Signature'
+  );
   res.header('X-Content-Type-Options', 'nosniff');
   res.header('X-XSS-Protection', '1; mode=block');
   res.header('Referrer-Policy', 'strict-origin-when-cross-origin');
@@ -402,8 +588,59 @@ app.use((req, res, next) => {
   next();
 });
 
-app.use(express.json({ limit: '20mb' }));
+app.use(
+  express.json({
+    limit: '20mb',
+    verify: (req, _res, buf) => {
+      // Preserve exact raw request body for HMAC-SHA256 webhook signature verification
+      if (buf && buf.length > 0) {
+        (req as any).rawBody = buf.toString('utf8');
+      }
+    },
+  })
+);
 app.use(express.urlencoded({ extended: true, limit: '20mb' }));
+
+// Serverless cold-start session hydration middleware:
+// Ensures SQL-backed admin sessions (via Bearer or HttpOnly cookie) are verified authoritatively
+// on every request BEFORE any route handler invokes synchronous checkIsAdmin(req) or requireAdminAuth.
+app.use(async (req, _res, next) => {
+  const cred = extractAdminCredential(req);
+  if (cred.source === 'none') {
+    return next();
+  }
+
+  // CSRF check for cookie-only mutating requests
+  if (cred.source === 'cookie' && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method.toUpperCase())) {
+    const origin = (req.headers.origin || '').trim().replace(/\/+$/, '');
+    const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').trim();
+    const allowedOrigins = getAllowedCorsOrigins();
+    const originMatchesHost = origin && host && (origin === `https://${host}` || origin === `http://${host}`);
+    const originAllowed = !origin || originMatchesHost || allowedOrigins.includes(origin) || Boolean(req.headers['x-requested-with']);
+    if (!originAllowed) {
+      return next(); // Do not hydrate session on cross-site forged cookie mutation
+    }
+  }
+
+  const configuredKey = getAdminConfiguredSecret();
+  if (
+    configuredKey.length > 0 &&
+    ((cred.token && safeSecretEquals(cred.token, configuredKey)) ||
+      (cred.secret && safeSecretEquals(cred.secret, configuredKey)))
+  ) {
+    (req as any)._verifiedAdminSession = { valid: true, role: 'Super Administrator', email: 'admin', source: cred.source };
+    return next();
+  }
+
+  if (cred.token) {
+    const verified = await verifySessionAuthoritative(cred.token);
+    if (verified.valid) {
+      (req as any)._verifiedAdminSession = { ...verified, token: cred.token, source: cred.source };
+    }
+  }
+
+  return next();
+});
 
 // Dedicated error handler for body-parser (e.g. 413 Payload Too Large)
 app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
@@ -417,35 +654,14 @@ app.use((err: any, req: express.Request, res: express.Response, next: express.Ne
 });
 
 // -------------------------------------------------------------
-// Security: In-Memory Sliding Window Rate Limiter
+// Security: Serverless-Ready Rate Limiter (Isolated Buckets)
+// Uses Upstash Redis REST globally when configured, isolated memory fallback otherwise
 // -------------------------------------------------------------
 
-const rateLimitStore = new Map<string, { count: number; resetTime: number }>();
-
-function createRateLimiter(maxRequests: number, windowMs: number) {
-  return (req: express.Request, res: express.Response, next: express.NextFunction) => {
-    const clientIp = (req.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim() || req.socket.remoteAddress || 'unknown';
-    const now = Date.now();
-    const record = rateLimitStore.get(clientIp);
-
-    if (!record || now > record.resetTime) {
-      rateLimitStore.set(clientIp, { count: 1, resetTime: now + windowMs });
-      return next();
-    }
-
-    if (record.count >= maxRequests) {
-      return res.status(429).json({
-        error: 'Terlalu banyak permintaan (Rate Limit Exceeded). Silakan coba lagi beberapa menit kemudian.'
-      });
-    }
-
-    record.count++;
-    next();
-  };
-}
-
-const loginLimiter = createRateLimiter(process.env.NODE_ENV === 'production' ? 15 : 200, 15 * 60 * 1000); // 200 in dev/test, 15 in prod
-const paymentLimiter = createRateLimiter(25, 15 * 60 * 1000); // 25 attempts per 15 min
+const isProdEnv = isProductionRuntime();
+const loginLimiter = createServerlessRateLimiter('admin-login', isProdEnv ? 15 : 200, 15 * 60 * 1000); // Strict 15/15m in production, separate dev/preview bucket
+const reviewsLimiter = createServerlessRateLimiter('public-reviews', isProdEnv ? 15 : 60, 15 * 60 * 1000); // Isolated bucket from admin login
+const paymentLimiter = createServerlessRateLimiter('payment-intent', 25, 15 * 60 * 1000); // Strict 25 attempts per 15 min in isolated bucket
 
 // -------------------------------------------------------------
 // Security: Admin Authentication Middleware (Strict Environment / Session Auth)
@@ -457,30 +673,40 @@ function getAdminConfiguredSecret(): string {
 }
 
 function checkIsAdmin(req: express.Request): boolean {
-  const authHeader = req.headers.authorization;
-  const token = authHeader && authHeader.startsWith('Bearer ') ? authHeader.substring(7).trim() : '';
-  const secret = req.headers['x-secret-key'] ? String(req.headers['x-secret-key']).trim() : '';
-  const configuredKey = getAdminConfiguredSecret();
-
-  if (configuredKey.length > 0 && (token === configuredKey || secret === configuredKey)) {
+  if ((req as any)._verifiedAdminSession?.valid) {
     return true;
   }
-  if (token && isSessionValid(token)) {
+  const cred = extractAdminCredential(req);
+  const configuredKey = getAdminConfiguredSecret();
+
+  if (
+    configuredKey.length > 0 &&
+    ((cred.token && safeSecretEquals(cred.token, configuredKey)) ||
+      (cred.secret && safeSecretEquals(cred.secret, configuredKey)))
+  ) {
+    return true;
+  }
+  if (cred.token && isSessionValid(cred.token)) {
     return true;
   }
   return false;
 }
 
-function requireAdminAuth(req: express.Request, res: express.Response, next: express.NextFunction) {
+async function requireAdminAuth(req: express.Request, res: express.Response, next: express.NextFunction) {
   if (checkIsAdmin(req)) {
     return next();
   }
 
-  const authHeader = req.headers.authorization;
-  const secretKeyHeader = req.headers['x-secret-key'];
-  const hasCredential = Boolean((authHeader && authHeader.startsWith('Bearer ')) || secretKeyHeader);
+  const cred = extractAdminCredential(req);
+  if (cred.token) {
+    const verified = await verifySessionAuthoritative(cred.token);
+    if (verified.valid) {
+      (req as any)._verifiedAdminSession = { ...verified, token: cred.token, source: cred.source };
+      return next();
+    }
+  }
 
-  if (!hasCredential) {
+  if (cred.source === 'none') {
     return res.status(401).json({ error: 'Akses ditolak: Membutuhkan Token Autentikasi Admin yang valid.' });
   }
 
@@ -548,12 +774,20 @@ async function resolveAdminRole(req: express.Request): Promise<{ role: string; p
     };
   }
 
-  // 2. Persistent database session role
-  const authHeader = req.headers.authorization;
-  const token = authHeader && authHeader.startsWith('Bearer ') ? authHeader.substring(7).trim() : '';
-  if (token) {
+  // 2. Hydrated or Persistent database session role
+  const hydratedRole = (req as any)._verifiedAdminSession?.role;
+  if (hydratedRole) {
+    const normalized = normalizeRoleName(hydratedRole);
+    const matched = CANONICAL_ROLES.find(r => r.role.toLowerCase() === normalized.toLowerCase());
+    if (matched) {
+      return { role: matched.role, permissions: matched.permissions, isValid: true };
+    }
+  }
+
+  const cred = extractAdminCredential(req);
+  if (cred.token) {
     try {
-      const session = await sessionsRepo.getSession(token);
+      const session = await sessionsRepo.getSession(cred.token);
       if (session && session.role) {
         const normalized = normalizeRoleName(session.role);
         const matched = CANONICAL_ROLES.find(r => r.role.toLowerCase() === normalized.toLowerCase());
@@ -580,11 +814,18 @@ function requirePermission(requiredPermission: PermissionKey | PermissionKey[]) 
   return async (req: express.Request, res: express.Response, next: express.NextFunction) => {
     // 1. Authenticate admin first (returns HTTP 401 if unauthenticated)
     if (!checkIsAdmin(req)) {
-      const authHeader = req.headers.authorization;
-      const secretKeyHeader = req.headers['x-secret-key'];
-      const hasCredential = Boolean((authHeader && authHeader.startsWith('Bearer ')) || secretKeyHeader);
+      const cred = extractAdminCredential(req);
+      if (cred.token) {
+        const verified = await verifySessionAuthoritative(cred.token);
+        if (verified.valid) {
+          (req as any)._verifiedAdminSession = { ...verified, token: cred.token, source: cred.source };
+        }
+      }
+    }
 
-      if (!hasCredential) {
+    if (!checkIsAdmin(req)) {
+      const cred = extractAdminCredential(req);
+      if (cred.source === 'none') {
         return res.status(401).json({ error: 'Akses ditolak: Membutuhkan Token Autentikasi Admin yang valid.' });
       }
       return res.status(401).json({ error: 'Akses ditolak: Token Autentikasi Admin tidak valid atau telah kedaluwarsa.' });
@@ -679,7 +920,7 @@ function generateUniquePaymentCode(bookings: any[] = []): number {
 app.get('/api/health', async (req, res) => {
   try {
     const db = await getDB();
-    const isProd = process.env.NODE_ENV === 'production';
+    const isProd = isProductionRuntime();
     if (isProd && !db.isMySQL()) {
       return res.status(500).json({
         application: 'ok',
@@ -694,9 +935,12 @@ app.get('/api/health', async (req, res) => {
       database: 'connected',
       engine: db.isMySQL() ? 'mysql' : 'sqlite',
       engineDetails: db.engineName(),
+      runtime: isVercelRuntime() ? 'vercel-serverless' : 'node-server',
+      rateLimiter: getRateLimiterBackendInfo(),
+      mediaStorage: getMediaStorageStatus(),
       timestamp: new Date().toISOString(),
       uptime: Math.floor(process.uptime()),
-      environment: process.env.NODE_ENV || 'development'
+      environment: process.env.VERCEL_ENV || process.env.NODE_ENV || 'development'
     });
   } catch (err: any) {
     res.status(500).json({
@@ -1554,6 +1798,19 @@ app.get('/api/main-tours/:id', async (req, res) => {
   }
 });
 
+// Helper to derive canonical WNI / WNA reference prices from a validated ServicePricingConfig
+function deriveReferencePricesFromConfig(pricingConfig: ServicePricingConfig): { wniIDR: number; wnaIDR: number } {
+  const refPax = pricingConfig.method === 'tiered' && pricingConfig.tiers && pricingConfig.tiers.length > 0
+    ? Math.max(1, Math.min(...pricingConfig.tiers.map(t => Number(t.minPax) || 1)))
+    : 1;
+  const wniRes = calculateServicePricing(pricingConfig, refPax, 'WNI', 1.0);
+  const wnaRes = calculateServicePricing(pricingConfig, refPax, 'WNA', 1.0);
+  return {
+    wniIDR: Math.round(wniRes.pricePerPersonIDR || wniRes.totalSellingIDR || 0),
+    wnaIDR: Math.round(wnaRes.pricePerPersonIDR || wnaRes.totalSellingIDR || 0)
+  };
+}
+
 // 3. Create new main tour
 app.post('/api/main-tours', requireAdminAuth, requirePermission('manageTours'), async (req, res) => {
   try {
@@ -1562,18 +1819,43 @@ app.post('/api/main-tours', requireAdminAuth, requirePermission('manageTours'), 
       return res.status(400).json({ error: 'Nama paket tour wajib diisi.' });
     }
 
-    // Sanitize image: If image is base64 data URL, persist to disk file and store URL path
+    // Validate dynamic pricing configuration if provided
+    let derivedWni: number | undefined;
+    let derivedWna: number | undefined;
+    if (payload.pricingConfig && typeof payload.pricingConfig === 'object' && payload.pricingConfig.method) {
+      const validation = validatePricingConfig(payload.pricingConfig);
+      if (!validation.valid) {
+        return res.status(400).json({
+          error: validation.errors[0] || 'Konfigurasi harga tidak valid.',
+          errors: validation.errors
+        });
+      }
+      if (!payload.pricingConfig.isPricingDraft) {
+        const refPrices = deriveReferencePricesFromConfig(payload.pricingConfig);
+        if (refPrices.wniIDR > 0) derivedWni = refPrices.wniIDR;
+        if (refPrices.wnaIDR > 0) derivedWna = refPrices.wnaIDR;
+      }
+    }
+
+    // Sanitize image & gallery: If image is base64 data URL, persist to disk file and store URL path
     const sanitizedImage = await sanitizeAndPersistImage(payload.image, 'tour');
+    const sanitizedGallery = Array.isArray(payload.gallery)
+      ? await sanitizeAndPersistImages(payload.gallery, 'tour-gallery')
+      : [];
     const sanitizedHighlights = Array.isArray(payload.highlights) ? payload.highlights : [];
     const sanitizedItinerary = Array.isArray(payload.itinerary) ? payload.itinerary : [];
     const sanitizedIncludes = Array.isArray(payload.includes) ? payload.includes : [];
     const sanitizedExcludes = Array.isArray(payload.excludes) ? payload.excludes : [];
     const sanitizedWhatToBring = Array.isArray(payload.whatToBring) ? payload.whatToBring : [];
+    const sanitizedFacilities = Array.isArray(payload.facilities) ? payload.facilities : [];
 
-    const wnaPriceIDR = payload.wnaPriceIDR !== undefined ? Number(payload.wnaPriceIDR) : undefined;
-    const wniPriceIDR = payload.startingPriceIDR !== undefined 
-      ? Number(payload.startingPriceIDR) 
-      : (payload.wniPrice !== undefined ? Number(payload.wniPrice) : undefined);
+    const explicitWna = payload.wnaPriceIDR !== undefined && Number(payload.wnaPriceIDR) > 0 ? Number(payload.wnaPriceIDR) : undefined;
+    const explicitWni = payload.startingPriceIDR !== undefined && Number(payload.startingPriceIDR) > 0
+      ? Number(payload.startingPriceIDR)
+      : (payload.wniPrice !== undefined && Number(payload.wniPrice) > 0 ? Number(payload.wniPrice) : undefined);
+
+    const wniPriceIDR = derivedWni ?? explicitWni;
+    const wnaPriceIDR = derivedWna ?? explicitWna;
 
     const newTour = await toursRepo.create({
       ...payload,
@@ -1581,11 +1863,13 @@ app.post('/api/main-tours', requireAdminAuth, requirePermission('manageTours'), 
       ...(wniPriceIDR !== undefined ? { startingPriceIDR: wniPriceIDR, wniPrice: wniPriceIDR } : {}),
       ...(wnaPriceIDR !== undefined ? { wnaPriceIDR } : {}),
       image: sanitizedImage,
+      gallery: sanitizedGallery,
       highlights: sanitizedHighlights,
       itinerary: sanitizedItinerary,
       includes: sanitizedIncludes,
       excludes: sanitizedExcludes,
       whatToBring: sanitizedWhatToBring,
+      facilities: sanitizedFacilities,
       status: payload.status || 'published'
     });
 
@@ -1600,18 +1884,42 @@ app.post('/api/main-tours', requireAdminAuth, requirePermission('manageTours'), 
 // 4. Update existing main tour
 app.put('/api/main-tours/:id', requireAdminAuth, requirePermission('manageTours'), async (req, res) => {
   try {
-    const payload = req.body;
+    const payload = { ...(req.body || {}) };
     const tourId = req.params.id;
 
-    // Sanitize image if updated with base64
+    // Validate dynamic pricing configuration if provided
+    let derivedWni: number | undefined;
+    let derivedWna: number | undefined;
+    if (payload.pricingConfig && typeof payload.pricingConfig === 'object' && payload.pricingConfig.method) {
+      const validation = validatePricingConfig(payload.pricingConfig);
+      if (!validation.valid) {
+        return res.status(400).json({
+          error: validation.errors[0] || 'Konfigurasi harga tidak valid.',
+          errors: validation.errors
+        });
+      }
+      if (!payload.pricingConfig.isPricingDraft) {
+        const refPrices = deriveReferencePricesFromConfig(payload.pricingConfig);
+        if (refPrices.wniIDR > 0) derivedWni = refPrices.wniIDR;
+        if (refPrices.wnaIDR > 0) derivedWna = refPrices.wnaIDR;
+      }
+    }
+
+    // Sanitize image & gallery if updated with base64
     if (payload.image) {
       payload.image = await sanitizeAndPersistImage(payload.image, 'tour');
     }
+    if (Array.isArray(payload.gallery)) {
+      payload.gallery = await sanitizeAndPersistImages(payload.gallery, 'tour-gallery');
+    }
 
-    const wnaPriceIDR = payload.wnaPriceIDR !== undefined ? Number(payload.wnaPriceIDR) : undefined;
-    const wniPriceIDR = payload.startingPriceIDR !== undefined 
-      ? Number(payload.startingPriceIDR) 
+    const explicitWna = payload.wnaPriceIDR !== undefined ? Number(payload.wnaPriceIDR) : undefined;
+    const explicitWni = payload.startingPriceIDR !== undefined
+      ? Number(payload.startingPriceIDR)
       : (payload.wniPrice !== undefined ? Number(payload.wniPrice) : undefined);
+
+    const wniPriceIDR = derivedWni ?? explicitWni;
+    const wnaPriceIDR = derivedWna ?? explicitWna;
 
     const updated = await toursRepo.update(tourId, {
       ...payload,
@@ -1630,6 +1938,43 @@ app.put('/api/main-tours/:id', requireAdminAuth, requirePermission('manageTours'
   }
 });
 
+// 4b. Duplicate main tour (creates an unpublished copy with all content & pricingConfig)
+app.post('/api/main-tours/:id/duplicate', requireAdminAuth, requirePermission('manageTours'), async (req, res) => {
+  try {
+    const duplicated = await toursRepo.duplicate(req.params.id);
+    if (!duplicated) {
+      return res.status(404).json({ error: 'Paket tour tidak ditemukan untuk digandakan.' });
+    }
+    console.log(`[SQL Persistence] Tour duplicated: ${req.params.id} -> ${duplicated.id}`);
+    return res.status(201).json(duplicated);
+  } catch (error: any) {
+    console.error('Error duplicating main tour:', error);
+    return res.status(500).json({ error: error?.message || 'Gagal menggandakan paket tour.' });
+  }
+});
+
+// 4c. Toggle main tour status (published / draft / archived)
+app.patch('/api/main-tours/:id/status', requireAdminAuth, requirePermission('manageTours'), async (req, res) => {
+  try {
+    const status = String(req.body?.status || '').trim();
+    if (!['published', 'draft', 'archived'].includes(status)) {
+      return res.status(400).json({ error: 'Status tidak valid. Gunakan published, draft, atau archived.' });
+    }
+    const updated = await toursRepo.update(req.params.id, {
+      status: status as 'published' | 'draft' | 'archived',
+      isArchived: status === 'archived',
+      isDeleted: status === 'archived'
+    });
+    if (!updated) {
+      return res.status(404).json({ error: 'Paket tour tidak ditemukan.' });
+    }
+    return res.json(updated);
+  } catch (error: any) {
+    console.error('Error updating main tour status:', error);
+    return res.status(500).json({ error: error?.message || 'Gagal memperbarui status paket tour.' });
+  }
+});
+
 // 5. Delete main tour with Soft Delete protection for historical bookings
 app.delete('/api/main-tours/:id', requireAdminAuth, requirePermission('manageTours'), async (req, res) => {
   try {
@@ -1639,13 +1984,14 @@ app.delete('/api/main-tours/:id', requireAdminAuth, requirePermission('manageTou
       return res.status(404).json({ error: 'Paket tour tidak ditemukan.' });
     }
 
-    console.log(`[SQL Persistence] Tour deleted/archived: ${tourId} (mode: ${result.mode})`);
+    console.log(`[SQL Persistence] Tour deleted/archived: ${tourId} (mode: ${result.mode}, bookings: ${result.bookingCount})`);
     return res.json({
       success: true,
       id: tourId,
       mode: result.mode,
+      bookingCount: result.bookingCount,
       message: result.mode === 'archived'
-        ? 'Paket tour berhasil diarsipkan (soft delete) untuk menjaga integritas riwayat booking.'
+        ? `Paket tour memiliki ${result.bookingCount} riwayat booking sehingga diarsipkan secara aman (soft delete).`
         : 'Paket tour berhasil dihapus dari database.'
     });
   } catch (error: any) {
@@ -1653,6 +1999,12 @@ app.delete('/api/main-tours/:id', requireAdminAuth, requirePermission('manageTou
     res.status(500).json({ error: error?.message || 'Gagal memproses penghapusan paket tour.' });
   }
 });
+
+// -------------------------------------------------------------
+// UNIFIED 6-SERVICE PRICING, OVERVIEW, SIMULATION & PUBLIC CALCULATION
+// Modularized in server/routes/adminServices.routes.ts
+// -------------------------------------------------------------
+app.use(createAdminServicesRouter({ requireAdminAuth, requirePermission }));
 
 // -------------------------------------------------------------
 // CAR RENTAL SERVICE REST API (Full Persistent Backend Engine via SQL)
@@ -2142,7 +2494,7 @@ app.get('/api/reviews', async (req, res) => {
   }
 });
 
-app.post('/api/reviews', loginLimiter, async (req, res) => {
+app.post('/api/reviews', reviewsLimiter, async (req, res) => {
   try {
     const newRev = req.body;
     const rawAuthor = newRev?.author || newRev?.name || newRev?.userName;
@@ -2659,7 +3011,22 @@ app.post('/api/import-bulk', requireAdminAuth, requirePermission('manageTours'),
 
 app.post('/api/trips', requireAdminAuth, requirePermission('manageTours'), async (req, res) => {
   try {
-    const payload = req.body;
+    const payload = { ...(req.body || {}) };
+    let derivedWni: number | undefined;
+    let derivedWna: number | undefined;
+    if (payload.pricingConfig && typeof payload.pricingConfig === 'object' && payload.pricingConfig.method) {
+      const validation = validatePricingConfig(payload.pricingConfig);
+      if (!validation.valid) {
+        return res.status(400).json({
+          error: validation.errors[0] || 'Konfigurasi harga tidak valid.',
+          errors: validation.errors
+        });
+      }
+      const refPrices = deriveReferencePricesFromConfig(payload.pricingConfig);
+      if (refPrices.wniIDR > 0) derivedWni = refPrices.wniIDR;
+      if (refPrices.wnaIDR > 0) derivedWna = refPrices.wnaIDR;
+    }
+
     if (payload.image) {
       payload.image = await sanitizeAndPersistImage(payload.image, 'sharetour');
     }
@@ -2669,11 +3036,14 @@ app.post('/api/trips', requireAdminAuth, requirePermission('manageTours'), async
     if (Array.isArray(payload.gallery)) {
       payload.gallery = await sanitizeAndPersistImages(payload.gallery, 'sharetour-gallery');
     }
-    const wnaPriceIDR = payload.wnaPriceIDR !== undefined ? Number(payload.wnaPriceIDR) : undefined;
-    const rawWni = payload.startingPriceIDR !== undefined 
-      ? Number(payload.startingPriceIDR) 
+    const explicitWna = payload.wnaPriceIDR !== undefined && Number(payload.wnaPriceIDR) > 0 ? Number(payload.wnaPriceIDR) : undefined;
+    const rawWni = payload.startingPriceIDR !== undefined
+      ? Number(payload.startingPriceIDR)
       : (payload.wniPrice !== undefined ? Number(payload.wniPrice) : (Number(payload.price) >= 10000 ? Number(payload.price) : undefined));
-    const wniPriceIDR = rawWni !== undefined && rawWni > 0 ? rawWni : undefined;
+    const explicitWni = rawWni !== undefined && rawWni > 0 ? rawWni : undefined;
+
+    const wniPriceIDR = derivedWni ?? explicitWni;
+    const wnaPriceIDR = derivedWna ?? explicitWna;
 
     const created = await shareToursRepo.createTrip({
       ...payload,
@@ -2690,7 +3060,22 @@ app.post('/api/trips', requireAdminAuth, requirePermission('manageTours'), async
 
 app.put('/api/trips/:id', requireAdminAuth, requirePermission('manageTours'), async (req, res) => {
   try {
-    const payload = req.body;
+    const payload = { ...(req.body || {}) };
+    let derivedWni: number | undefined;
+    let derivedWna: number | undefined;
+    if (payload.pricingConfig && typeof payload.pricingConfig === 'object' && payload.pricingConfig.method) {
+      const validation = validatePricingConfig(payload.pricingConfig);
+      if (!validation.valid) {
+        return res.status(400).json({
+          error: validation.errors[0] || 'Konfigurasi harga tidak valid.',
+          errors: validation.errors
+        });
+      }
+      const refPrices = deriveReferencePricesFromConfig(payload.pricingConfig);
+      if (refPrices.wniIDR > 0) derivedWni = refPrices.wniIDR;
+      if (refPrices.wnaIDR > 0) derivedWna = refPrices.wnaIDR;
+    }
+
     if (payload.image) {
       payload.image = await sanitizeAndPersistImage(payload.image, 'sharetour');
     }
@@ -2700,11 +3085,14 @@ app.put('/api/trips/:id', requireAdminAuth, requirePermission('manageTours'), as
     if (Array.isArray(payload.gallery)) {
       payload.gallery = await sanitizeAndPersistImages(payload.gallery, 'sharetour-gallery');
     }
-    const wnaPriceIDR = payload.wnaPriceIDR !== undefined ? Number(payload.wnaPriceIDR) : undefined;
-    const rawWni = payload.startingPriceIDR !== undefined 
-      ? Number(payload.startingPriceIDR) 
+    const explicitWna = payload.wnaPriceIDR !== undefined ? Number(payload.wnaPriceIDR) : undefined;
+    const rawWni = payload.startingPriceIDR !== undefined
+      ? Number(payload.startingPriceIDR)
       : (payload.wniPrice !== undefined ? Number(payload.wniPrice) : (Number(payload.price) >= 10000 ? Number(payload.price) : undefined));
-    const wniPriceIDR = rawWni !== undefined && rawWni > 0 ? rawWni : undefined;
+    const explicitWni = rawWni !== undefined && rawWni > 0 ? rawWni : undefined;
+
+    const wniPriceIDR = derivedWni ?? explicitWni;
+    const wnaPriceIDR = derivedWna ?? explicitWna;
 
     const updated = await shareToursRepo.updateTrip(req.params.id, {
       ...payload,
@@ -2722,19 +3110,52 @@ app.put('/api/trips/:id', requireAdminAuth, requirePermission('manageTours'), as
   }
 });
 
+app.post('/api/trips/:id/duplicate', requireAdminAuth, requirePermission('manageTours'), async (req, res) => {
+  try {
+    const duplicated = await shareToursRepo.duplicateTrip(req.params.id);
+    if (!duplicated) {
+      return res.status(404).json({ error: 'Trip tidak ditemukan untuk digandakan.' });
+    }
+    return res.status(201).json(duplicated);
+  } catch (err: any) {
+    console.error('Error duplicating trip:', err);
+    return res.status(500).json({ error: err?.message || 'Gagal menggandakan trip.' });
+  }
+});
+
+app.patch('/api/trips/:id/status', requireAdminAuth, requirePermission('manageTours'), async (req, res) => {
+  try {
+    const status = String(req.body?.status || '').trim();
+    if (!['published', 'draft', 'archived'].includes(status)) {
+      return res.status(400).json({ error: 'Status tidak valid. Gunakan published, draft, atau archived.' });
+    }
+    const updated = await shareToursRepo.updateTrip(req.params.id, {
+      status: status as 'published' | 'draft' | 'archived'
+    });
+    if (!updated) {
+      return res.status(404).json({ error: 'Trip tidak ditemukan.' });
+    }
+    return res.json(updated);
+  } catch (err: any) {
+    console.error('Error updating trip status:', err);
+    return res.status(500).json({ error: err?.message || 'Gagal memperbarui status trip.' });
+  }
+});
+
 app.delete('/api/trips/:id', requireAdminAuth, requirePermission('manageTours'), async (req, res) => {
   try {
     const result = await shareToursRepo.deleteTrip(req.params.id);
     if (!result.success) {
       return res.status(404).json({ error: 'Trip tidak ditemukan.' });
     }
-    console.log(`[Persistence Verified] Trip ${result.mode}: ${req.params.id}`);
+    console.log(`[Persistence Verified] Trip ${result.mode}: ${req.params.id} (bookings: ${result.bookingCount})`);
     res.json({
       success: true,
       id: req.params.id,
       mode: result.mode,
+      bookingCount: result.bookingCount,
       message: result.mode === 'archived'
-        ? 'Trip berhasil diarsipkan (soft delete) untuk menjaga integritas riwayat booking.'
+        ? `Open Trip memiliki ${result.bookingCount} riwayat booking sehingga diarsipkan secara aman (soft delete).`
         : 'Trip berhasil dihapus dari database.'
     });
   } catch (err: any) {
@@ -2833,7 +3254,7 @@ app.post('/api/bookings', async (req, res) => {
       const rawCount = payload.participantsCount ?? payload.details?.guests ?? 1;
       const count = Math.floor(Number(rawCount));
       const isGatheringBooking = payload.serviceType === 'gathering' || payload.type === 'gathering' || payload.serviceType === 'EVENT_GATHERING';
-      const maxCount = isGatheringBooking ? 2000 : 50;
+      const maxCount = isGatheringBooking ? 2000 : 200;
       if (isNaN(count) || count < 1 || count > maxCount) {
         return res.status(400).json({ error: `Jumlah peserta harus berupa angka positif antara 1 dan ${maxCount}.` });
       }
@@ -3074,7 +3495,16 @@ app.post('/api/bookings', async (req, res) => {
             passengers: count,
             promoCode: verifiedPromoCode,
             discountAmount: verifiedDiscount,
-            verifiedDiscount
+            verifiedDiscount,
+            pricingSnapshot: {
+              method: pricingResult.pricingMethod || 'legacy',
+              pax: count,
+              nationalityType,
+              unitPriceIDR: pricingResult.unitPriceIDR,
+              unitPriceUSD: pricingResult.unitPriceUSD,
+              totalPriceIDR: pricingResult.totalPriceIDR,
+              capturedAt: new Date().toISOString()
+            }
           },
           discount: verifiedDiscount,
           promoCode: verifiedPromoCode,
@@ -3758,8 +4188,10 @@ app.post('/api/bookings', async (req, res) => {
             }
           }
 
-          // Server-authoritative calculation using database tour prices (IDR only)
-          if (nationalityType !== 'WNI') {
+          // Server-authoritative calculation using database tour prices (dynamic pricingConfig or legacy IDR)
+          const hasDynamicPricingConfig = Boolean(resolvedTour.pricingConfig && resolvedTour.pricingConfig.method);
+
+          if (!hasDynamicPricingConfig && nationalityType !== 'WNI') {
             let authWnaIDR = Number(resolvedTour.wnaPriceIDR || resolvedTour.wna_price_idr || 0);
             if (authWnaIDR <= 0 && resolvedTour.startingPriceIDR) {
               authWnaIDR = Math.round(Number(resolvedTour.startingPriceIDR) * 1.25);
@@ -3779,7 +4211,8 @@ app.post('/api/bookings', async (req, res) => {
               startingPriceIDR: Number(resolvedTour.startingPriceIDR || resolvedTour.starting_price_idr || resolvedTour.wniPrice || resolvedTour.wni_price || 0),
               wnaPrice: Number(resolvedTour.wnaPrice || resolvedTour.wna_price || 0),
               wniPrice: Number(resolvedTour.wniPrice || resolvedTour.wni_price || resolvedTour.startingPriceIDR || resolvedTour.starting_price_idr || 0),
-              wnaPriceIDR: Number(resolvedTour.wnaPriceIDR || resolvedTour.wna_price_idr || 0)
+              wnaPriceIDR: Number(resolvedTour.wnaPriceIDR || resolvedTour.wna_price_idr || 0),
+              pricingConfig: resolvedTour.pricingConfig || null
             },
             nationalityType,
             participants,
@@ -3795,7 +4228,10 @@ app.post('/api/bookings', async (req, res) => {
           const clientBaseInput = Math.round(Number(payload.baseAmount || payload.totalPriceIDR || payload.totalPrice || 0));
           const tourStartingIDR = Number(resolvedTour.startingPriceIDR || resolvedTour.starting_price_idr || resolvedTour.wniPrice || resolvedTour.wni_price || 0);
 
-          if (clientBaseInput > 0 && (clientBaseInput === tourStartingIDR || clientBaseInput === tourPricing.totalPriceIDR || clientBaseInput === Math.round(tourStartingIDR * serverMultiplier))) {
+          if (hasDynamicPricingConfig) {
+            // For dynamic pricingConfig, server-calculated total is strictly authoritative
+            baseAmount = tourPricing.totalPriceIDR;
+          } else if (clientBaseInput > 0 && (clientBaseInput === tourStartingIDR || clientBaseInput === tourPricing.totalPriceIDR || clientBaseInput === Math.round(tourStartingIDR * serverMultiplier))) {
             baseAmount = clientBaseInput;
           } else {
             baseAmount = tourPricing.totalPriceIDR;
@@ -3805,14 +4241,27 @@ app.post('/api/bookings', async (req, res) => {
             tourId: resolvedTour.id,
             tourName: resolvedTitle,
             duration: payload.details?.duration || resolvedTour.duration || '1 Hari',
-            vehicleName: payload.details?.vehicleName || 'Standard Private Tourism Vehicle',
+            vehicleName: payload.details?.vehicleName || tourPricing.vehicleUnitsSummary || 'Standard Private Tourism Vehicle',
             startingPriceIDR: Number(resolvedTour.startingPriceIDR || resolvedTour.starting_price_idr || resolvedTour.wniPrice || resolvedTour.wni_price || 0),
             wnaPriceIDR: Number(resolvedTour.wnaPriceIDR || resolvedTour.wna_price_idr || 0),
             unitPriceIDR: tourPricing.unitPriceIDR,
             unitPriceUSD: tourPricing.unitPriceUSD,
+            totalPriceIDR: tourPricing.totalPriceIDR,
             pax: participants,
             nationalityType,
             surchargeMultiplier: serverMultiplier,
+            pricingSnapshot: {
+              method: tourPricing.pricingMethod || 'legacy',
+              pax: participants,
+              nationalityType,
+              unitPriceIDR: tourPricing.unitPriceIDR,
+              unitPriceUSD: tourPricing.unitPriceUSD,
+              totalPriceIDR: tourPricing.totalPriceIDR,
+              surchargeMultiplier: serverMultiplier,
+              vehicleUnitsSummary: tourPricing.vehicleUnitsSummary,
+              matchedTierLabel: tourPricing.matchedTierLabel,
+              capturedAt: new Date().toISOString()
+            },
             highlights: resolvedTour.highlights || [],
             itinerary: (payload.details?.itinerary && payload.details.itinerary.length > 0) ? payload.details.itinerary : (resolvedTour.itinerary || [])
           };
@@ -5619,13 +6068,23 @@ app.post('/api/bookings/purge', requireAdminAuth, requirePermission('manageSetti
   }
 });
 
+function safeSecretEquals(input: string, expected: string): boolean {
+  if (!input || !expected) return false;
+  const bufA = Buffer.from(input, 'utf8');
+  const bufB = Buffer.from(expected, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
 const handleAdminLogin = async (req: express.Request, res: express.Response) => {
   const { email, password, secretKey, role } = req.body || {};
   const configuredEmail = (process.env.ADMIN_EMAIL || '').trim().toLowerCase();
   const configuredSecret = (process.env.ADMIN_SECRET_KEY || '').trim();
+  const configuredEnvPassword = (process.env.ADMIN_PASSWORD || '').trim();
 
   const inputPassword = String(password || '').trim();
   const inputSecret = String(secretKey || '').trim();
+  const secretCandidate = inputSecret || inputPassword;
   const cleanInputEmail = email ? String(email).trim().toLowerCase() : '';
 
   // If email is explicitly provided and ADMIN_EMAIL is configured, it must match
@@ -5633,13 +6092,29 @@ const handleAdminLogin = async (req: express.Request, res: express.Response) => 
     return res.status(401).json({ error: 'Kredensial login tidak valid. Silakan coba lagi.' });
   }
 
-  // 1. Direct Secret Key validation (only if explicit secretKey provided)
+  // 1. Direct Secret Key validation (constant-time, supports both secretKey and password fields)
   const isSecretValid = Boolean(
-    configuredSecret.length > 0 && inputSecret.length > 0 && inputSecret === configuredSecret
+    configuredSecret.length > 0 &&
+    secretCandidate.length > 0 &&
+    safeSecretEquals(secretCandidate, configuredSecret)
   );
 
-  // 2. Authoritative Password validation via credentialsRepo (checks SQL system_meta first, env fallback)
-  const isPasswordMatch = await credentialsRepo.verifyPassword(inputPassword);
+  // 2. Preview/Sandbox environment ADMIN_PASSWORD override (only in non-production SQLite sandbox;
+  //    never modifies system_meta hash and never overrides production MySQL stored hash)
+  let isPreviewEnvPasswordValid = false;
+  if (process.env.NODE_ENV !== 'production' && configuredEnvPassword.length > 0 && inputPassword.length > 0) {
+    try {
+      const activeDb = await getDB();
+      if (!activeDb.isMySQL()) {
+        isPreviewEnvPasswordValid = safeSecretEquals(inputPassword, configuredEnvPassword);
+      }
+    } catch {
+      // Ignore DB inspection errors and fall through to standard repository check
+    }
+  }
+
+  // 3. Authoritative Password validation via credentialsRepo (checks SQL system_meta first, env fallback)
+  const isPasswordMatch = isPreviewEnvPasswordValid || (await credentialsRepo.verifyPassword(inputPassword));
 
   // Email validation: if ADMIN_EMAIL is configured in environment, check it.
   // If not configured, allow matching against common admin conventions or password-only unlock.
@@ -5650,11 +6125,27 @@ const handleAdminLogin = async (req: express.Request, res: express.Response) => 
   const isCredentialValid = isSecretValid || (isPasswordMatch && isEmailMatch);
 
   if (isCredentialValid) {
-    // Generate secure random session token
-    const sessionToken = crypto.randomBytes(32).toString('hex');
-    const assignedRole = role ? normalizeRoleName(role) : 'Super Administrator';
-    await saveAdminSession(sessionToken, assignedRole, cleanInputEmail || 'admin');
+    // Generate HMAC-signed session token bound to deterministic SESSION_SECRET (survives cold starts)
+    let sessionToken: string;
+    try {
+      sessionToken = signAdminSessionToken();
+    } catch (secretErr: any) {
+      console.error('[Auth Fatal]', secretErr?.message || secretErr);
+      return res.status(503).json({
+        error: 'Konfigurasi SESSION_SECRET server belum lengkap. Hubungi administrator sistem.',
+        code: 'SESSION_SECRET_MISSING'
+      });
+    }
 
+    const assignedRole = role ? normalizeRoleName(role) : 'Super Administrator';
+    try {
+      await saveAdminSession(sessionToken, assignedRole, cleanInputEmail || configuredEmail || 'admin');
+    } catch (sessionErr: any) {
+      console.error('[Auth] Failed persisting admin session to SQL:', sessionErr);
+      return res.status(500).json({ error: 'Gagal menyimpan sesi admin ke database.' });
+    }
+
+    res.setHeader('Set-Cookie', buildAdminCookieHeader(sessionToken, req, 24 * 60 * 60));
     console.log(`[Auth] Admin logged in successfully with role "${assignedRole}", session saved to persistent storage.`);
     return res.json({ token: sessionToken, success: true, role: assignedRole });
   }
@@ -5685,8 +6176,8 @@ const handleAdminChangePassword = async (req: express.Request, res: express.Resp
 };
 
 const handleAdminLogout = async (req: express.Request, res: express.Response) => {
-  const authHeader = req.headers.authorization;
-  const token = authHeader && authHeader.startsWith('Bearer ') ? authHeader.substring(7).trim() : '';
+  const cred = extractAdminCredential(req);
+  const token = cred.token;
   if (token) {
     try {
       await removeAdminSession(token);
@@ -5695,6 +6186,7 @@ const handleAdminLogout = async (req: express.Request, res: express.Response) =>
       return res.status(500).json({ error: 'Gagal mengakhiri sesi admin pada database.' });
     }
   }
+  res.setHeader('Set-Cookie', buildAdminCookieHeader('', req, 0));
   return res.json({ success: true, message: 'Admin session terminated' });
 };
 
@@ -5741,12 +6233,12 @@ interface AnalyticsEventRecord {
 
 let inMemoryAnalytics: AnalyticsEventRecord[] = [];
 
-// Initialize analytics buffer from file on startup
+// Initialize analytics buffer from file on startup (read-only safe on Vercel Serverless)
 try {
   if (fs.existsSync(ANALYTICS_PATH)) {
     const raw = fs.readFileSync(ANALYTICS_PATH, 'utf-8');
     inMemoryAnalytics = JSON.parse(raw);
-  } else {
+  } else if (!isVercelRuntime()) {
     fs.writeFileSync(ANALYTICS_PATH, JSON.stringify([]), 'utf-8');
   }
 } catch (e) {
@@ -5755,11 +6247,15 @@ try {
 }
 
 function persistAnalyticsToFile() {
+  // Keep up to latest 25,000 events to prevent unbounded memory growth
+  if (inMemoryAnalytics.length > 25000) {
+    inMemoryAnalytics = inMemoryAnalytics.slice(-25000);
+  }
+  // Never attempt local filesystem writes on Vercel read-only serverless runtime
+  if (isVercelRuntime()) {
+    return;
+  }
   try {
-    // Keep up to latest 25,000 events to prevent unbounded storage growth
-    if (inMemoryAnalytics.length > 25000) {
-      inMemoryAnalytics = inMemoryAnalytics.slice(-25000);
-    }
     fs.writeFileSync(ANALYTICS_PATH, JSON.stringify(inMemoryAnalytics, null, 2), 'utf-8');
   } catch (e) {
     console.error('[Analytics Storage Write Error]:', e);
@@ -6896,16 +7392,26 @@ app.post(['/api/artopay/webhook', '/artopay/webhook'], async (req, res) => {
     }
 
     try {
-      const rawPayload = typeof req.body === 'string' ? req.body : JSON.stringify(req.body);
-      const expectedSignature = crypto
-        .createHmac('sha256', webhookSecret)
-        .update(rawPayload)
-        .digest('hex');
+      const incomingBuf = Buffer.from(String(incomingSignature).trim().toLowerCase(), 'utf8');
+      const rawBodyStr = typeof (req as any).rawBody === 'string' && (req as any).rawBody.length > 0
+        ? (req as any).rawBody
+        : null;
+      const serializedBodyStr = typeof req.body === 'string' ? req.body : JSON.stringify(req.body);
 
-      const incomingBuf = Buffer.from(incomingSignature.toLowerCase(), 'utf8');
-      const expectedBuf = Buffer.from(expectedSignature.toLowerCase(), 'utf8');
+      const candidates = rawBodyStr && rawBodyStr !== serializedBodyStr
+        ? [rawBodyStr, serializedBodyStr]
+        : [serializedBodyStr];
 
-      if (incomingBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(incomingBuf, expectedBuf)) {
+      const isSignatureValid = candidates.some((candidate) => {
+        const expectedSignature = crypto
+          .createHmac('sha256', webhookSecret)
+          .update(candidate)
+          .digest('hex');
+        const expectedBuf = Buffer.from(expectedSignature.toLowerCase(), 'utf8');
+        return incomingBuf.length === expectedBuf.length && crypto.timingSafeEqual(incomingBuf, expectedBuf);
+      });
+
+      if (!isSignatureValid) {
         console.error('[ArtoPay Webhook Security] FAIL-CLOSED: Invalid webhook signature received.');
         return res.status(401).json({ error: 'Invalid webhook signature' });
       }
@@ -6996,14 +7502,28 @@ app.post(['/api/artopay/webhook', '/artopay/webhook'], async (req, res) => {
       newBookingStatus = 'Pending Confirmation';
     }
 
-    console.log(`[ArtoPay Webhook SUCCESS] Order ${orderId || booking.id}: Payment Status set to PAID, Booking Status set to ${newBookingStatus}.`);
+    // Atomic conditional transition prevents duplicate processing under concurrent webhook deliveries across serverless instances
+    const db = await getDB();
+    const atomicRes = await db.execute(
+      `UPDATE bookings
+       SET payment_status = 'Paid', status = ?, paid_at = ?, payment_id = ?
+       WHERE id = ? AND (payment_status IS NULL OR LOWER(payment_status) <> 'paid')`,
+      [newBookingStatus, paidAt, finalPaymentId || null, booking.id]
+    );
 
-    await bookingsRepo.update(booking.id, {
-      paymentStatus: 'Paid',
-      status: newBookingStatus,
-      paidAt,
-      paymentId: finalPaymentId
-    });
+    if (atomicRes.affectedRows === 0) {
+      const refreshed = await bookingsRepo.getById(booking.id);
+      console.log(`[ArtoPay Webhook IDEMPOTENT RACE GUARD] Order ${orderId || booking.id} was already transitioned to Paid concurrently.`);
+      return res.status(200).json({
+        success: true,
+        message: 'Order status is already Paid (Idempotent call).',
+        orderId: booking.bookingCode || booking.id,
+        paymentStatus: refreshed?.paymentStatus || 'Paid',
+        bookingStatus: refreshed?.status || newBookingStatus
+      });
+    }
+
+    console.log(`[ArtoPay Webhook SUCCESS] Order ${orderId || booking.id}: Payment Status set to PAID, Booking Status set to ${newBookingStatus}.`);
 
     try {
       await paymentsRepo.updateByOrderId(booking.bookingCode || booking.id, {
@@ -7110,29 +7630,31 @@ app.post('/api/artopay/simulate-webhook', async (req, res) => {
       .update(rawPayload)
       .digest('hex');
 
-    // Trigger the official ArtoPay webhook endpoint internally
+    // Trigger the official ArtoPay webhook endpoint internally (skip localhost loopback on Vercel Serverless)
     let webhookResult: any = null;
     let webhookExecuted = false;
 
-    try {
-      const webhookResponse = await fetch(`http://127.0.0.1:${PORT}/api/artopay/webhook`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-artopay-signature': signature
-        },
-        body: rawPayload
-      });
+    if (!isVercelRuntime()) {
+      try {
+        const webhookResponse = await fetch(`http://127.0.0.1:${PORT}/api/artopay/webhook`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-artopay-signature': signature
+          },
+          body: rawPayload
+        });
 
-      if (webhookResponse.ok) {
-        webhookResult = await webhookResponse.json();
-        webhookExecuted = true;
-      } else {
-        const errJson = await webhookResponse.json().catch(() => null);
-        console.warn('[ArtoPay Simulation Internal Fetch Error]', webhookResponse.status, errJson);
+        if (webhookResponse.ok) {
+          webhookResult = await webhookResponse.json();
+          webhookExecuted = true;
+        } else {
+          const errJson = await webhookResponse.json().catch(() => null);
+          console.warn('[ArtoPay Simulation Internal Fetch Error]', webhookResponse.status, errJson);
+        }
+      } catch (fetchErr: any) {
+        console.warn('[ArtoPay Simulation Internal Fetch Failed, executing direct update]:', fetchErr.message);
       }
-    } catch (fetchErr: any) {
-      console.warn('[ArtoPay Simulation Internal Fetch Failed, executing direct update]:', fetchErr.message);
     }
 
     if (!webhookExecuted) {
@@ -7301,73 +7823,109 @@ app.get(['/download-booking-guide', '/api/download-booking-guide', '/download/bo
 });
 
 // -------------------------------------------------------------
-// Frontend Asset Handling (Vite / Static production)
+// Guaranteed JSON 404 Catch-All for Unknown API / Payment Routes
+// Ensures /api/* and /artopay/* NEVER fall back to index.html!
+// -------------------------------------------------------------
+app.all(['/api/*', '/artopay/*'], (req, res) => {
+  res.status(404).json({
+    error: `API endpoint not found: ${req.method} ${req.originalUrl}`,
+    code: 'API_ROUTE_NOT_FOUND'
+  });
+});
+
+// -------------------------------------------------------------
+// Frontend Asset Handling (Vite / Static production / Serverless SEO)
 // -------------------------------------------------------------
 
-app.use(express.static(path.join(PROJECT_ROOT, 'public')));
+if (!isVercelRuntime()) {
+  app.use(express.static(path.join(PROJECT_ROOT, 'public')));
+} else {
+  // On Vercel Serverless, static files are served directly from Edge CDN (/dist),
+  // while /blog and /blog/:slug rewrites hit Express for dynamic SEO metadata & JSON-LD injection.
+  const serverlessBlogSeoHandlers = createBlogSeoHandlers({
+    projectRoot: PROJECT_ROOT,
+  });
+  app.get(['/blog', '/blog/'], serverlessBlogSeoHandlers.handleBlogIndex);
+  app.get(['/blog/:slug', '/blog/:slug/'], serverlessBlogSeoHandlers.handleBlogDetail);
+}
+
+const globalInitCache = globalThis as unknown as {
+  __smartJourneyAppReadyPromise?: Promise<void> | null;
+};
+
+/**
+ * Idempotent backend initialization safe for both Vercel Serverless cold starts
+ * and long-running Node servers (AI Studio Preview / Hostinger / local dev).
+ * Never calls app.listen() or process.exit().
+ */
+export async function ensureAppReady(): Promise<void> {
+  if (globalInitCache.__smartJourneyAppReadyPromise) {
+    return globalInitCache.__smartJourneyAppReadyPromise;
+  }
+
+  const initPromise = (async () => {
+    const dbConfig = getDatabaseEnv();
+    const isProd = dbConfig.isProduction;
+    const vercel = dbConfig.isVercel;
+
+    console.log(`[Startup] SMART JOURNEY INITIALIZATION (env=${dbConfig.vercelEnv || process.env.NODE_ENV || 'development'}, runtime=${vercel ? 'vercel-serverless' : 'node-server'})`);
+
+    const db = await getDB();
+    await db.query('SELECT 1');
+    console.log(`[Startup] ✅ Verified Database Connection: ${db.engineName()}`);
+
+    // Strict Production Guard: Mandatory MySQL 8
+    if (isProd && !db.isMySQL()) {
+      throw new Error('[Startup Fatal] Production requires MySQL as Single Source of Truth. SQLite fallback is strictly forbidden.');
+    }
+
+    // On Vercel Production, DO NOT run automatic DDL migrations or seeders unless DB_AUTO_MIGRATE=true
+    if (vercel && isProd && !dbConfig.autoMigrate) {
+      console.log('[Startup] Vercel Production mode: skipping automatic schema DDL/seeding (DB_AUTO_MIGRATE is disabled).');
+      await logPersistenceDiagnostics();
+      logArtoPayStartupConfig();
+      return;
+    }
+
+    await initSchema(db);
+    await validateSchema(db);
+    await runMigrationIfNeeded();
+
+    const articleSeedResult = await articlesRepo.seedInitialArticles(BLOG_POSTS);
+    console.log(`[Startup] ✅ Articles Seed Result: ${articleSeedResult.seeded} new, ${articleSeedResult.skipped} existing (Total: ${articleSeedResult.total})`);
+
+    const promoSeedCount = await promoCodesRepo.seedInitialPromos();
+    console.log(`[Startup] ✅ Promo Codes Seeded: ${promoSeedCount} new`);
+
+    await gatheringRepo.seedDefaultPackages();
+    console.log('[Startup] ✅ Event Gathering Packages Verified/Seeded');
+
+    const reviewSeedResult = await reviewsRepo.seedInitialReviews(REVIEWS);
+    console.log(`[Startup] ✅ Customer Reviews Seed Result: ${reviewSeedResult.seeded} new, ${reviewSeedResult.skipped} existing (Total: ${reviewSeedResult.total})`);
+
+    await syncAdminSessionsFromDB();
+    await logPersistenceDiagnostics();
+    logArtoPayStartupConfig();
+    console.log('[Startup] ✅ Database and Core State Ready for Traffic.');
+  })();
+
+  globalInitCache.__smartJourneyAppReadyPromise = initPromise;
+
+  try {
+    await initPromise;
+  } catch (err) {
+    globalInitCache.__smartJourneyAppReadyPromise = null;
+    throw err;
+  }
+}
 
 async function startServer() {
-  const isProd = process.env.NODE_ENV === 'production';
   console.log(`[Startup] ==============================================================`);
   console.log(`[Startup] SMART JOURNEY SERVER INITIALIZATION (NODE_ENV: ${process.env.NODE_ENV || 'development'})`);
   console.log(`[Startup] ==============================================================`);
 
   try {
-    // Step 1: Load environment
-    console.log('[Startup Step 1/6] Loading Environment Configuration...');
-    const dbConfig = getDatabaseEnv();
-
-    // Step 2: Initialize database
-    console.log('[Startup Step 2/6] Initializing Database Connection Pool...');
-    const db = await getDB();
-
-    // Step 3: Verify database connection
-    console.log('[Startup Step 3/6] Verifying Database Connection...');
-    await db.query('SELECT 1');
-    console.log(`[Startup Step 3/6] ✅ Verified Database Connection: ${db.engineName()}`);
-
-    // Strict Production Guard: Mandatory MySQL
-    if (isProd && !db.isMySQL()) {
-      throw new Error('[Startup Fatal] Production requires MySQL as Single Source of Truth. SQLite fallback is strictly forbidden.');
-    }
-
-    // Step 4: Initialize schema & indexes
-    console.log('[Startup Step 4/6] Initializing Schema & Indexes...');
-    await initSchema(db);
-    console.log('[Startup Step 4/6] Validating Schema & Index Integrity...');
-    await validateSchema(db);
-
-    // Step 5: Run migration
-    console.log('[Startup Step 5/6] Checking and Running Data Migration...');
-    await runMigrationIfNeeded();
-
-    // Step 5b: Seed initial articles (MEDIUM-01A idempotent data layer)
-    console.log('[Startup Step 5b/6] Checking and Seeding Initial Blog Articles...');
-    const articleSeedResult = await articlesRepo.seedInitialArticles(BLOG_POSTS);
-    console.log(`[Startup Step 5b/6] ✅ Articles Seed Result: ${articleSeedResult.seeded} new seeded, ${articleSeedResult.skipped} existing skipped (Total: ${articleSeedResult.total})`);
-
-    // Step 5c: Seed initial promo codes (MEDIUM-02A idempotent foundation)
-    console.log('[Startup Step 5c/6] Checking and Seeding Initial Promo Codes...');
-    const promoSeedCount = await promoCodesRepo.seedInitialPromos();
-    console.log(`[Startup Step 5c/6] ✅ Promo Codes Seeded: ${promoSeedCount} new seeded`);
-
-    // Step 5d: Seed initial gathering packages (Enterprise Gathering Data Layer)
-    console.log('[Startup Step 5d/6] Checking and Seeding Initial Event Gathering Packages...');
-    await gatheringRepo.seedDefaultPackages();
-    console.log('[Startup Step 5d/6] ✅ Event Gathering Packages Verified/Seeded');
-
-    // Step 5e: Seed initial customer reviews (Smart Journey Reviews Data Layer)
-    console.log('[Startup Step 5e/6] Checking and Seeding Initial Customer Reviews...');
-    const reviewSeedResult = await reviewsRepo.seedInitialReviews(REVIEWS);
-    console.log(`[Startup Step 5e/6] ✅ Customer Reviews Seed Result: ${reviewSeedResult.seeded} new seeded, ${reviewSeedResult.skipped} existing skipped (Total: ${reviewSeedResult.total})`);
-
-    // Step 6: Synchronize required startup state
-    console.log('[Startup Step 6/6] Synchronizing Admin Authentication & Operational State...');
-    await syncAdminSessionsFromDB();
-
-    await logPersistenceDiagnostics();
-    logArtoPayStartupConfig();
-    console.log('[Startup] ✅ Database and Core State Ready for Traffic.');
+    await ensureAppReady();
   } catch (err: any) {
     console.error('[Startup Fatal] Could not initialize server database state:', err);
     console.error('[Startup Fatal] Server initialization failed. Process exiting with code 1.');
@@ -7557,6 +8115,9 @@ export default {};
   });
 }
 
-startServer();
+// Never bind a TCP listener when imported as a Vercel Serverless Function
+if (!isVercelRuntime()) {
+  startServer();
+}
 
 export default app;

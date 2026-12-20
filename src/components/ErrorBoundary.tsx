@@ -13,6 +13,7 @@ interface ErrorBoundaryProps {
   title?: string;
   subtitle?: string;
   onReset?: () => void;
+  resetKey?: string | number;
 }
 
 interface ErrorBoundaryState {
@@ -44,6 +45,17 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
   componentDidCatch(error: Error, errorInfo: ErrorInfo): void {
     console.error('[Smart Journey ErrorBoundary] Caught component render error:', error, errorInfo);
     this.setState({ errorInfo });
+  }
+
+  componentDidUpdate(prevProps: ErrorBoundaryProps): void {
+    if (this.state.hasError && prevProps.resetKey !== this.props.resetKey) {
+      this.setState({
+        hasError: false,
+        error: null,
+        errorInfo: null,
+        showDetails: false
+      });
+    }
   }
 
   resetError = (): void => {

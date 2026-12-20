@@ -20,6 +20,14 @@ CREATE TABLE IF NOT EXISTS tours (
   rating DECIMAL(3,2) DEFAULT 5.0,
   review_count INT DEFAULT 0,
   image TEXT,
+  gallery TEXT,
+  subcategory VARCHAR(128),
+  pickup_location TEXT,
+  departure_info TEXT,
+  additional_info TEXT,
+  booking_info TEXT,
+  facilities TEXT,
+  pricing_config TEXT,
   highlights TEXT,
   itinerary TEXT,
   includes TEXT,
@@ -40,6 +48,7 @@ CREATE TABLE IF NOT EXISTS share_tours (
   slug VARCHAR(255) UNIQUE NOT NULL,
   location VARCHAR(128),
   category VARCHAR(64),
+  subcategory VARCHAR(128),
   duration VARCHAR(64),
   days INT DEFAULT 1,
   nights INT DEFAULT 0,
@@ -49,6 +58,12 @@ CREATE TABLE IF NOT EXISTS share_tours (
   highlight TEXT,
   included TEXT,
   excluded TEXT,
+  facilities TEXT,
+  pickup_location TEXT,
+  departure_info TEXT,
+  additional_info TEXT,
+  booking_info TEXT,
+  pricing_config TEXT,
   faq TEXT,
   status VARCHAR(32) DEFAULT 'published',
   starting_price_idr DECIMAL(14,2) DEFAULT 0,
@@ -389,4 +404,15 @@ CREATE VIEW IF NOT EXISTS gathering_packages AS SELECT * FROM event_gathering_pa
 CREATE VIEW IF NOT EXISTS gathering_requests AS SELECT * FROM event_gathering_requests;
 CREATE VIEW IF NOT EXISTS gathering_quotations AS SELECT * FROM event_gathering_quotations;
 CREATE VIEW IF NOT EXISTS gathering_quotation_versions AS SELECT * FROM event_gathering_quotation_versions;
+
+-- 22. Universal Service Pricing Configurations (Supports all services: Tour, Open Trip, Gathering, Airport, Taxi, Car Rental)
+CREATE TABLE IF NOT EXISTS service_pricing_configs (
+  id VARCHAR(128) PRIMARY KEY,
+  service_type VARCHAR(64) NOT NULL,
+  service_id VARCHAR(128) NOT NULL,
+  service_name VARCHAR(255),
+  pricing_config TEXT NOT NULL,
+  updated_at VARCHAR(64)
+);
+
 
