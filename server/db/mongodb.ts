@@ -38,7 +38,7 @@ export function sanitizeMongoError(err: unknown): Error {
 
 /**
  * Returns the cached pooled MongoDB Atlas connection for the active environment.
- * Strictly validates MONGODB_URI and MONGODB_DB_NAME isolation rules.
+ * Strictly validates STORAGE_MONGODB_URI / MONGODB_URI and MONGODB_DB_NAME isolation rules.
  * Never logs or exposes credentials or connection strings.
  */
 export async function connectMongo(): Promise<MongoConnectionContext> {
@@ -106,7 +106,7 @@ export async function connectMongo(): Promise<MongoConnectionContext> {
       mongoCache.__smartJourneyMongoEnv = config.environment;
 
       console.log(
-        `[MongoDB] ✅ Connected to Atlas database "${config.dbName}" (env=${config.environment}, runtime=${config.isVercel ? 'vercel-serverless' : 'node-server'}, maxPoolSize=${config.maxPoolSize})`
+        `[MongoDB] ✅ Connected to Atlas database "${config.dbName}" (env=${config.environment}, source=${config.uriSource}, runtime=${config.isVercel ? 'vercel-serverless' : 'node-server'}, maxPoolSize=${config.maxPoolSize})`
       );
 
       return {

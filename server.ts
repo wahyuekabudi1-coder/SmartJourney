@@ -8086,9 +8086,16 @@ async function startServer() {
   try {
     await ensureAppReady();
   } catch (err: any) {
-    console.error('[Startup Fatal] Could not initialize server database state:', err);
-    console.error('[Startup Fatal] Server initialization failed. Process exiting with code 1.');
-    process.exit(1);
+    const safeMsg = sanitizeMongoError(err).message;
+    console.error('[Startup Warning] Could not initialize MongoDB Atlas state:', safeMsg);
+    if (getAppEnvironment() === 'production') {
+      console.error('[Startup Fatal] Production server initialization failed. Process exiting with code 1.');
+      process.exit(1);
+    }
+    console.warn(
+      '[Startup Warning] Continuing in non-production dev mode so Vite UI loads. ' +
+        'Database endpoints will return HTTP 503 until STORAGE_MONGODB_URI or MONGODB_URI is configured (no fallback DB is used).'
+    );
   }
 
   if (process.env.NODE_ENV !== 'production' && process.env.NODE_ENV !== 'test') {

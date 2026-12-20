@@ -1,7 +1,8 @@
 // ==============================================================================
 // SMART JOURNEY — MONGODB ATLAS ISOLATION & SECURITY VERIFICATION SUITE
-// Tests strict database isolation, secret redaction, NoSQL operator guards,
-// and dry-run legacy migration integrity without requiring live credentials.
+// Tests STORAGE_MONGODB_URI primary resolution, MONGODB_URI fallback,
+// strict database isolation, fail-closed errors, secret redaction,
+// NoSQL operator guards, and 21-collection index coverage.
 // ==============================================================================
 
 import assert from 'node:assert/strict';
@@ -9,6 +10,7 @@ import {
   getAppEnvironment,
   getExpectedMongoDbName,
   getMongoEnv,
+  resolveMongoUri,
   redactMongoSecrets,
   MONGODB_DATABASE_NAMES,
 } from '../server/env';
@@ -64,70 +66,156 @@ test('Environment detection prioritizes VERCEL_ENV over NODE_ENV', () => {
   });
 });
 
-test('getMongoEnv rejects missing MONGODB_URI with zero silent fallback', () => {
-  withEnv({ VERCEL_ENV: 'production', MONGODB_URI: undefined, MONGODB_DB_NAME: undefined }, () => {
-    assert.throws(() => getMongoEnv(), /MONGODB_URI is not configured/i);
-  });
-});
-
-test('getMongoEnv rejects invalid URI protocol', () => {
-  withEnv({ VERCEL_ENV: 'preview', MONGODB_URI: 'mysql://user:pass@host/db' }, () => {
-    assert.throws(() => getMongoEnv(), /mongodb:\/\/ or mongodb\+srv:\/\//i);
-  });
-});
-
-test('getMongoEnv blocks cross-environment database access', () => {
-  withEnv(
-    {
-      VERCEL_ENV: 'preview',
-      MONGODB_URI: 'mongodb+srv://user:pass@example.mongodb.net/',
-      MONGODB_DB_NAME: 'smartjourney_production',
-    },
-    () => {
-      assert.throws(() => getMongoEnv(), /Cross-environment access is forbidden/i);
-    }
-  );
+test('STORAGE_MONGODB_URI works as primary connection source without MONGODB_URI', () => {
   withEnv(
     {
       VERCEL_ENV: 'production',
-      MONGODB_URI: 'mongodb+srv://user:pass@example.mongodb.net/',
-      MONGODB_DB_NAME: 'smartjourney_preview',
+      STORAGE_MONGODB_URI: 'mongodb+srv://vercel_user:secret@cluster.example.mongodb.net/',
+      MONGODB_URI: undefined,
+      MONGODB_DB_NAME: undefined,
     },
     () => {
-      assert.throws(() => getMongoEnv(), /Cross-environment access is forbidden/i);
-    }
-  );
-});
-
-test('getMongoEnv resolves valid Preview & Production configs cleanly', () => {
-  withEnv(
-    {
-      VERCEL_ENV: 'preview',
-      MONGODB_URI: 'mongodb+srv://user:pass@example.mongodb.net/',
-      MONGODB_DB_NAME: 'smartjourney_preview',
-    },
-    () => {
+      const resolved = resolveMongoUri();
+      assert.equal(resolved?.source, 'STORAGE_MONGODB_URI');
       const cfg = getMongoEnv();
-      assert.equal(cfg.dbName, 'smartjourney_preview');
-      assert.equal(cfg.isProduction, false);
-    }
-  );
-  withEnv(
-    {
-      VERCEL_ENV: 'production',
-      MONGODB_URI: 'mongodb+srv://user:pass@example.mongodb.net/',
-      MONGODB_DB_NAME: 'smartjourney_production',
-    },
-    () => {
-      const cfg = getMongoEnv();
+      assert.equal(cfg.uriSource, 'STORAGE_MONGODB_URI');
       assert.equal(cfg.dbName, 'smartjourney_production');
       assert.equal(cfg.isProduction, true);
     }
   );
 });
 
+test('STORAGE_MONGODB_URI takes precedence when both URI variables are present', () => {
+  withEnv(
+    {
+      VERCEL_ENV: 'preview',
+      STORAGE_MONGODB_URI: 'mongodb+srv://primary:p1@primary.example.mongodb.net/',
+      MONGODB_URI: 'mongodb+srv://fallback:p2@fallback.example.mongodb.net/',
+      MONGODB_DB_NAME: undefined,
+    },
+    () => {
+      const cfg = getMongoEnv();
+      assert.equal(cfg.uriSource, 'STORAGE_MONGODB_URI');
+      assert.ok(cfg.uri.includes('primary.example.mongodb.net'));
+      assert.equal(cfg.dbName, 'smartjourney_preview');
+      assert.equal(cfg.isProduction, false);
+    }
+  );
+});
+
+test('MONGODB_URI works as alternative when STORAGE_MONGODB_URI is absent', () => {
+  withEnv(
+    {
+      VERCEL_ENV: 'development',
+      STORAGE_MONGODB_URI: undefined,
+      MONGODB_URI: 'mongodb+srv://alt:p2@alt.example.mongodb.net/',
+      MONGODB_DB_NAME: undefined,
+    },
+    () => {
+      const cfg = getMongoEnv();
+      assert.equal(cfg.uriSource, 'MONGODB_URI');
+      assert.ok(cfg.uri.includes('alt.example.mongodb.net'));
+      assert.equal(cfg.dbName, 'smartjourney_preview');
+      assert.equal(cfg.isProduction, false);
+    }
+  );
+});
+
+test('getMongoEnv rejects when neither STORAGE_MONGODB_URI nor MONGODB_URI is set', () => {
+  withEnv(
+    {
+      VERCEL_ENV: 'production',
+      STORAGE_MONGODB_URI: undefined,
+      MONGODB_URI: undefined,
+      MONGODB_DB_NAME: undefined,
+    },
+    () => {
+      assert.throws(() => getMongoEnv(), /Neither STORAGE_MONGODB_URI nor MONGODB_URI is configured/i);
+    }
+  );
+});
+
+test('getMongoEnv rejects whitespace-only connection strings', () => {
+  withEnv(
+    {
+      VERCEL_ENV: 'preview',
+      STORAGE_MONGODB_URI: '   ',
+      MONGODB_URI: '',
+      MONGODB_DB_NAME: undefined,
+    },
+    () => {
+      assert.throws(() => getMongoEnv(), /Neither STORAGE_MONGODB_URI nor MONGODB_URI is configured/i);
+    }
+  );
+});
+
+test('getMongoEnv rejects invalid URI protocol without leaking credentials', () => {
+  withEnv(
+    {
+      VERCEL_ENV: 'preview',
+      STORAGE_MONGODB_URI: 'mysql://supersecretuser:supersecretpass@host/db',
+      MONGODB_URI: undefined,
+    },
+    () => {
+      let caught = '';
+      try {
+        getMongoEnv();
+      } catch (err: any) {
+        caught = err.message;
+      }
+      assert.match(caught, /STORAGE_MONGODB_URI must use the mongodb:\/\/ or mongodb\+srv:\/\//i);
+      assert.ok(!caught.includes('supersecretuser'));
+      assert.ok(!caught.includes('supersecretpass'));
+    }
+  );
+  withEnv(
+    {
+      VERCEL_ENV: 'preview',
+      STORAGE_MONGODB_URI: undefined,
+      MONGODB_URI: 'postgres://altuser:altpass@host/db',
+    },
+    () => {
+      let caught = '';
+      try {
+        getMongoEnv();
+      } catch (err: any) {
+        caught = err.message;
+      }
+      assert.match(caught, /MONGODB_URI must use the mongodb:\/\/ or mongodb\+srv:\/\//i);
+      assert.ok(!caught.includes('altuser'));
+      assert.ok(!caught.includes('altpass'));
+    }
+  );
+});
+
+test('getMongoEnv blocks cross-environment database access', () => {
+  withEnv(
+    {
+      VERCEL_ENV: 'preview',
+      STORAGE_MONGODB_URI: 'mongodb+srv://user:pass@example.mongodb.net/',
+      MONGODB_URI: undefined,
+      MONGODB_DB_NAME: 'smartjourney_production',
+    },
+    () => {
+      assert.throws(() => getMongoEnv(), /Cross-environment access is forbidden/i);
+    }
+  );
+  withEnv(
+    {
+      VERCEL_ENV: 'production',
+      STORAGE_MONGODB_URI: 'mongodb+srv://user:pass@example.mongodb.net/',
+      MONGODB_URI: undefined,
+      MONGODB_DB_NAME: 'smartjourney_preview',
+    },
+    () => {
+      assert.throws(() => getMongoEnv(), /Cross-environment access is forbidden/i);
+    }
+  );
+});
+
 test('redactMongoSecrets masks URIs and credential query parameters', () => {
-  const sample = 'Error connecting mongodb+srv://alice:s3cr3t@cluster0.xyz.mongodb.net/smartjourney_production?password=abc&token=xyz';
+  const sample =
+    'Error connecting mongodb+srv://alice:s3cr3t@cluster0.xyz.mongodb.net/smartjourney_production?password=abc&token=xyz';
   const redacted = redactMongoSecrets(sample);
   assert.ok(!redacted.includes('alice'));
   assert.ok(!redacted.includes('s3cr3t'));

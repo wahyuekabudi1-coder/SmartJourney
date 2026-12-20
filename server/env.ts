@@ -73,12 +73,27 @@ export function redactMongoSecrets(message: string): string {
     .replace(/(password|pwd|secret|token)=([^&\s]+)/gi, '$1=[REDACTED]');
 }
 
+export type MongoUriSource = 'STORAGE_MONGODB_URI' | 'MONGODB_URI';
+
+export function resolveMongoUri(): { uri: string; source: MongoUriSource } | null {
+  const storageUri = (process.env.STORAGE_MONGODB_URI || '').trim();
+  if (storageUri) {
+    return { uri: storageUri, source: 'STORAGE_MONGODB_URI' };
+  }
+  const standardUri = (process.env.MONGODB_URI || '').trim();
+  if (standardUri) {
+    return { uri: standardUri, source: 'MONGODB_URI' };
+  }
+  return null;
+}
+
 export interface MongoEnvConfig {
   environment: AppEnvironment;
   isProduction: boolean;
   isVercel: boolean;
   vercelEnv: string | null;
   uri: string;
+  uriSource: MongoUriSource;
   dbName: string;
   expectedDbName: string;
   maxPoolSize: number;
@@ -92,17 +107,19 @@ export function getMongoEnv(): MongoEnvConfig {
   const vercel = isVercelRuntime();
   const expectedDbName = getExpectedMongoDbName(environment);
 
-  const uri = (process.env.MONGODB_URI || '').trim();
-  if (!uri) {
+  const resolved = resolveMongoUri();
+  if (!resolved) {
     throw new Error(
-      `[MongoDB Config Error] MONGODB_URI is not configured for environment "${environment}". ` +
+      `[MongoDB Config Error] Neither STORAGE_MONGODB_URI nor MONGODB_URI is configured for environment "${environment}". ` +
         `No silent fallback database is allowed.`
     );
   }
 
+  const { uri, source: uriSource } = resolved;
+
   if (!/^mongodb(\+srv)?:\/\//i.test(uri)) {
     throw new Error(
-      `[MongoDB Config Error] MONGODB_URI must use the mongodb:// or mongodb+srv:// protocol.`
+      `[MongoDB Config Error] ${uriSource} must use the mongodb:// or mongodb+srv:// protocol.`
     );
   }
 
@@ -142,6 +159,7 @@ export function getMongoEnv(): MongoEnvConfig {
     isVercel: vercel,
     vercelEnv: (process.env.VERCEL_ENV || '').trim() || null,
     uri,
+    uriSource,
     dbName,
     expectedDbName,
     maxPoolSize,

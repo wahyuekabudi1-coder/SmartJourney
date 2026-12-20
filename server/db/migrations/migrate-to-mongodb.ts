@@ -622,9 +622,11 @@ async function main() {
     return;
   }
 
-  const uri = (process.env.MONGODB_URI || '').trim();
+  const uri = (process.env.STORAGE_MONGODB_URI || process.env.MONGODB_URI || '').trim();
   if (!uri || !/^mongodb(\+srv)?:\/\//i.test(uri)) {
-    throw new Error('MONGODB_URI wajib dikonfigurasi dengan protokol mongodb:// atau mongodb+srv://');
+    throw new Error(
+      'STORAGE_MONGODB_URI atau MONGODB_URI wajib dikonfigurasi dengan protokol mongodb:// atau mongodb+srv://'
+    );
   }
 
   const client = new MongoClient(uri, {
