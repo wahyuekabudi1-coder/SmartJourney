@@ -1,11 +1,11 @@
 // ==============================================================================
 // SMART JOURNEY TOURS REPOSITORY
-// Pure Relational SQL implementation (MySQL / SQLite) with Parameterized Queries
+// Native MongoDB Atlas implementation
 // ==============================================================================
 
-import { DatabaseClient, TourRow } from '../types';
-import { getDB } from '../pool';
-import { ServicePricingConfig } from '../../../src/utils/servicePricingEngine';
+import { COLLECTIONS } from '../collections';
+import { getCollection, assertSafeString } from '../database';
+import type { ServicePricingConfig } from '../../../src/utils/servicePricingEngine';
 
 export interface TourEntity {
   id: string;
@@ -45,169 +45,166 @@ export interface TourEntity {
   updatedAt: string;
 }
 
-function parseJsonArray<T = any>(val: any, fallback: T[] = []): T[] {
+function asArray<T = any>(val: any): T[] {
   if (Array.isArray(val)) return val;
-  if (!val || typeof val !== 'string') return fallback;
-  try {
-    const parsed = JSON.parse(val);
-    return Array.isArray(parsed) ? parsed : fallback;
-  } catch {
-    return fallback;
+  if (typeof val === 'string') {
+    try {
+      const parsed = JSON.parse(val);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
   }
+  return [];
 }
 
-function parseJsonObject<T = any>(val: any): T | null {
+function asObject<T = any>(val: any): T | null {
   if (!val) return null;
   if (typeof val === 'object') return val as T;
-  if (typeof val !== 'string') return null;
-  try {
-    return JSON.parse(val) as T;
-  } catch {
-    return null;
+  if (typeof val === 'string') {
+    try {
+      return JSON.parse(val) as T;
+    } catch {
+      return null;
+    }
   }
+  return null;
 }
 
-function rowToTour(row: TourRow): TourEntity {
-  const statusStr = (row.status || 'published').toLowerCase();
-  const normalizedStatus = (statusStr === 'published' || statusStr === 'draft' || statusStr === 'archived' || statusStr === 'unpublished')
-    ? statusStr as 'published' | 'draft' | 'archived' | 'unpublished'
-    : 'published';
+function docToTour(doc: any): TourEntity {
+  const statusStr = String(doc.status || 'published').toLowerCase();
+  const normalizedStatus =
+    statusStr === 'published' ||
+    statusStr === 'draft' ||
+    statusStr === 'archived' ||
+    statusStr === 'unpublished'
+      ? (statusStr as 'published' | 'draft' | 'archived' | 'unpublished')
+      : 'published';
+
+  const wniPrice = Number(doc.wniPrice ?? doc.startingPriceIDR) || 0;
+  const wnaPriceIDR = Number(doc.wnaPriceIDR) || 0;
+  const wnaPrice = Number(doc.wnaPrice ?? doc.startingPrice) || 0;
 
   return {
-    id: row.id,
-    name: row.name,
-    description: row.description || '',
-    category: row.category || 'Private Tour',
-    subcategory: row.subcategory || undefined,
-    days: Number(row.days) || 1,
-    nights: Number(row.nights) || 0,
-    duration: row.duration || `${row.days || 1}D`,
-    startingPrice: Number(row.starting_price_usd) || Number(row.wna_price) || 0,
-    startingPriceIDR: Number(row.starting_price_idr) || Number(row.wni_price) || 0,
-    wniPrice: Number(row.wni_price) || Number(row.starting_price_idr) || 0,
-    wnaPrice: Number(row.wna_price) || Number(row.starting_price_usd) || 0,
-    wnaPriceIDR: (row.wna_price_idr !== null && row.wna_price_idr !== undefined && Number(row.wna_price_idr) > 0)
-      ? Number(row.wna_price_idr)
-      : undefined,
-    rating: Number(row.rating) || 5.0,
-    reviewCount: Number(row.review_count) || 0,
-    image: row.image || '',
-    gallery: parseJsonArray<string>(row.gallery),
-    highlights: parseJsonArray<string>(row.highlights),
-    itinerary: parseJsonArray<any>(row.itinerary),
-    includes: parseJsonArray<string>(row.includes),
-    excludes: parseJsonArray<string>(row.excludes),
-    facilities: parseJsonArray<string>(row.facilities),
-    whatToBring: parseJsonArray<string>(row.what_to_bring),
-    pickupLocation: row.pickup_location || undefined,
-    departureInfo: row.departure_info || undefined,
-    additionalInfo: row.additional_info || undefined,
-    bookingInfo: row.booking_info || undefined,
-    faq: parseJsonArray<any>(row.faq),
-    pricingConfig: parseJsonObject<ServicePricingConfig>(row.pricing_config),
+    id: doc.id,
+    name: doc.name || '',
+    description: doc.description || '',
+    category: doc.category || 'Private Tour',
+    subcategory: doc.subcategory || undefined,
+    days: Number(doc.days) || 1,
+    nights: Number(doc.nights) || 0,
+    duration: doc.duration || `${doc.days || 1}D`,
+    startingPrice: Number(doc.startingPrice) || wnaPrice || 0,
+    startingPriceIDR: Number(doc.startingPriceIDR) || wniPrice || 0,
+    wniPrice,
+    wnaPrice,
+    wnaPriceIDR: wnaPriceIDR > 0 ? wnaPriceIDR : undefined,
+    rating: Number(doc.rating) || 5.0,
+    reviewCount: Number(doc.reviewCount) || 0,
+    image: doc.image || '',
+    gallery: asArray<string>(doc.gallery),
+    highlights: asArray<string>(doc.highlights),
+    itinerary: asArray<any>(doc.itinerary),
+    includes: asArray<string>(doc.includes),
+    excludes: asArray<string>(doc.excludes),
+    facilities: asArray<string>(doc.facilities),
+    whatToBring: asArray<string>(doc.whatToBring),
+    pickupLocation: doc.pickupLocation || undefined,
+    departureInfo: doc.departureInfo || undefined,
+    additionalInfo: doc.additionalInfo || undefined,
+    bookingInfo: doc.bookingInfo || undefined,
+    faq: asArray<any>(doc.faq),
+    pricingConfig: asObject<ServicePricingConfig>(doc.pricingConfig),
     status: normalizedStatus,
-    slug: (row as any).slug || row.id,
-    isDeleted: Boolean(row.is_deleted),
-    isArchived: Boolean(row.is_archived || normalizedStatus === 'archived'),
-    createdAt: row.created_at || new Date().toISOString(),
-    updatedAt: row.updated_at || new Date().toISOString()
+    slug: doc.slug || doc.id,
+    isDeleted: Boolean(doc.isDeleted),
+    isArchived: Boolean(doc.isArchived || normalizedStatus === 'archived'),
+    createdAt: doc.createdAt || new Date().toISOString(),
+    updatedAt: doc.updatedAt || new Date().toISOString(),
   };
 }
 
 export class ToursRepository {
-  private async db(): Promise<DatabaseClient> {
-    return await getDB();
+  private async col() {
+    return getCollection<TourEntity>(COLLECTIONS.TOURS);
   }
 
   async getAll(options: { all?: boolean; status?: string } = {}): Promise<TourEntity[]> {
-    const client = await this.db();
-    let sql = 'SELECT * FROM tours WHERE is_deleted = 0';
-    const params: any[] = [];
+    const col = await this.col();
+    const filter: Record<string, any> = { isDeleted: { $ne: true } };
 
     if (!options.all) {
-      sql += ' AND status = ?';
-      params.push('published');
+      filter.status = 'published';
     } else if (options.status) {
-      sql += ' AND status = ?';
-      params.push(options.status);
+      filter.status = assertSafeString(options.status, 'status');
     }
 
-    sql += ' ORDER BY created_at DESC';
-
-    const rows = await client.query<TourRow>(sql, params);
-    return rows.map(rowToTour);
+    const docs = await col.find(filter, { projection: { _id: 0 } }).sort({ createdAt: -1 }).toArray();
+    return docs.map(docToTour);
   }
 
   async getById(id: string): Promise<TourEntity | null> {
-    const client = await this.db();
-    const rows = await client.query<TourRow>(
-      'SELECT * FROM tours WHERE id = ? LIMIT 1',
-      [id]
-    );
-    if (!rows || rows.length === 0) return null;
-    return rowToTour(rows[0]);
+    const cleanId = assertSafeString(id, 'id');
+    if (!cleanId) return null;
+    const col = await this.col();
+    const doc = await col.findOne({ id: cleanId }, { projection: { _id: 0 } });
+    return doc ? docToTour(doc) : null;
   }
 
   async create(tour: Partial<TourEntity>): Promise<TourEntity> {
-    const client = await this.db();
+    const col = await this.col();
     const now = new Date().toISOString();
-    const id = (tour.id && tour.id.trim() !== '') ? tour.id.trim() : `tour-${Date.now()}`;
+    const id = assertSafeString(tour.id, 'id') || `tour-${Date.now()}`;
     const status = tour.status || 'published';
 
     const wnaPriceIDR = Number(tour.wnaPriceIDR) || 0;
     const wniPriceIDR = Number(tour.startingPriceIDR) || Number(tour.wniPrice) || 0;
-    const derivedUSD = wnaPriceIDR > 0
-      ? Math.round(wnaPriceIDR / 16000)
-      : (wniPriceIDR > 0 ? Math.round(wniPriceIDR / 16000) : (Number(tour.startingPrice) || Number(tour.wnaPrice) || 0));
+    const derivedUSD =
+      wnaPriceIDR > 0
+        ? Math.round(wnaPriceIDR / 16000)
+        : wniPriceIDR > 0
+          ? Math.round(wniPriceIDR / 16000)
+          : Number(tour.startingPrice) || Number(tour.wnaPrice) || 0;
 
-    const sql = `
-      INSERT INTO tours (
-        id, name, description, category, subcategory, days, nights, duration,
-        starting_price_usd, starting_price_idr, wni_price, wna_price, wna_price_idr,
-        rating, review_count, image, gallery, highlights, itinerary, includes, excludes,
-        facilities, what_to_bring, pickup_location, departure_info, additional_info, booking_info,
-        faq, pricing_config, status, is_deleted, is_archived, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `;
-
-    const params = [
+    const doc: TourEntity = {
       id,
-      tour.name || '',
-      tour.description || '',
-      tour.category || 'Private Tour',
-      tour.subcategory || null,
-      Number(tour.days) || 1,
-      Number(tour.nights) || 0,
-      tour.duration || `${tour.days || 1}D`,
-      derivedUSD,
-      wniPriceIDR,
-      wniPriceIDR,
-      derivedUSD,
-      wnaPriceIDR,
-      Number(tour.rating) || 5.0,
-      Number(tour.reviewCount) || 0,
-      tour.image || '',
-      JSON.stringify(tour.gallery || []),
-      JSON.stringify(tour.highlights || []),
-      JSON.stringify(tour.itinerary || []),
-      JSON.stringify(tour.includes || []),
-      JSON.stringify(tour.excludes || []),
-      JSON.stringify(tour.facilities || []),
-      JSON.stringify(tour.whatToBring || []),
-      tour.pickupLocation || null,
-      tour.departureInfo || null,
-      tour.additionalInfo || null,
-      tour.bookingInfo || null,
-      JSON.stringify(tour.faq || []),
-      tour.pricingConfig ? JSON.stringify(tour.pricingConfig) : null,
+      slug: tour.slug || id,
+      name: tour.name || '',
+      description: tour.description || '',
+      category: tour.category || 'Private Tour',
+      subcategory: tour.subcategory || undefined,
+      days: Number(tour.days) || 1,
+      nights: Number(tour.nights) || 0,
+      duration: tour.duration || `${tour.days || 1}D`,
+      startingPrice: derivedUSD,
+      startingPriceIDR: wniPriceIDR,
+      wniPrice: wniPriceIDR,
+      wnaPrice: derivedUSD,
+      wnaPriceIDR: wnaPriceIDR > 0 ? wnaPriceIDR : undefined,
+      rating: Number(tour.rating) || 5.0,
+      reviewCount: Number(tour.reviewCount) || 0,
+      image: tour.image || '',
+      gallery: asArray<string>(tour.gallery),
+      highlights: asArray<string>(tour.highlights),
+      itinerary: asArray<any>(tour.itinerary),
+      includes: asArray<string>(tour.includes),
+      excludes: asArray<string>(tour.excludes),
+      facilities: asArray<string>(tour.facilities),
+      whatToBring: asArray<string>(tour.whatToBring),
+      pickupLocation: tour.pickupLocation || undefined,
+      departureInfo: tour.departureInfo || undefined,
+      additionalInfo: tour.additionalInfo || undefined,
+      bookingInfo: tour.bookingInfo || undefined,
+      faq: asArray<any>(tour.faq),
+      pricingConfig: tour.pricingConfig ?? null,
       status,
-      0, // is_deleted
-      status === 'archived' ? 1 : 0, // is_archived
-      tour.createdAt || now,
-      now
-    ];
+      isDeleted: Boolean(tour.isDeleted),
+      isArchived: status === 'archived' || Boolean(tour.isArchived),
+      createdAt: tour.createdAt || now,
+      updatedAt: now,
+    };
 
-    await client.execute(sql, params);
+    await col.insertOne(doc as any);
     const created = await this.getById(id);
     if (!created) {
       throw new Error(`Failed to retrieve tour ${id} immediately after insert.`);
@@ -216,145 +213,146 @@ export class ToursRepository {
   }
 
   async update(id: string, tour: Partial<TourEntity>): Promise<TourEntity | null> {
-    const client = await this.db();
-    const existing = await this.getById(id);
+    const cleanId = assertSafeString(id, 'id');
+    const existing = await this.getById(cleanId);
     if (!existing) return null;
 
+    const col = await this.col();
     const now = new Date().toISOString();
     const status = tour.status || existing.status;
-    const wnaPriceIDR = tour.wnaPriceIDR !== undefined ? Number(tour.wnaPriceIDR) : (existing.wnaPriceIDR || 0);
-    const wniPriceIDR = tour.startingPriceIDR !== undefined ? Number(tour.startingPriceIDR) : (tour.wniPrice !== undefined ? Number(tour.wniPrice) : existing.startingPriceIDR);
-    const derivedUSD = wnaPriceIDR > 0
-      ? Math.round(wnaPriceIDR / 16000)
-      : (wniPriceIDR > 0 ? Math.round(wniPriceIDR / 16000) : (tour.startingPrice !== undefined ? Number(tour.startingPrice) : existing.startingPrice));
+    const wnaPriceIDR =
+      tour.wnaPriceIDR !== undefined ? Number(tour.wnaPriceIDR) : existing.wnaPriceIDR || 0;
+    const wniPriceIDR =
+      tour.startingPriceIDR !== undefined
+        ? Number(tour.startingPriceIDR)
+        : tour.wniPrice !== undefined
+          ? Number(tour.wniPrice)
+          : existing.startingPriceIDR;
+    const derivedUSD =
+      wnaPriceIDR > 0
+        ? Math.round(wnaPriceIDR / 16000)
+        : wniPriceIDR > 0
+          ? Math.round(wniPriceIDR / 16000)
+          : tour.startingPrice !== undefined
+            ? Number(tour.startingPrice)
+            : existing.startingPrice;
 
-    const nextPricingConfig = tour.pricingConfig !== undefined ? tour.pricingConfig : existing.pricingConfig;
+    const nextPricingConfig =
+      tour.pricingConfig !== undefined ? tour.pricingConfig : existing.pricingConfig;
 
-    const sql = `
-      UPDATE tours SET
-        name = ?,
-        description = ?,
-        category = ?,
-        subcategory = ?,
-        days = ?,
-        nights = ?,
-        duration = ?,
-        starting_price_usd = ?,
-        starting_price_idr = ?,
-        wni_price = ?,
-        wna_price = ?,
-        wna_price_idr = ?,
-        rating = ?,
-        review_count = ?,
-        image = ?,
-        gallery = ?,
-        highlights = ?,
-        itinerary = ?,
-        includes = ?,
-        excludes = ?,
-        facilities = ?,
-        what_to_bring = ?,
-        pickup_location = ?,
-        departure_info = ?,
-        additional_info = ?,
-        booking_info = ?,
-        faq = ?,
-        pricing_config = ?,
-        status = ?,
-        is_archived = ?,
-        updated_at = ?
-      WHERE id = ?
-    `;
-
-    const params = [
-      tour.name !== undefined ? tour.name : existing.name,
-      tour.description !== undefined ? tour.description : existing.description,
-      tour.category !== undefined ? tour.category : existing.category,
-      tour.subcategory !== undefined ? (tour.subcategory || null) : (existing.subcategory || null),
-      tour.days !== undefined ? Number(tour.days) : existing.days,
-      tour.nights !== undefined ? Number(tour.nights) : existing.nights,
-      tour.duration !== undefined ? tour.duration : existing.duration,
-      derivedUSD,
-      wniPriceIDR,
-      wniPriceIDR,
-      derivedUSD,
-      wnaPriceIDR,
-      tour.rating !== undefined ? Number(tour.rating) : existing.rating,
-      tour.reviewCount !== undefined ? Number(tour.reviewCount) : existing.reviewCount,
-      tour.image !== undefined ? tour.image : existing.image,
-      JSON.stringify(tour.gallery !== undefined ? tour.gallery : (existing.gallery || [])),
-      JSON.stringify(tour.highlights !== undefined ? tour.highlights : existing.highlights),
-      JSON.stringify(tour.itinerary !== undefined ? tour.itinerary : existing.itinerary),
-      JSON.stringify(tour.includes !== undefined ? tour.includes : existing.includes),
-      JSON.stringify(tour.excludes !== undefined ? tour.excludes : existing.excludes),
-      JSON.stringify(tour.facilities !== undefined ? tour.facilities : (existing.facilities || [])),
-      JSON.stringify(tour.whatToBring !== undefined ? tour.whatToBring : existing.whatToBring),
-      tour.pickupLocation !== undefined ? (tour.pickupLocation || null) : (existing.pickupLocation || null),
-      tour.departureInfo !== undefined ? (tour.departureInfo || null) : (existing.departureInfo || null),
-      tour.additionalInfo !== undefined ? (tour.additionalInfo || null) : (existing.additionalInfo || null),
-      tour.bookingInfo !== undefined ? (tour.bookingInfo || null) : (existing.bookingInfo || null),
-      JSON.stringify(tour.faq !== undefined ? tour.faq : (existing.faq || [])),
-      nextPricingConfig ? JSON.stringify(nextPricingConfig) : null,
+    const updateDoc: Partial<TourEntity> = {
+      name: tour.name !== undefined ? tour.name : existing.name,
+      slug: tour.slug !== undefined ? tour.slug : existing.slug || existing.id,
+      description: tour.description !== undefined ? tour.description : existing.description,
+      category: tour.category !== undefined ? tour.category : existing.category,
+      subcategory: tour.subcategory !== undefined ? tour.subcategory : existing.subcategory,
+      days: tour.days !== undefined ? Number(tour.days) : existing.days,
+      nights: tour.nights !== undefined ? Number(tour.nights) : existing.nights,
+      duration: tour.duration !== undefined ? tour.duration : existing.duration,
+      startingPrice: derivedUSD,
+      startingPriceIDR: wniPriceIDR,
+      wniPrice: wniPriceIDR,
+      wnaPrice: derivedUSD,
+      wnaPriceIDR: wnaPriceIDR > 0 ? wnaPriceIDR : undefined,
+      rating: tour.rating !== undefined ? Number(tour.rating) : existing.rating,
+      reviewCount: tour.reviewCount !== undefined ? Number(tour.reviewCount) : existing.reviewCount,
+      image: tour.image !== undefined ? tour.image : existing.image,
+      gallery: tour.gallery !== undefined ? asArray(tour.gallery) : existing.gallery || [],
+      highlights: tour.highlights !== undefined ? asArray(tour.highlights) : existing.highlights,
+      itinerary: tour.itinerary !== undefined ? asArray(tour.itinerary) : existing.itinerary,
+      includes: tour.includes !== undefined ? asArray(tour.includes) : existing.includes || [],
+      excludes: tour.excludes !== undefined ? asArray(tour.excludes) : existing.excludes || [],
+      facilities:
+        tour.facilities !== undefined ? asArray(tour.facilities) : existing.facilities || [],
+      whatToBring:
+        tour.whatToBring !== undefined ? asArray(tour.whatToBring) : existing.whatToBring || [],
+      pickupLocation:
+        tour.pickupLocation !== undefined ? tour.pickupLocation : existing.pickupLocation,
+      departureInfo: tour.departureInfo !== undefined ? tour.departureInfo : existing.departureInfo,
+      additionalInfo:
+        tour.additionalInfo !== undefined ? tour.additionalInfo : existing.additionalInfo,
+      bookingInfo: tour.bookingInfo !== undefined ? tour.bookingInfo : existing.bookingInfo,
+      faq: tour.faq !== undefined ? asArray(tour.faq) : existing.faq || [],
+      pricingConfig: nextPricingConfig ?? null,
       status,
-      status === 'archived' ? 1 : 0,
-      now,
-      id
-    ];
+      isArchived: status === 'archived' || (tour.isArchived !== undefined ? Boolean(tour.isArchived) : existing.isArchived),
+      isDeleted: tour.isDeleted !== undefined ? Boolean(tour.isDeleted) : Boolean(existing.isDeleted),
+      updatedAt: now,
+    };
 
-    await client.execute(sql, params);
-    return await this.getById(id);
+    await col.updateOne({ id: cleanId }, { $set: updateDoc });
+    return this.getById(cleanId);
   }
 
   async duplicate(id: string): Promise<TourEntity | null> {
     const existing = await this.getById(id);
     if (!existing) return null;
     const newId = `tour-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
-    return await this.create({
+    return this.create({
       ...existing,
       id: newId,
+      slug: newId,
       name: `${existing.name} (Salinan)`,
       status: 'draft',
-      createdAt: new Date().toISOString()
+      isDeleted: false,
+      isArchived: false,
+      createdAt: new Date().toISOString(),
     });
   }
 
   async getBookingCount(id: string): Promise<number> {
-    const client = await this.db();
-    const rows = await client.query<{ c: number }>(
-      'SELECT COUNT(*) AS c FROM bookings WHERE service_id = ?',
-      [id]
-    );
-    return Number(rows[0]?.c || 0);
+    const cleanId = assertSafeString(id, 'id');
+    const bookingsCol = await getCollection(COLLECTIONS.BOOKINGS);
+    return bookingsCol.countDocuments({ serviceId: cleanId });
   }
 
-  async delete(id: string): Promise<{ success: boolean; id: string; mode: 'archived' | 'deleted'; bookingCount: number }> {
-    const client = await this.db();
-    const existing = await this.getById(id);
+  async delete(
+    id: string
+  ): Promise<{ success: boolean; id: string; mode: 'archived' | 'deleted'; bookingCount: number }> {
+    const cleanId = assertSafeString(id, 'id');
+    const existing = await this.getById(cleanId);
     if (!existing) {
-      return { success: false, id, mode: 'deleted', bookingCount: 0 };
+      return { success: false, id: cleanId, mode: 'deleted', bookingCount: 0 };
     }
 
-    const bookingCount = await this.getBookingCount(id);
+    const col = await this.col();
+    const bookingCount = await this.getBookingCount(cleanId);
     if (bookingCount > 0) {
-      await client.execute(
-        'UPDATE tours SET status = ?, is_archived = 1, is_deleted = 1, updated_at = ? WHERE id = ?',
-        ['archived', new Date().toISOString(), id]
+      await col.updateOne(
+        { id: cleanId },
+        {
+          $set: {
+            status: 'archived',
+            isArchived: true,
+            isDeleted: true,
+            updatedAt: new Date().toISOString(),
+          },
+        }
       );
-      return { success: true, id, mode: 'archived', bookingCount };
-    } else {
-      await client.execute('DELETE FROM tours WHERE id = ?', [id]);
-      return { success: true, id, mode: 'deleted', bookingCount: 0 };
+      return { success: true, id: cleanId, mode: 'archived', bookingCount };
     }
+
+    await col.deleteOne({ id: cleanId });
+    return { success: true, id: cleanId, mode: 'deleted', bookingCount: 0 };
   }
 
-  async setStatus(id: string, status: 'published' | 'draft' | 'archived' | 'unpublished'): Promise<TourEntity | null> {
-    const client = await this.db();
-    const now = new Date().toISOString();
-    await client.execute(
-      'UPDATE tours SET status = ?, is_archived = ?, updated_at = ? WHERE id = ?',
-      [status, status === 'archived' ? 1 : 0, now, id]
+  async setStatus(
+    id: string,
+    status: 'published' | 'draft' | 'archived' | 'unpublished'
+  ): Promise<TourEntity | null> {
+    const cleanId = assertSafeString(id, 'id');
+    const col = await this.col();
+    await col.updateOne(
+      { id: cleanId },
+      {
+        $set: {
+          status,
+          isArchived: status === 'archived',
+          updatedAt: new Date().toISOString(),
+        },
+      }
     );
-    return await this.getById(id);
+    return this.getById(cleanId);
   }
 }
 

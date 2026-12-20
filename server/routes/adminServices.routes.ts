@@ -1,5 +1,6 @@
 import express, { type RequestHandler } from 'express';
-import { getDB } from '../db/pool';
+import { COLLECTIONS } from '../db/collections';
+import { getCollection } from '../db/database';
 import { toursRepo } from '../db/repositories/tours.repository';
 import { shareToursRepo } from '../db/repositories/shareTours.repository';
 import { transportRepo } from '../db/repositories/transport.repository';
@@ -64,7 +65,7 @@ export function createAdminServicesRouter({
   // ---------------------------------------------------------------------------
   router.get('/api/admin/services/overview', requireAdminAuth, async (_req, res) => {
     try {
-      const [tours, trips, batches, gatheringPackages, pricingConfigs, rentalsData, airportData, taxiData, db] =
+      const [tours, trips, batches, gatheringPackages, pricingConfigs, rentalsData, airportData, taxiData, bookingsCol] =
         await Promise.all([
           toursRepo.getAll({ all: true }),
           shareToursRepo.getAllTrips(),
@@ -74,15 +75,17 @@ export function createAdminServicesRouter({
           transportRepo.getCategoryData<any>('rentals').catch(() => null),
           transportRepo.getCategoryData<any>('airportTransfers').catch(() => null),
           transportRepo.getCategoryData<any>('taxiServices').catch(() => null),
-          getDB()
+          getCollection<any>(COLLECTIONS.BOOKINGS)
         ]);
 
-      const bookingRows = await db.query<{ service_type: string; total: number }>(
-        `SELECT service_type, COUNT(*) as total FROM bookings GROUP BY service_type`
-      );
+      const bookingRows = await bookingsCol
+        .aggregate<{ _id: string | null; total: number }>([
+          { $group: { _id: '$serviceType', total: { $sum: 1 } } }
+        ])
+        .toArray();
       const bookingsByService: Record<string, number> = {};
       for (const row of bookingRows) {
-        bookingsByService[String(row.service_type || 'other')] = Number(row.total) || 0;
+        bookingsByService[String(row._id || 'other')] = Number(row.total) || 0;
       }
 
       const publishedTours = tours.filter((t) => !t.isArchived && !t.isDeleted && t.status !== 'draft' && t.status !== 'archived').length;
@@ -161,11 +164,13 @@ export function createAdminServicesRouter({
   // ---------------------------------------------------------------------------
   router.get('/api/admin/services/booking-counts', requireAdminAuth, async (_req, res) => {
     try {
-      const db = await getDB();
-      const rows = await db.query<any>(`SELECT service_id, details FROM bookings`);
+      const bookingsCol = await getCollection<any>(COLLECTIONS.BOOKINGS);
+      const rows = await bookingsCol
+        .find({}, { projection: { _id: 0, serviceId: 1, details: 1 } })
+        .toArray();
       const counts: Record<string, number> = {};
       for (const row of rows) {
-        const sid = row.service_id ? String(row.service_id) : '';
+        const sid = row.serviceId ? String(row.serviceId) : '';
         if (sid) counts[sid] = (counts[sid] || 0) + 1;
         if (row.details) {
           try {

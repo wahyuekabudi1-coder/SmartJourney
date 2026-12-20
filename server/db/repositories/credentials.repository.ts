@@ -1,11 +1,13 @@
 // ==============================================================================
 // SMART JOURNEY ADMIN CREDENTIALS & SECURITY REPOSITORY
-// Pure Relational SQL implementation (MySQL / SQLite)
+// Native MongoDB Atlas implementation
 // Authoritative Single Source of Truth for Staff & Admin Passwords
 // ==============================================================================
+
 import crypto from 'crypto';
-import { DatabaseClient } from '../types';
-import { getDB } from '../pool';
+import { COLLECTIONS } from '../collections';
+import { getCollection } from '../database';
+import type { SystemMetaDocument } from '../types';
 
 export function hashPassword(password: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -27,42 +29,40 @@ export function verifyPasswordHash(password: string, stored: string): boolean {
     const bufB = Buffer.from(originalHash, 'hex');
     if (bufA.length !== bufB.length) return false;
     return crypto.timingSafeEqual(bufA, bufB);
-  } catch (err) {
+  } catch {
     return false;
   }
 }
 
 export class CredentialsRepository {
-  private async db(): Promise<DatabaseClient> {
-    return await getDB();
+  private async col() {
+    return getCollection<SystemMetaDocument>(COLLECTIONS.SYSTEM_META);
   }
 
   async getStoredPasswordHash(): Promise<string | null> {
-    const client = await this.db();
-    const rows = await client.query<{ meta_value: string }>(
-      "SELECT meta_value FROM system_meta WHERE meta_key = 'admin_password_hash' LIMIT 1"
+    const col = await this.col();
+    const doc = await col.findOne(
+      { metaKey: 'admin_password_hash' },
+      { projection: { _id: 0, metaValue: 1 } }
     );
-    if (!rows || rows.length === 0) return null;
-    return rows[0].meta_value || null;
+    if (!doc) return null;
+    return doc.metaValue || null;
   }
 
   async savePasswordHash(hashStr: string): Promise<void> {
-    const client = await this.db();
+    const col = await this.col();
     const now = new Date().toISOString();
-    const existing = await client.query<{ meta_key: string }>(
-      "SELECT meta_key FROM system_meta WHERE meta_key = 'admin_password_hash' LIMIT 1"
+    await col.updateOne(
+      { metaKey: 'admin_password_hash' },
+      {
+        $set: {
+          metaKey: 'admin_password_hash',
+          metaValue: hashStr,
+          updatedAt: now,
+        },
+      },
+      { upsert: true }
     );
-    if (existing && existing.length > 0) {
-      await client.execute(
-        "UPDATE system_meta SET meta_value = ?, updated_at = ? WHERE meta_key = 'admin_password_hash'",
-        [hashStr, now]
-      );
-    } else {
-      await client.execute(
-        "INSERT INTO system_meta (meta_key, meta_value, updated_at) VALUES ('admin_password_hash', ?, ?)",
-        [hashStr, now]
-      );
-    }
   }
 
   async verifyPassword(inputPassword: string): Promise<boolean> {
@@ -74,8 +74,10 @@ export class CredentialsRepository {
       return verifyPasswordHash(cleanInput, storedHash);
     }
 
-    // Fallback to configured environment password if not yet customized in database
-    const configuredPassword = (process.env.ADMIN_PASSWORD || (process.env.NODE_ENV !== 'production' ? 'admin123' : '')).trim();
+    const configuredPassword = (
+      process.env.ADMIN_PASSWORD ||
+      (process.env.NODE_ENV !== 'production' ? 'admin123' : '')
+    ).trim();
     if (configuredPassword.length > 0 && cleanInput === configuredPassword) {
       return true;
     }
@@ -97,7 +99,6 @@ export class CredentialsRepository {
     const cleanNew = String(newPassword || '').trim();
     const cleanConfirm = confirmPassword !== undefined ? String(confirmPassword).trim() : cleanNew;
 
-    // 1. Current password verification
     if (!cleanCurrent) {
       return { success: false, message: 'Kata sandi saat ini wajib diisi.', httpStatus: 400 };
     }
@@ -107,7 +108,6 @@ export class CredentialsRepository {
       return { success: false, message: 'Kata sandi saat ini tidak valid.', httpStatus: 401 };
     }
 
-    // 2. New password validation
     if (!cleanNew || cleanNew.length < 6) {
       return { success: false, message: 'Kata sandi baru minimal 6 karakter.', httpStatus: 400 };
     }
@@ -116,14 +116,13 @@ export class CredentialsRepository {
       return { success: false, message: 'Konfirmasi kata sandi baru tidak cocok.', httpStatus: 400 };
     }
 
-    // 3. Hash & store in SQL system_meta
     const newHash = hashPassword(cleanNew);
     await this.savePasswordHash(newHash);
 
     return {
       success: true,
       message: 'Kata sandi operasional admin berhasil diperbarui secara permanen.',
-      httpStatus: 200
+      httpStatus: 200,
     };
   }
 }

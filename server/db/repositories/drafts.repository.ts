@@ -1,10 +1,11 @@
 // ==============================================================================
 // SMART JOURNEY ADMIN DRAFTS REPOSITORY
-// Pure Relational SQL implementation (MySQL / SQLite)
+// Native MongoDB Atlas implementation
 // ==============================================================================
 
-import { DatabaseClient } from '../types';
-import { getDB } from '../pool';
+import { COLLECTIONS } from '../collections';
+import { getCollection, assertSafeString } from '../database';
+import type { AdminDraftDocument } from '../types';
 
 export interface AdminDraftEntity {
   draftKey: string;
@@ -13,58 +14,67 @@ export interface AdminDraftEntity {
   updatedAt: string;
 }
 
+function parseContent(val: any): any {
+  if (typeof val === 'string') {
+    try {
+      return JSON.parse(val);
+    } catch {
+      return val;
+    }
+  }
+  return val;
+}
+
 export class DraftsRepository {
-  private async db(): Promise<DatabaseClient> {
-    return await getDB();
+  private async col() {
+    return getCollection<AdminDraftDocument>(COLLECTIONS.ADMIN_DRAFTS);
   }
 
   async getAll(): Promise<Record<string, any>> {
-    const client = await this.db();
-    const rows = await client.query<{ draft_key: string; content: string }>(
-      'SELECT draft_key, content FROM admin_drafts'
-    );
+    const col = await this.col();
+    const docs = await col.find({}, { projection: { _id: 0, draftKey: 1, content: 1 } }).toArray();
     const result: Record<string, any> = {};
-    for (const r of rows) {
-      try {
-        result[r.draft_key] = JSON.parse(r.content);
-      } catch {
-        result[r.draft_key] = r.content;
-      }
+    for (const d of docs) {
+      result[d.draftKey] = parseContent(d.content);
     }
     return result;
   }
 
   async getByKey(key: string): Promise<any | null> {
-    const client = await this.db();
-    const rows = await client.query<{ content: string }>(
-      'SELECT content FROM admin_drafts WHERE draft_key = ? LIMIT 1',
-      [key]
-    );
-    if (!rows || rows.length === 0) return null;
-    try {
-      return JSON.parse(rows[0].content);
-    } catch {
-      return rows[0].content;
-    }
+    const cleanKey = assertSafeString(key, 'draftKey');
+    if (!cleanKey) return null;
+    const col = await this.col();
+    const doc = await col.findOne({ draftKey: cleanKey }, { projection: { _id: 0, content: 1 } });
+    if (!doc) return null;
+    return parseContent(doc.content);
   }
 
   async save(key: string, data: any, title?: string): Promise<void> {
-    const client = await this.db();
+    const cleanKey = assertSafeString(key, 'draftKey');
+    if (!cleanKey) throw new Error('draftKey is required');
+    const col = await this.col();
     const now = new Date().toISOString();
-    const content = typeof data === 'string' ? data : JSON.stringify(data);
 
-    // Delete existing and insert fresh (idempotent upsert across MySQL and SQLite)
-    await client.execute('DELETE FROM admin_drafts WHERE draft_key = ?', [key]);
-    await client.execute(
-      'INSERT INTO admin_drafts (draft_key, title, content, updated_at) VALUES (?, ?, ?, ?)',
-      [key, title || key, content, now]
+    await col.updateOne(
+      { draftKey: cleanKey },
+      {
+        $set: {
+          draftKey: cleanKey,
+          title: title || cleanKey,
+          content: data ?? {},
+          updatedAt: now,
+        },
+      },
+      { upsert: true }
     );
   }
 
   async delete(key: string): Promise<boolean> {
-    const client = await this.db();
-    const res = await client.execute('DELETE FROM admin_drafts WHERE draft_key = ?', [key]);
-    return res.affectedRows > 0;
+    const cleanKey = assertSafeString(key, 'draftKey');
+    if (!cleanKey) return false;
+    const col = await this.col();
+    const res = await col.deleteOne({ draftKey: cleanKey });
+    return res.deletedCount > 0;
   }
 }
 

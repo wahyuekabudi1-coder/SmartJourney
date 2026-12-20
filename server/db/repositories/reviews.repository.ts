@@ -1,10 +1,10 @@
 // ==============================================================================
 // SMART JOURNEY REVIEWS REPOSITORY
-// Pure Relational SQL implementation (MySQL / SQLite)
+// Native MongoDB Atlas implementation
 // ==============================================================================
 
-import { DatabaseClient } from '../types';
-import { getDB } from '../pool';
+import { COLLECTIONS } from '../collections';
+import { getCollection, assertSafeString, safeEscapeRegex } from '../database';
 
 export interface ReviewEntity {
   id: string;
@@ -23,13 +23,38 @@ export interface ReviewEntity {
   createdAt: string;
 }
 
+function normalizeReview(doc: any): ReviewEntity {
+  const comment = doc.comment || doc.text || '';
+  const service = doc.service || doc.serviceType || 'tour';
+  return {
+    id: doc.id,
+    name: doc.name || 'Anonymous',
+    rating: Number(doc.rating) || 5,
+    comment,
+    text: comment,
+    date: doc.date || '',
+    service,
+    serviceType: service,
+    serviceId: doc.serviceId || undefined,
+    serviceName: doc.serviceName || undefined,
+    bookingCode: doc.bookingCode || undefined,
+    country: doc.country || 'Indonesia',
+    status: (doc.status || 'pending') as 'pending' | 'approved' | 'rejected',
+    createdAt: doc.createdAt || new Date().toISOString(),
+  };
+}
+
 export class ReviewsRepository {
-  private async db(): Promise<DatabaseClient> {
-    return await getDB();
+  private async col() {
+    return getCollection<ReviewEntity>(COLLECTIONS.REVIEWS);
   }
 
-  async getAll(options: { onlyApproved?: boolean; service?: string; serviceId?: string } | boolean = false): Promise<ReviewEntity[]> {
-    const client = await this.db();
+  async getAll(
+    options: { onlyApproved?: boolean; service?: string; serviceId?: string } | boolean = false
+  ): Promise<ReviewEntity[]> {
+    const col = await this.col();
+    const filter: Record<string, any> = {};
+
     let onlyApproved = false;
     let service: string | undefined;
     let serviceId: string | undefined;
@@ -38,161 +63,71 @@ export class ReviewsRepository {
       onlyApproved = options;
     } else if (options && typeof options === 'object') {
       onlyApproved = Boolean(options.onlyApproved);
-      service = options.service;
-      serviceId = options.serviceId;
+      service = options.service ? assertSafeString(options.service, 'service') : undefined;
+      serviceId = options.serviceId ? assertSafeString(options.serviceId, 'serviceId') : undefined;
     }
 
-    let sql = 'SELECT * FROM reviews WHERE 1=1';
-    const params: any[] = [];
-    if (onlyApproved) {
-      sql += ' AND status = ?';
-      params.push('approved');
-    }
-    if (service) {
-      sql += ' AND service = ?';
-      params.push(service);
-    }
-    if (serviceId) {
-      sql += ' AND service_id = ?';
-      params.push(serviceId);
-    }
-    sql += ' ORDER BY created_at DESC';
+    if (onlyApproved) filter.status = 'approved';
+    if (service) filter.service = service;
+    if (serviceId) filter.serviceId = serviceId;
 
-    const rows = await client.query<{
-      id: string;
-      name: string;
-      rating: number;
-      comment: string;
-      date: string;
-      service: string;
-      service_id?: string;
-      service_name?: string;
-      booking_code?: string;
-      country?: string;
-      status: string;
-      created_at: string;
-    }>(sql, params);
-
-    return rows.map(r => ({
-      id: r.id,
-      name: r.name,
-      rating: Number(r.rating) || 5,
-      comment: r.comment || '',
-      text: r.comment || '',
-      date: r.date || '',
-      service: r.service || 'tour',
-      serviceType: r.service || 'tour',
-      serviceId: r.service_id || undefined,
-      serviceName: r.service_name || undefined,
-      bookingCode: r.booking_code || undefined,
-      country: r.country || 'Indonesia',
-      status: (r.status || 'pending') as any,
-      createdAt: r.created_at || new Date().toISOString()
-    }));
+    const docs = await col.find(filter, { projection: { _id: 0 } }).sort({ createdAt: -1 }).toArray();
+    return docs.map(normalizeReview);
   }
 
   async findByBookingCodeAndServiceId(bookingCode: string, serviceId?: string): Promise<ReviewEntity[]> {
-    const client = await this.db();
-    let sql = 'SELECT * FROM reviews WHERE LOWER(booking_code) = LOWER(?)';
-    const params: any[] = [(bookingCode || '').trim()];
+    const cleanCode = assertSafeString(bookingCode, 'bookingCode');
+    if (!cleanCode) return [];
+    const col = await this.col();
+    const filter: Record<string, any> = {
+      bookingCode: { $regex: `^${safeEscapeRegex(cleanCode)}$`, $options: 'i' },
+    };
     if (serviceId) {
-      sql += ' AND service_id = ?';
-      params.push(serviceId);
+      filter.serviceId = assertSafeString(serviceId, 'serviceId');
     }
-    const rows = await client.query<any>(sql, params);
-    return rows.map(r => ({
-      id: r.id,
-      name: r.name,
-      rating: Number(r.rating) || 5,
-      comment: r.comment || '',
-      text: r.comment || '',
-      date: r.date || '',
-      service: r.service || 'tour',
-      serviceType: r.service || 'tour',
-      serviceId: r.service_id || undefined,
-      serviceName: r.service_name || undefined,
-      bookingCode: r.booking_code || undefined,
-      country: r.country || 'Indonesia',
-      status: (r.status || 'pending') as any,
-      createdAt: r.created_at || new Date().toISOString()
-    }));
+    const docs = await col.find(filter, { projection: { _id: 0 } }).toArray();
+    return docs.map(normalizeReview);
   }
 
   async create(review: Partial<ReviewEntity>): Promise<ReviewEntity> {
-    const client = await this.db();
-    const id = review.id || `rev-${Date.now()}`;
+    const col = await this.col();
+    const id = assertSafeString(review.id, 'id') || `rev-${Date.now()}`;
     const now = new Date().toISOString();
     const service = review.service || review.serviceType || 'tour';
     const comment = review.comment || review.text || '';
-    const name = review.name || 'Anonymous';
-    const rating = Number(review.rating) || 5;
-    const date = review.date || now.split('T')[0];
-    const status = review.status || 'pending';
-    const serviceId = review.serviceId || null;
-    const serviceName = review.serviceName || null;
-    const bookingCode = review.bookingCode || null;
-    const country = review.country || 'Indonesia';
 
-    await client.execute(
-      'INSERT INTO reviews (id, name, rating, comment, date, service, service_id, service_name, booking_code, country, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-      [
-        id,
-        name,
-        rating,
-        comment,
-        date,
-        service,
-        serviceId,
-        serviceName,
-        bookingCode,
-        country,
-        status,
-        now
-      ]
-    );
-
-    return {
+    const doc: ReviewEntity = {
       id,
-      name,
-      rating,
+      name: review.name || 'Anonymous',
+      rating: Number(review.rating) || 5,
       comment,
       text: comment,
-      date,
+      date: review.date || now.split('T')[0],
       service,
       serviceType: service,
-      serviceId: serviceId || undefined,
-      serviceName: serviceName || undefined,
-      bookingCode: bookingCode || undefined,
-      country,
-      status: status as any,
-      createdAt: now
+      serviceId: review.serviceId || undefined,
+      serviceName: review.serviceName || undefined,
+      bookingCode: review.bookingCode || undefined,
+      country: review.country || 'Indonesia',
+      status: (review.status || 'pending') as 'pending' | 'approved' | 'rejected',
+      createdAt: review.createdAt || now,
     };
+
+    await col.insertOne(doc as any);
+    return doc;
   }
 
   async getById(id: string): Promise<ReviewEntity | null> {
-    const client = await this.db();
-    const rows = await client.query<any>('SELECT * FROM reviews WHERE id = ? LIMIT 1', [id]);
-    if (!rows || rows.length === 0) return null;
-    const r = rows[0];
-    return {
-      id: r.id,
-      name: r.name,
-      rating: Number(r.rating) || 5,
-      comment: r.comment || '',
-      text: r.comment || '',
-      date: r.date || '',
-      service: r.service || 'tour',
-      serviceType: r.service || 'tour',
-      serviceId: r.service_id || undefined,
-      serviceName: r.service_name || undefined,
-      bookingCode: r.booking_code || undefined,
-      country: r.country || 'Indonesia',
-      status: (r.status || 'pending') as any,
-      createdAt: r.created_at || new Date().toISOString()
-    };
+    const cleanId = assertSafeString(id, 'id');
+    if (!cleanId) return null;
+    const col = await this.col();
+    const doc = await col.findOne({ id: cleanId }, { projection: { _id: 0 } });
+    return doc ? normalizeReview(doc) : null;
   }
 
-  async seedInitialReviews(initialReviews: any[]): Promise<{ seeded: number; skipped: number; total: number }> {
+  async seedInitialReviews(
+    initialReviews: any[]
+  ): Promise<{ seeded: number; skipped: number; total: number }> {
     let seeded = 0;
     let skipped = 0;
     for (const r of initialReviews) {
@@ -212,7 +147,7 @@ export class ReviewsRepository {
           serviceName: r.serviceName,
           bookingCode: r.bookingCode,
           country: r.country || 'Indonesia',
-          status: (r.status || 'approved') as any
+          status: (r.status || 'approved') as any,
         });
         seeded++;
       } else {
@@ -223,12 +158,11 @@ export class ReviewsRepository {
   }
 
   async updateStatus(id: string, status: 'approved' | 'rejected'): Promise<boolean> {
-    const client = await this.db();
-    const res = await client.execute(
-      'UPDATE reviews SET status = ? WHERE id = ?',
-      [status, id]
-    );
-    return res.affectedRows > 0;
+    const cleanId = assertSafeString(id, 'id');
+    if (!cleanId) return false;
+    const col = await this.col();
+    const res = await col.updateOne({ id: cleanId }, { $set: { status } });
+    return res.matchedCount > 0;
   }
 }
 

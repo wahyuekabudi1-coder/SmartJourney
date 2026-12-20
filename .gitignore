@@ -9,6 +9,7 @@ build/
 api/_server.cjs
 api/_server.cjs.map
 backups/
+data/legacy_sqlite_export.json
 
 # Environment files
 .env

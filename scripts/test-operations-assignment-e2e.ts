@@ -3,7 +3,8 @@
 // Validates full SQL persistence, resources, cross-session and CRUD lifecycle
 // ==============================================================================
 import { assignmentsRepo, DEFAULT_FLEET, DEFAULT_DRIVERS, DEFAULT_GUIDES } from '../server/db/repositories/assignments.repository';
-import { getDB } from '../server/db/pool';
+import { COLLECTIONS } from '../server/db/collections';
+import { getCollection } from '../server/db/database';
 
 async function runTests() {
   console.log('🚀 Starting HIGH-02 Persistent Operations Assignment Test Suite...\n');
@@ -85,15 +86,12 @@ async function runTests() {
   // TEST 4: Buka dari sesi/browser berbeda → assignment tetap terbaca
   // --------------------------------------------------------------------------
   console.log('\n--- TEST 4: Buka dari Sesi / Staff Berbeda (Universal Read) ---');
-  const db = await getDB();
-  const rawRows = await db.query<any>(
-    'SELECT * FROM operational_assignments WHERE booking_code = ?',
-    [testBookingCode]
-  );
-  if (rawRows.length === 1 && rawRows[0].booking_code === testBookingCode) {
-    console.log('✅ TEST 4 PASSED: Staff di browser/sesi lain membaca assignment yang sama persis dari SQL table:');
-    console.log(`   - Driver: ${rawRows[0].driver_name}`);
-    console.log(`   - Vehicle: ${rawRows[0].vehicle_name} (${rawRows[0].plate_number})`);
+  const assignmentsCol = await getCollection<any>(COLLECTIONS.OPERATIONAL_ASSIGNMENTS);
+  const rawRows = await assignmentsCol.find({ bookingCode: testBookingCode }).toArray();
+  if (rawRows.length === 1 && rawRows[0].bookingCode === testBookingCode) {
+    console.log('✅ TEST 4 PASSED: Staff di browser/sesi lain membaca assignment yang sama persis dari MongoDB:');
+    console.log(`   - Driver: ${rawRows[0].driverName}`);
+    console.log(`   - Vehicle: ${rawRows[0].vehicleName} (${rawRows[0].plateNumber})`);
     console.log(`   - Status: ${rawRows[0].status}`);
     passed++;
   } else {
@@ -140,12 +138,9 @@ async function runTests() {
   console.log('\n--- TEST 6: Hapus / Unassign Assignment ---');
   const deleted = await assignmentsRepo.delete(testBookingCode);
   const reReadAfterDelete = await assignmentsRepo.getByKey(testBookingCode);
-  const rawRowsAfterDelete = await db.query<any>(
-    'SELECT * FROM operational_assignments WHERE booking_code = ?',
-    [testBookingCode]
-  );
+  const rawRowsAfterDelete = await assignmentsCol.find({ bookingCode: testBookingCode }).toArray();
   if (deleted && !reReadAfterDelete && rawRowsAfterDelete.length === 0) {
-    console.log('✅ TEST 6 PASSED: Assignment benar-benar terhapus dari SQL database (data bersih).');
+    console.log('✅ TEST 6 PASSED: Assignment benar-benar terhapus dari MongoDB (data bersih).');
     passed++;
   } else {
     throw new Error('❌ TEST 6 FAILED: Assignment was not completely deleted');

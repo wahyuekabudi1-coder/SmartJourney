@@ -3,7 +3,6 @@
 // Verifies all 8 mandatory test points specified in the brief
 // ==============================================================================
 
-import { getDB } from '../server/db/pool';
 import { articlesRepo } from '../server/db/repositories/articles.repository';
 import { BLOG_POSTS } from '../src/blogData';
 

@@ -1,10 +1,10 @@
 // ==============================================================================
 // SMART JOURNEY INVOICES REPOSITORY
-// Pure Relational SQL implementation (MySQL / SQLite)
+// Native MongoDB Atlas implementation
 // ==============================================================================
 
-import { DatabaseClient } from '../types';
-import { getDB } from '../pool';
+import { COLLECTIONS } from '../collections';
+import { getCollection, assertSafeString } from '../database';
 
 export interface InvoiceEntity {
   id: string;
@@ -19,133 +19,98 @@ export interface InvoiceEntity {
   createdAt: string;
 }
 
+function docToInvoice(r: any): InvoiceEntity {
+  return {
+    id: r.id,
+    bookingId: r.bookingId || '',
+    invoiceNumber: r.invoiceNumber || '',
+    amount: Number(r.amount) || 0,
+    currency: r.currency || 'IDR',
+    status: r.status || 'UNPAID',
+    customerName: r.customerName || undefined,
+    customerEmail: r.customerEmail || undefined,
+    serviceSummary: r.serviceSummary || undefined,
+    createdAt: r.createdAt || new Date().toISOString(),
+  };
+}
+
 export class InvoicesRepository {
-  private async db(): Promise<DatabaseClient> {
-    return await getDB();
+  private async col() {
+    return getCollection<InvoiceEntity>(COLLECTIONS.INVOICES);
   }
 
   async getAll(): Promise<InvoiceEntity[]> {
-    const client = await this.db();
-    const rows = await client.query<any>('SELECT * FROM invoices ORDER BY created_at DESC');
-    return rows.map(r => ({
-      id: r.id,
-      bookingId: r.booking_id,
-      invoiceNumber: r.invoice_number,
-      amount: Number(r.amount) || 0,
-      currency: r.currency || 'IDR',
-      status: r.status || 'UNPAID',
-      customerName: r.customer_name || undefined,
-      customerEmail: r.customer_email || undefined,
-      serviceSummary: r.service_summary || undefined,
-      createdAt: r.created_at || new Date().toISOString()
-    }));
+    const col = await this.col();
+    const docs = await col.find({}, { projection: { _id: 0 } }).sort({ createdAt: -1 }).toArray();
+    return docs.map(docToInvoice);
   }
 
   async getByInvoiceNumber(num: string): Promise<InvoiceEntity | null> {
-    const client = await this.db();
-    const rows = await client.query<any>(
-      'SELECT * FROM invoices WHERE invoice_number = ? OR booking_id = ? LIMIT 1',
-      [num, num]
+    const cleanNum = assertSafeString(num, 'invoiceNumber');
+    if (!cleanNum) return null;
+    const col = await this.col();
+    const doc = await col.findOne(
+      { $or: [{ invoiceNumber: cleanNum }, { bookingId: cleanNum }] },
+      { projection: { _id: 0 } }
     );
-    if (!rows || rows.length === 0) return null;
-    const r = rows[0];
-    return {
-      id: r.id,
-      bookingId: r.booking_id,
-      invoiceNumber: r.invoice_number,
-      amount: Number(r.amount) || 0,
-      currency: r.currency || 'IDR',
-      status: r.status || 'UNPAID',
-      customerName: r.customer_name || undefined,
-      customerEmail: r.customer_email || undefined,
-      serviceSummary: r.service_summary || undefined,
-      createdAt: r.created_at || new Date().toISOString()
-    };
+    return doc ? docToInvoice(doc) : null;
   }
 
   async create(invoice: Partial<InvoiceEntity>): Promise<InvoiceEntity> {
-    const client = await this.db();
+    const col = await this.col();
     const now = new Date().toISOString();
-    const id = invoice.id || `inv-${Date.now()}`;
-    const invoiceNumber = invoice.invoiceNumber || `INV-${Date.now()}`;
+    const id = assertSafeString(invoice.id, 'id') || `inv-${Date.now()}`;
+    const invoiceNumber = assertSafeString(invoice.invoiceNumber, 'invoiceNumber') || `INV-${Date.now()}`;
 
-    await client.execute(
-      `INSERT INTO invoices (
-        id, booking_id, invoice_number, amount, currency,
-        status, customer_name, customer_email, service_summary, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        id,
-        invoice.bookingId || '',
-        invoiceNumber,
-        Number(invoice.amount) || 0,
-        invoice.currency || 'IDR',
-        invoice.status || 'UNPAID',
-        invoice.customerName || null,
-        invoice.customerEmail || null,
-        invoice.serviceSummary || null,
-        invoice.createdAt || now
-      ]
-    );
-
-    return {
+    const doc: InvoiceEntity = {
       id,
       bookingId: invoice.bookingId || '',
       invoiceNumber,
       amount: Number(invoice.amount) || 0,
       currency: invoice.currency || 'IDR',
       status: invoice.status || 'UNPAID',
-      customerName: invoice.customerName,
-      customerEmail: invoice.customerEmail,
-      serviceSummary: invoice.serviceSummary,
-      createdAt: invoice.createdAt || now
+      customerName: invoice.customerName || undefined,
+      customerEmail: invoice.customerEmail || undefined,
+      serviceSummary: invoice.serviceSummary || undefined,
+      createdAt: invoice.createdAt || now,
     };
+
+    await col.insertOne(doc as any);
+    return doc;
   }
 
   async createInvoice(invoice: Partial<InvoiceEntity>): Promise<InvoiceEntity> {
-    return await this.create(invoice);
+    return this.create(invoice);
   }
 
   async updateStatus(invoiceNumber: string, status: string): Promise<boolean> {
-    const client = await this.db();
-    const res = await client.execute(
-      'UPDATE invoices SET status = ? WHERE invoice_number = ? OR booking_id = ?',
-      [status, invoiceNumber, invoiceNumber]
+    const cleanNum = assertSafeString(invoiceNumber, 'invoiceNumber');
+    if (!cleanNum) return false;
+    const col = await this.col();
+    const res = await col.updateMany(
+      { $or: [{ invoiceNumber: cleanNum }, { bookingId: cleanNum }] },
+      { $set: { status } }
     );
-    return res.affectedRows > 0;
+    return res.matchedCount > 0;
   }
 
   async updateInvoice(invoiceNumber: string, updates: Partial<InvoiceEntity>): Promise<boolean> {
-    const client = await this.db();
-    const sets: string[] = [];
-    const params: any[] = [];
-    if (updates.status !== undefined) {
-      sets.push('status = ?');
-      params.push(updates.status);
-    }
-    if (updates.amount !== undefined) {
-      sets.push('amount = ?');
-      params.push(Number(updates.amount) || 0);
-    }
-    if (updates.customerName !== undefined) {
-      sets.push('customer_name = ?');
-      params.push(updates.customerName);
-    }
-    if (updates.customerEmail !== undefined) {
-      sets.push('customer_email = ?');
-      params.push(updates.customerEmail);
-    }
-    if (updates.serviceSummary !== undefined) {
-      sets.push('service_summary = ?');
-      params.push(updates.serviceSummary);
-    }
-    if (sets.length === 0) return false;
-    params.push(invoiceNumber, invoiceNumber);
-    const res = await client.execute(
-      `UPDATE invoices SET ${sets.join(', ')} WHERE invoice_number = ? OR booking_id = ?`,
-      params
+    const cleanNum = assertSafeString(invoiceNumber, 'invoiceNumber');
+    if (!cleanNum) return false;
+    const setDoc: Partial<InvoiceEntity> = {};
+    if (updates.status !== undefined) setDoc.status = updates.status;
+    if (updates.amount !== undefined) setDoc.amount = Number(updates.amount) || 0;
+    if (updates.customerName !== undefined) setDoc.customerName = updates.customerName;
+    if (updates.customerEmail !== undefined) setDoc.customerEmail = updates.customerEmail;
+    if (updates.serviceSummary !== undefined) setDoc.serviceSummary = updates.serviceSummary;
+    if (Object.keys(setDoc).length === 0) return false;
+
+    const col = await this.col();
+    const res = await col.updateMany(
+      { $or: [{ invoiceNumber: cleanNum }, { bookingId: cleanNum }] },
+      { $set: setDoc }
     );
-    return res.affectedRows > 0;
+    return res.matchedCount > 0;
   }
 }
 

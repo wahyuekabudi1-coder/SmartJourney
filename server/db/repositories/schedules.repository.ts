@@ -1,10 +1,10 @@
 // ==============================================================================
 // SMART JOURNEY SCHEDULES REPOSITORY
-// Pure Relational SQL implementation (MySQL / SQLite)
+// Native MongoDB Atlas implementation
 // ==============================================================================
 
-import { DatabaseClient } from '../types';
-import { getDB } from '../pool';
+import { COLLECTIONS } from '../collections';
+import { getCollection, assertSafeString } from '../database';
 
 export interface ScheduleEntity {
   id: string;
@@ -18,55 +18,31 @@ export interface ScheduleEntity {
 }
 
 export class SchedulesRepository {
-  private async db(): Promise<DatabaseClient> {
-    return await getDB();
+  private async col() {
+    return getCollection<ScheduleEntity>(COLLECTIONS.SCHEDULES);
   }
 
   async getAll(): Promise<ScheduleEntity[]> {
-    const client = await this.db();
-    const rows = await client.query<{
-      id: string;
-      name: string;
-      category: string;
-      start_date: string;
-      end_date: string;
-      slots: number;
-      notes: string;
-      created_at: string;
-    }>('SELECT * FROM schedules ORDER BY start_date ASC');
-
-    return rows.map(r => ({
-      id: r.id,
-      name: r.name,
-      category: r.category,
-      startDate: r.start_date,
-      endDate: r.end_date,
-      slots: Number(r.slots) || 0,
-      notes: r.notes || '',
-      createdAt: r.created_at || new Date().toISOString()
+    const col = await this.col();
+    const docs = await col.find({}, { projection: { _id: 0 } }).sort({ startDate: 1 }).toArray();
+    return docs.map((d) => ({
+      id: d.id,
+      name: d.name || '',
+      category: d.category || 'General',
+      startDate: d.startDate || '',
+      endDate: d.endDate || '',
+      slots: Number(d.slots) || 0,
+      notes: d.notes || '',
+      createdAt: d.createdAt || new Date().toISOString(),
     }));
   }
 
   async create(schedule: Partial<ScheduleEntity>): Promise<ScheduleEntity> {
-    const client = await this.db();
-    const id = schedule.id || `sch-${Date.now()}`;
+    const col = await this.col();
+    const id = assertSafeString(schedule.id, 'id') || `sch-${Date.now()}`;
     const now = new Date().toISOString();
 
-    await client.execute(
-      'INSERT INTO schedules (id, name, category, start_date, end_date, slots, notes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-      [
-        id,
-        schedule.name || '',
-        schedule.category || 'General',
-        schedule.startDate || '',
-        schedule.endDate || '',
-        Number(schedule.slots) || 0,
-        schedule.notes || '',
-        now
-      ]
-    );
-
-    return {
+    const doc: ScheduleEntity = {
       id,
       name: schedule.name || '',
       category: schedule.category || 'General',
@@ -74,8 +50,11 @@ export class SchedulesRepository {
       endDate: schedule.endDate || '',
       slots: Number(schedule.slots) || 0,
       notes: schedule.notes || '',
-      createdAt: now
+      createdAt: schedule.createdAt || now,
     };
+
+    await col.updateOne({ id }, { $set: doc }, { upsert: true });
+    return doc;
   }
 
   async save(schedule: Partial<ScheduleEntity>): Promise<ScheduleEntity> {
@@ -83,9 +62,11 @@ export class SchedulesRepository {
   }
 
   async delete(id: string): Promise<boolean> {
-    const client = await this.db();
-    const res = await client.execute('DELETE FROM schedules WHERE id = ?', [id]);
-    return res.affectedRows > 0;
+    const cleanId = assertSafeString(id, 'id');
+    if (!cleanId) return false;
+    const col = await this.col();
+    const res = await col.deleteOne({ id: cleanId });
+    return res.deletedCount > 0;
   }
 }
 

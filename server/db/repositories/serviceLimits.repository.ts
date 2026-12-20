@@ -1,29 +1,28 @@
 // ==============================================================================
 // SMART JOURNEY SERVICE LIMITS REPOSITORY
-// Pure Relational SQL implementation (MySQL / SQLite)
+// Native MongoDB Atlas implementation
 // ==============================================================================
 
-import { DatabaseClient } from '../types';
-import { getDB } from '../pool';
+import { COLLECTIONS } from '../collections';
+import { getCollection, assertSafeString } from '../database';
+import type { ServiceLimitDocument } from '../types';
 
 export class ServiceLimitsRepository {
-  private async db(): Promise<DatabaseClient> {
-    return await getDB();
+  private async col() {
+    return getCollection<ServiceLimitDocument>(COLLECTIONS.SERVICE_LIMITS);
   }
 
   async getAll(): Promise<Record<string, number>> {
-    const client = await this.db();
-    const rows = await client.query<{ service_type: string; daily_limit: number }>(
-      'SELECT service_type, daily_limit FROM service_limits'
-    );
+    const col = await this.col();
+    const docs = await col.find({}, { projection: { _id: 0, serviceType: 1, dailyLimit: 1 } }).toArray();
     const defaults: Record<string, number> = {
       tour: 8,
       airport: 6,
       taxi: 7,
-      rental: 9
+      rental: 9,
     };
-    for (const r of rows) {
-      defaults[r.service_type] = Number(r.daily_limit);
+    for (const d of docs) {
+      defaults[d.serviceType] = Number(d.dailyLimit);
     }
     return defaults;
   }
@@ -33,18 +32,26 @@ export class ServiceLimitsRepository {
   }
 
   async setLimit(serviceType: string, limit: number): Promise<void> {
-    const client = await this.db();
+    const cleanType = assertSafeString(serviceType, 'serviceType');
+    if (!cleanType) return;
+    const col = await this.col();
     const now = new Date().toISOString();
-    await client.execute('DELETE FROM service_limits WHERE service_type = ?', [serviceType]);
-    await client.execute(
-      'INSERT INTO service_limits (service_type, daily_limit, updated_at) VALUES (?, ?, ?)',
-      [serviceType, Number(limit), now]
+    await col.updateOne(
+      { serviceType: cleanType },
+      {
+        $set: {
+          serviceType: cleanType,
+          dailyLimit: Number(limit),
+          updatedAt: now,
+        },
+      },
+      { upsert: true }
     );
   }
 
   async saveLimits(limits: Record<string, any>): Promise<Record<string, number>> {
-    for (const [key, val] of Object.entries(limits)) {
-      if (typeof val === 'number' || !isNaN(Number(val))) {
+    for (const [key, val] of Object.entries(limits || {})) {
+      if (typeof val === 'number' || !Number.isNaN(Number(val))) {
         await this.setLimit(key, Number(val));
       }
     }

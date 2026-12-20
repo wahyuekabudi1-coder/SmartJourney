@@ -1,5 +1,10 @@
-import { DatabaseClient } from './types';
-import { getDB } from './pool';
+// ==============================================================================
+// SMART JOURNEY EVENT & GATHERING REPOSITORY
+// Native MongoDB Atlas implementation
+// ==============================================================================
+
+import { COLLECTIONS } from './collections';
+import { getCollection, assertSafeString } from './database';
 
 export interface GatheringItineraryDay {
   day: number;
@@ -19,21 +24,21 @@ export interface GatheringEstimatedPrices {
 export interface GatheringPackage {
   id: string;
   title: string;
-  name?: string; // alias for title
+  name?: string;
   slug: string;
   destination: string;
   duration: string;
   days?: number;
   nights?: number;
   image: string;
-  featuredImage?: string; // alias for image
+  featuredImage?: string;
   gallery: string[];
   description: string;
   itinerary: GatheringItineraryDay[];
   included: string[];
-  includes?: string[]; // alias for included
+  includes?: string[];
   excluded: string[];
-  excludes?: string[]; // alias for excluded
+  excludes?: string[];
   facilities: string[];
   notes: string;
   faq?: Array<{ question: string; answer: string }>;
@@ -56,13 +61,13 @@ export interface GatheringRequest {
   packageName: string;
   duration?: string;
   customerName: string;
-  picName?: string; // alias
+  picName?: string;
   companyName: string;
-  company?: string; // alias
+  company?: string;
   whatsapp: string;
   email: string;
   estimatedParticipants: string;
-  participants?: string; // alias
+  participants?: string;
   requestedDate: string;
   notes?: string;
   status: 'REQUESTED' | 'REVIEWING' | 'PROPOSAL_SENT' | 'REVISION_REQUESTED' | 'APPROVED' | 'REJECTED';
@@ -163,17 +168,208 @@ export interface GatheringQuotation {
   versions?: GatheringQuotationVersion[];
 }
 
+function safeParseJson(val: any, fallback: any): any {
+  if (!val) return fallback;
+  if (typeof val === 'object') return val;
+  try {
+    return JSON.parse(val);
+  } catch {
+    return fallback;
+  }
+}
+
+function mapPackageFromDoc(doc: any): GatheringPackage {
+  const isPublished = Boolean(doc.isPublished);
+  const isArchived = Boolean(doc.isArchived);
+  const title = String(doc.title || doc.name || 'Untitled Gathering Package');
+  const image = String(doc.image || doc.featuredImage || '/bromo.png');
+  const included = safeParseJson(doc.included ?? doc.includes, []);
+  const excluded = safeParseJson(doc.excluded ?? doc.excludes, []);
+  const p60 = Number(doc.price60Pax || 0);
+  const p70 = Number(doc.price70Pax || 0);
+  const p80 = Number(doc.price80Pax || 0);
+  const p90 = Number(doc.price90Pax || 0);
+  const p90Plus = String(doc.price90PlusText || 'Hubungi Admin');
+  const rawItinerary = safeParseJson(doc.itinerary, []);
+  const itinerary: GatheringItineraryDay[] = rawItinerary.map((it: any) => ({
+    day: Number(it.day || 1),
+    title: String(it.title || ''),
+    desc: it.desc || (Array.isArray(it.activities) ? it.activities.join('\n') : ''),
+    activities: Array.isArray(it.activities) ? it.activities : it.desc ? [it.desc] : [],
+  }));
+
+  const durationStr = String(doc.duration || '2 Days 1 Night');
+  let days = 2;
+  let nights = 1;
+  const dMatch = durationStr.match(/(\d+)\s*(?:Day|Hari|D)/i);
+  if (dMatch) days = parseInt(dMatch[1], 10);
+  const nMatch = durationStr.match(/(\d+)\s*(?:Night|Malam|N)/i);
+  if (nMatch) nights = parseInt(nMatch[1], 10);
+
+  return {
+    id: String(doc.id),
+    title,
+    name: title,
+    slug: String(doc.slug),
+    destination: String(doc.destination || ''),
+    duration: durationStr,
+    days,
+    nights,
+    image,
+    featuredImage: image,
+    gallery: safeParseJson(doc.gallery, []),
+    description: String(doc.description || ''),
+    itinerary,
+    included,
+    includes: included,
+    excluded,
+    excludes: excluded,
+    facilities: safeParseJson(doc.facilities, []),
+    notes: String(doc.notes || ''),
+    faq: safeParseJson(doc.faq, []),
+    price60Pax: p60,
+    price70Pax: p70,
+    price80Pax: p80,
+    price90Pax: p90,
+    price90PlusText: p90Plus,
+    estimatedPrices: {
+      pax60: p60,
+      pax70: p70,
+      pax80: p80,
+      pax90: p90,
+      pax90PlusNote: p90Plus,
+    },
+    isPublished,
+    isArchived,
+    status: isArchived ? 'archived' : isPublished ? 'published' : 'draft',
+    createdAt: String(doc.createdAt || ''),
+    updatedAt: String(doc.updatedAt || ''),
+  };
+}
+
+function mapRequestFromDoc(doc: any): GatheringRequest {
+  const customerName = String(doc.customerName || doc.picName || 'PIC');
+  const companyName = String(doc.companyName || doc.company || '-');
+  const participants = String(doc.estimatedParticipants || doc.participants || '60');
+
+  return {
+    id: String(doc.id),
+    packageId: String(doc.packageId || ''),
+    packageName: String(doc.packageName || ''),
+    duration: doc.duration ? String(doc.duration) : undefined,
+    customerName,
+    picName: customerName,
+    companyName,
+    company: companyName,
+    whatsapp: String(doc.whatsapp || ''),
+    email: String(doc.email || ''),
+    estimatedParticipants: participants,
+    participants,
+    requestedDate: String(doc.requestedDate || ''),
+    notes: doc.notes ? String(doc.notes) : undefined,
+    status: doc.status as GatheringRequest['status'],
+    secureToken: String(doc.secureToken || ''),
+    createdAt: String(doc.createdAt || ''),
+    updatedAt: String(doc.updatedAt || ''),
+  };
+}
+
+function mapQuotationFromDoc(doc: any): GatheringQuotation {
+  const customerName = String(doc.customerName || doc.picName || 'PIC');
+  const companyName = String(doc.companyName || doc.company || '-');
+  const count = Number(doc.participantCount || 60);
+  const grandTotal = Number(doc.grandTotal || 0);
+
+  return {
+    id: String(doc.id),
+    quotationNumber: String(doc.quotationNumber || ''),
+    requestId: String(doc.requestId || ''),
+    packageId: String(doc.packageId || ''),
+    packageName: doc.packageName ? String(doc.packageName) : undefined,
+    customerName,
+    picName: customerName,
+    companyName,
+    company: companyName,
+    whatsapp: String(doc.whatsapp || ''),
+    email: String(doc.email || ''),
+    eventDate: String(doc.eventDate || ''),
+    participantCount: count,
+    participants: `${count} Pax`,
+    validUntil: String(doc.validUntil || ''),
+    currentVersion: Number(doc.currentVersion || 1),
+    status: doc.status as GatheringQuotation['status'],
+    subtotal: Number(doc.subtotal || 0),
+    discount: Number(doc.discount || 0),
+    additionalCost: Number(doc.additionalCost || 0),
+    grandTotal,
+    pricePerPaxIDR: count > 0 ? Math.round(grandTotal / count) : 0,
+    totalPriceIDR: grandTotal,
+    currency: String(doc.currency || 'IDR'),
+    bookingId: doc.bookingId ? String(doc.bookingId) : undefined,
+    packageSnapshot: safeParseJson(doc.packageSnapshot, null),
+    secureToken: doc.secureToken ? String(doc.secureToken) : undefined,
+    terms: safeParseJson(doc.terms, []),
+    notes: doc.notes ? String(doc.notes) : '',
+    createdAt: String(doc.createdAt || ''),
+    updatedAt: String(doc.updatedAt || ''),
+  };
+}
+
+function mapVersionFromDoc(doc: any): GatheringQuotationVersion {
+  const rawItinerary = safeParseJson(doc.itinerary, []);
+  const itinerary: GatheringItineraryDay[] = rawItinerary.map((it: any) => ({
+    day: Number(it.day || 1),
+    title: String(it.title || ''),
+    desc: it.desc || (Array.isArray(it.activities) ? it.activities.join('\n') : ''),
+    activities: Array.isArray(it.activities) ? it.activities : it.desc ? [it.desc] : [],
+  }));
+  const included = safeParseJson(doc.included ?? doc.includes, []);
+  const excluded = safeParseJson(doc.excluded ?? doc.excludes, []);
+  const grandTotal = Number(doc.grandTotal || 0);
+
+  return {
+    id: String(doc.id),
+    quotationId: String(doc.quotationId),
+    versionNumber: Number(doc.versionNumber),
+    itinerary,
+    included,
+    includes: included,
+    excluded,
+    excludes: excluded,
+    notes: String(doc.notes || ''),
+    lineItems: safeParseJson(doc.lineItems, []),
+    subtotal: Number(doc.subtotal || 0),
+    discount: Number(doc.discount || 0),
+    additionalCost: Number(doc.additionalCost || 0),
+    grandTotal,
+    pricePerPaxIDR: grandTotal,
+    packageSnapshot: safeParseJson(doc.packageSnapshot, null),
+    revisionNotes: doc.revisionNotes ? String(doc.revisionNotes) : undefined,
+    createdBy: String(doc.createdBy || 'admin'),
+    createdAt: String(doc.createdAt || ''),
+  };
+}
+
 export class GatheringRepository {
-  private async db(): Promise<DatabaseClient> {
-    return await getDB();
+  private async packagesCol() {
+    return getCollection<GatheringPackage>(COLLECTIONS.EVENT_GATHERING_PACKAGES);
+  }
+  private async requestsCol() {
+    return getCollection<GatheringRequest>(COLLECTIONS.EVENT_GATHERING_REQUESTS);
+  }
+  private async quotationsCol() {
+    return getCollection<GatheringQuotation>(COLLECTIONS.EVENT_GATHERING_QUOTATIONS);
+  }
+  private async versionsCol() {
+    return getCollection<GatheringQuotationVersion>(COLLECTIONS.EVENT_GATHERING_QUOTATION_VERSIONS);
   }
 
   async seedDefaultPackages(): Promise<void> {
-    const db = await this.db();
-    const rows = await db.query<any>('SELECT COUNT(*) as count FROM event_gathering_packages');
-    const count = rows[0]?.count || 0;
-    if (Number(count) > 0) return;
+    const col = await this.packagesCol();
+    const count = await col.countDocuments({});
+    if (count > 0) return;
 
+    const now = new Date().toISOString();
     const defaultPackages: GatheringPackage[] = [
       {
         id: 'pkg-bromo-gathering-2d1n',
@@ -190,7 +386,7 @@ export class GatheringRepository {
           'https://images.unsplash.com/photo-1588668214407-6ea9a6d8c272?auto=format&fit=crop&w=1000&q=80',
           'https://images.unsplash.com/photo-1506744038136-46273834b3fb?auto=format&fit=crop&w=1000&q=80',
           'https://images.unsplash.com/photo-1519741497674-611481863552?auto=format&fit=crop&w=1000&q=80',
-          '/bromo.png'
+          '/bromo.png',
         ],
         description: 'Paket eksklusif corporate gathering dan outbound di kawasan Bromo. Dirancang khusus untuk perusahaan, instansi, BUMN, dan komunitas besar yang mengutamakan kenyamanan, kekompakan tim, dan panorama sunrise spektakuler kaldera Bromo dengan armada 4x4 Jeep Hardtop.',
         itinerary: [
@@ -203,8 +399,8 @@ export class GatheringRepository {
               '11.30 - Tiba di Kawasan Bromo, Welcome Drink & Makan Siang Prasmanan Khas Tengger.',
               '13.30 - Program Fun Games & Teambuilding Outbound bersama Fasilitator Profesional.',
               '16.30 - Check-in Hotel / Resort Bromo & Waktu santai pribadi.',
-              '19.00 - Gala Dinner Perusahaan, Hiburan Musik Akustik & Api Unggun Hangat.'
-            ]
+              '19.00 - Gala Dinner Perusahaan, Hiburan Musik Akustik & Api Unggun Hangat.',
+            ],
           },
           {
             day: 2,
@@ -216,9 +412,9 @@ export class GatheringRepository {
               '06.30 - Eksplorasi Kawah Aktif Bromo, Pura Luhur Poten, & Pasir Berbisik.',
               '08.30 - Photo Session Rombongan di Bukit Teletubbies & Savana Hijau.',
               '10.00 - Kembali ke hotel, Mandi & Sarapan pagi prasmanan.',
-              '12.00 - Check-out & Perjalanan kembali ke Surabaya/Malang dengan singgah di pusat oleh-oleh khas.'
-            ]
-          }
+              '12.00 - Check-out & Perjalanan kembali ke Surabaya/Malang dengan singgah di pusat oleh-oleh khas.',
+            ],
+          },
         ],
         included: [
           'Transportasi Bus Pariwisata Executive AC PP dari Surabaya / Malang',
@@ -229,13 +425,13 @@ export class GatheringRepository {
           'Tiket masuk seluruh kawasan TNBTS Bromo & asuransi rombongan',
           'Dokumentasi foto & video cinematic drone profesional',
           'Spanduk / Banner Gathering Perusahaan custom nama & logo',
-          'Air mineral flow selama acara & P3K standar korporat'
+          'Air mineral flow selama acara & P3K standar korporat',
         ],
         excluded: [
           'Tiket pesawat / kereta api menuju meeting point',
           'Pengeluaran pribadi & room service hotel',
           'Sewa kuda di kawah Bromo (opsional)',
-          'Tipping kru & driver (sukarela)'
+          'Tipping kru & driver (sukarela)',
         ],
         facilities: [
           'Bus Pariwisata Eksekutif AC',
@@ -243,7 +439,7 @@ export class GatheringRepository {
           'Hotel Resort & Hall Ballroom Pertemuan',
           'Sound System & Stage Gala Dinner Outdoor/Indoor',
           'Tim Dokumentasi Drone & Kamera Profesional',
-          'Dedicated Event Manager & On-ground Crew'
+          'Dedicated Event Manager & On-ground Crew',
         ],
         notes: 'Dapat dikustomisasi dengan sesi workshop internal, pembagian doorprize perusahaan, atau penyesuaian tema kaos rombongan.',
         price60Pax: 1450000,
@@ -253,8 +449,8 @@ export class GatheringRepository {
         price90PlusText: 'Hubungi Admin',
         isPublished: true,
         isArchived: false,
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString()
+        createdAt: now,
+        updatedAt: now,
       },
       {
         id: 'pkg-ijen-banyuwangi-retreat-3d2n',
@@ -270,7 +466,7 @@ export class GatheringRepository {
         gallery: [
           'https://images.unsplash.com/photo-1544644181-1484b3fdfc62?auto=format&fit=crop&w=1000&q=80',
           'https://images.unsplash.com/photo-1518548419970-58e3b4079ab2?auto=format&fit=crop&w=1000&q=80',
-          '/kawah-ijen.png'
+          '/kawah-ijen.png',
         ],
         description: 'Program corporate retreat premium yang memadukan keajaiban alam api biru Kawah Ijen, eksotisme savana Taman Nasional Baluran ("Little Africa in Java"), dan gala dinner tepi pantai Selat Bali untuk merekatkan soliditas manajemen.',
         itinerary: [
@@ -283,8 +479,8 @@ export class GatheringRepository {
               '11.30 - Welcoming Seafood Lunch di Pesisir Pantai Banyuwangi.',
               '13.30 - Safari petualangan di Savana Bekol Taman Nasional Baluran & Pantai Bama.',
               '17.00 - Check-in Resort Pantai Bintang 4 & Sunset Cocktail.',
-              '19.30 - Dinner keakraban & briefing pendakian Ijen.'
-            ]
+              '19.30 - Dinner keakraban & briefing pendakian Ijen.',
+            ],
           },
           {
             day: 2,
@@ -296,8 +492,8 @@ export class GatheringRepository {
               '04.00 - Menyaksikan fenomena spektakuler Blue Fire & Golden Sunrise Kawah Ijen.',
               '07.30 - Kembali ke Paltuding & Sarapan pagi hangat.',
               '10.30 - Kembali ke hotel, Istirahat & Spa Relaksasi.',
-              '19.00 - Corporate Awarding Night & Gala Dinner Seafood Tepi Pantai.'
-            ]
+              '19.00 - Corporate Awarding Night & Gala Dinner Seafood Tepi Pantai.',
+            ],
           },
           {
             day: 3,
@@ -307,9 +503,9 @@ export class GatheringRepository {
               '08.00 - Sarapan santai di tepi pantai & waktu bebas.',
               '10.30 - Check-out hotel & kunjungan ke Desa Adat Osing Kemiren.',
               '12.00 - Makan Siang Pecel Pitik khas suku Osing.',
-              '14.00 - Belanja oleh-oleh khas Banyuwangi & Transfer kembali ke Bandara Banyuwangi / Stasiun.'
-            ]
-          }
+              '14.00 - Belanja oleh-oleh khas Banyuwangi & Transfer kembali ke Bandara Banyuwangi / Stasiun.',
+            ],
+          },
         ],
         included: [
           'Transportasi Bus Pariwisata AC Executive & Driver berlisensi',
@@ -319,19 +515,19 @@ export class GatheringRepository {
           'Masker gas respiratori & headlamp senter kepala per peserta',
           'Pemandu lokal berlisensi (1 guide per 15 pax) & tim logistik medis',
           'Dokumentasi lengkap foto & video liputan drone',
-          'Asuransi perjalanan wisata rombongan'
+          'Asuransi perjalanan wisata rombongan',
         ],
         excluded: [
           'Tiket pesawat PP ke Banyuwangi',
           'Troli gerobak dorong Ijen (opsional untuk peserta tertentu)',
-          'Keperluan pribadi di luar paket'
+          'Keperluan pribadi di luar paket',
         ],
         facilities: [
           'Hotel Resort Bintang 4 Tepi Pantai',
           'Transportasi Bus Eksekutif AC',
           'Alat Safety & Respirator Ijen Lengkap',
           'Ballroom & Audio Visual Awarding Night',
-          'Pemandu Medis & Tour Leader Dedicated'
+          'Pemandu Medis & Tour Leader Dedicated',
         ],
         notes: 'Aktivitas fisik moderat. Bagi pimpinan yang menghendaki tanpa jalan kaki, tersedia fasilitas taksi troli dorong lokal di lokasi.',
         price60Pax: 2250000,
@@ -341,8 +537,8 @@ export class GatheringRepository {
         price90PlusText: 'Hubungi Admin',
         isPublished: true,
         isArchived: false,
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString()
+        createdAt: now,
+        updatedAt: now,
       },
       {
         id: 'pkg-batu-malang-leadership-2d1n',
@@ -358,7 +554,7 @@ export class GatheringRepository {
         gallery: [
           'https://images.unsplash.com/photo-1506744038136-46273834b3fb?auto=format&fit=crop&w=1000&q=80',
           'https://images.unsplash.com/photo-1511632765486-a01980e01a18?auto=format&fit=crop&w=1000&q=80',
-          '/tumpak-sewu.png'
+          '/tumpak-sewu.png',
         ],
         description: 'Paket gathering berhawa sejuk di dataran tinggi Kota Batu Malang. Mengkombinasikan aktivitas team building interaktif di lapangan hijau luas, petik apel organik, kunjungan destinasi ikonik, dan gala dinner berlatar pemandangan lampu kota Malang.',
         itinerary: [
@@ -371,8 +567,8 @@ export class GatheringRepository {
               '11.00 - Tiba di Kota Batu & Makan Siang Khas Jawa Timur.',
               '13.00 - Program Experiential Team Building Outbound di lapangan resort.',
               '16.00 - Check-in Hotel Resort Bintang 4 di kaki Gunung Panderman.',
-              '19.00 - Gala Dinner Indoor/Outdoor Ballroom dengan Live Acoustic & Doorprize.'
-            ]
+              '19.00 - Gala Dinner Indoor/Outdoor Ballroom dengan Live Acoustic & Doorprize.',
+            ],
           },
           {
             day: 2,
@@ -383,9 +579,9 @@ export class GatheringRepository {
               '09.00 - Kunjungan wisata petik apel organik segar langsung dari pohon.',
               '11.00 - Menjelajah Museum Angkut / Destinasi tematik Batu.',
               '13.00 - Farewell Lunch & Berbelanja oleh-oleh khas Malang Batu.',
-              '15.30 - Pengantaran kembali ke Stasiun Malang / Bandara Juanda Surabaya.'
-            ]
-          }
+              '15.30 - Pengantaran kembali ke Stasiun Malang / Bandara Juanda Surabaya.',
+            ],
+          },
         ],
         included: [
           'Bus pariwisata eksekutif AC, audio sistem & reclining seats',
@@ -395,17 +591,17 @@ export class GatheringRepository {
           'Sound system, panggung & MC profesional untuk gala dinner',
           'Tiket masuk kebun apel & objek wisata pilihan',
           'Dokumentasi foto & video cinematic drone',
-          'Spanduk rombongan, P3K & air mineral flow'
+          'Spanduk rombongan, P3K & air mineral flow',
         ],
         excluded: [
           'Transportasi luar kota ke titik kumpul',
-          'Pengeluaran pribadi di luar program yang disepakati'
+          'Pengeluaran pribadi di luar program yang disepakati',
         ],
         facilities: [
           'Resort Pegunungan Hawa Sejuk',
           'Lapangan Outbound Luas Berumput',
           'Ballroom Indoor & Outdoor Panoramic Terrace',
-          'Bus Pariwisata Terawat & Crew Ramah'
+          'Bus Pariwisata Terawat & Crew Ramah',
         ],
         notes: 'Sangat cocok untuk rombongan keluarga besar karyawan dengan rentang usia beragam karena ritme aktivitasnya ringan dan santai.',
         price60Pax: 1280000,
@@ -415,27 +611,13 @@ export class GatheringRepository {
         price90PlusText: 'Hubungi Admin',
         isPublished: true,
         isArchived: false,
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString()
-      }
+        createdAt: now,
+        updatedAt: now,
+      },
     ];
 
     for (const p of defaultPackages) {
-      await db.execute(
-        `INSERT INTO event_gathering_packages (
-          id, title, slug, destination, duration, image, gallery, description,
-          itinerary, included, excluded, facilities, notes, price_60_pax, price_70_pax,
-          price_80_pax, price_90_pax, price_90_plus_text, is_published, is_archived,
-          created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          p.id, p.title, p.slug, p.destination, p.duration, p.image, JSON.stringify(p.gallery), p.description,
-          JSON.stringify(p.itinerary), JSON.stringify(p.included), JSON.stringify(p.excluded),
-          JSON.stringify(p.facilities), p.notes, p.price60Pax, p.price70Pax, p.price80Pax,
-          p.price90Pax, p.price90PlusText, p.isPublished ? 1 : 0, p.isArchived ? 1 : 0,
-          p.createdAt, p.updatedAt
-        ]
-      );
+      await col.updateOne({ id: p.id }, { $setOnInsert: p }, { upsert: true });
     }
     console.log('[GatheringRepo] ✅ Seeded 3 default event gathering packages');
   }
@@ -444,238 +626,226 @@ export class GatheringRepository {
   // PACKAGES
   // -------------------------------------------------------------
   async getPackages(includeUnpublished = false): Promise<GatheringPackage[]> {
-    const db = await this.db();
-    let sql = 'SELECT * FROM event_gathering_packages WHERE is_archived = 0';
-    if (!includeUnpublished) {
-      sql += ' AND is_published = 1';
-    }
-    sql += ' ORDER BY created_at DESC';
-    const rows = await db.query<any>(sql);
-    return rows.map(mapPackageFromDb);
+    const col = await this.packagesCol();
+    const filter: Record<string, any> = { isArchived: { $ne: true } };
+    if (!includeUnpublished) filter.isPublished = true;
+    const docs = await col.find(filter, { projection: { _id: 0 } }).sort({ createdAt: -1 }).toArray();
+    return docs.map(mapPackageFromDoc);
   }
 
   async getPackageById(idOrSlug: string): Promise<GatheringPackage | null> {
-    const db = await this.db();
-    const rows = await db.query<any>(
-      'SELECT * FROM event_gathering_packages WHERE (id = ? OR slug = ?) AND is_archived = 0 LIMIT 1',
-      [idOrSlug, idOrSlug]
+    const cleanVal = assertSafeString(idOrSlug, 'packageId');
+    if (!cleanVal) return null;
+    const col = await this.packagesCol();
+    const doc = await col.findOne(
+      { $or: [{ id: cleanVal }, { slug: cleanVal }], isArchived: { $ne: true } },
+      { projection: { _id: 0 } }
     );
-    if (!rows.length) return null;
-    return mapPackageFromDb(rows[0]);
+    return doc ? mapPackageFromDoc(doc) : null;
   }
 
   async createPackage(pkg: Partial<GatheringPackage>): Promise<GatheringPackage> {
-    const db = await this.db();
-    const id = pkg.id || `pkg-eg-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const col = await this.packagesCol();
+    const id =
+      assertSafeString(pkg.id, 'id') ||
+      `pkg-eg-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     const title = pkg.title || pkg.name || 'Untitled Gathering Package';
-    let slug = pkg.slug || title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || id;
+    let slug =
+      pkg.slug ||
+      title
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-|-$/g, '') ||
+      id;
+
     let attempts = 0;
     while (attempts < 5) {
-      const existingSlug = await db.query('SELECT id FROM event_gathering_packages WHERE slug = ? LIMIT 1', [slug]);
-      if (existingSlug.length > 0) {
+      const exists = await col.findOne({ slug }, { projection: { _id: 0, id: 1 } });
+      if (exists) {
         slug = `${slug.replace(/-\d+$/, '')}-${Math.floor(1000 + Math.random() * 9000)}`;
         attempts++;
       } else {
         break;
       }
     }
+
     const now = new Date().toISOString();
+    const isPublished = pkg.status ? pkg.status === 'published' : pkg.isPublished !== false;
 
-    const price60 = pkg.price60Pax ?? pkg.estimatedPrices?.pax60 ?? 0;
-    const price70 = pkg.price70Pax ?? pkg.estimatedPrices?.pax70 ?? 0;
-    const price80 = pkg.price80Pax ?? pkg.estimatedPrices?.pax80 ?? 0;
-    const price90 = pkg.price90Pax ?? pkg.estimatedPrices?.pax90 ?? 0;
-    const price90Plus = pkg.price90PlusText ?? pkg.estimatedPrices?.pax90PlusNote ?? 'Hubungi Admin';
+    const doc: GatheringPackage = {
+      id,
+      title,
+      name: title,
+      slug,
+      destination: pkg.destination || 'Jawa Timur',
+      duration: pkg.duration || '2 Days 1 Night',
+      image: pkg.image || pkg.featuredImage || '/bromo.png',
+      gallery: Array.isArray(pkg.gallery) ? pkg.gallery : [],
+      description: pkg.description || '',
+      itinerary: Array.isArray(pkg.itinerary) ? pkg.itinerary : [],
+      included: Array.isArray(pkg.included || pkg.includes) ? pkg.included || pkg.includes || [] : [],
+      excluded: Array.isArray(pkg.excluded || pkg.excludes) ? pkg.excluded || pkg.excludes || [] : [],
+      facilities: Array.isArray(pkg.facilities) ? pkg.facilities : [],
+      notes:
+        typeof pkg.notes === 'string'
+          ? pkg.notes
+          : Array.isArray(pkg.notes)
+            ? (pkg.notes as any).join('\n')
+            : '',
+      faq: Array.isArray(pkg.faq) ? pkg.faq : [],
+      price60Pax: Number(pkg.price60Pax ?? pkg.estimatedPrices?.pax60 ?? 0),
+      price70Pax: Number(pkg.price70Pax ?? pkg.estimatedPrices?.pax70 ?? 0),
+      price80Pax: Number(pkg.price80Pax ?? pkg.estimatedPrices?.pax80 ?? 0),
+      price90Pax: Number(pkg.price90Pax ?? pkg.estimatedPrices?.pax90 ?? 0),
+      price90PlusText: pkg.price90PlusText ?? pkg.estimatedPrices?.pax90PlusNote ?? 'Hubungi Admin',
+      isPublished,
+      isArchived: false,
+      createdAt: now,
+      updatedAt: now,
+    };
 
-    const isPublished = pkg.status ? pkg.status === 'published' : (pkg.isPublished !== false);
-
-    await db.execute(
-      `INSERT INTO event_gathering_packages (
-        id, title, slug, destination, duration, image, gallery, description,
-        itinerary, included, excluded, facilities, notes, faq, price_60_pax, price_70_pax,
-        price_80_pax, price_90_pax, price_90_plus_text, is_published, is_archived,
-        created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        id,
-        title,
-        slug,
-        pkg.destination || 'Jawa Timur',
-        pkg.duration || '2 Days 1 Night',
-        pkg.image || pkg.featuredImage || '/bromo.png',
-        JSON.stringify(pkg.gallery || []),
-        pkg.description || '',
-        JSON.stringify(pkg.itinerary || []),
-        JSON.stringify(pkg.included || pkg.includes || []),
-        JSON.stringify(pkg.excluded || pkg.excludes || []),
-        JSON.stringify(pkg.facilities || []),
-        typeof pkg.notes === 'string' ? pkg.notes : (Array.isArray(pkg.notes) ? (pkg.notes as any).join('\n') : ''),
-        JSON.stringify(pkg.faq || []),
-        price60,
-        price70,
-        price80,
-        price90,
-        price90Plus,
-        isPublished ? 1 : 0,
-        0,
-        now,
-        now
-      ]
-    );
-
-    const created = await this.getPackageById(id);
-    return created!;
+    await col.insertOne(doc as any);
+    return (await this.getPackageById(id))!;
   }
 
   async updatePackage(id: string, pkg: Partial<GatheringPackage>): Promise<GatheringPackage | null> {
-    const db = await this.db();
-    const existing = await this.getPackageById(id);
+    const cleanId = assertSafeString(id, 'id');
+    const existing = await this.getPackageById(cleanId);
     if (!existing) return null;
 
-    const now = new Date().toISOString();
-    const title = pkg.title ?? pkg.name ?? existing.title;
-    const image = pkg.image ?? pkg.featuredImage ?? existing.image;
-    const included = pkg.included ?? pkg.includes ?? existing.included;
-    const excluded = pkg.excluded ?? pkg.excludes ?? existing.excluded;
-    const price60 = pkg.price60Pax ?? pkg.estimatedPrices?.pax60 ?? existing.price60Pax;
-    const price70 = pkg.price70Pax ?? pkg.estimatedPrices?.pax70 ?? existing.price70Pax;
-    const price80 = pkg.price80Pax ?? pkg.estimatedPrices?.pax80 ?? existing.price80Pax;
-    const price90 = pkg.price90Pax ?? pkg.estimatedPrices?.pax90 ?? existing.price90Pax;
-    const price90Plus = pkg.price90PlusText ?? pkg.estimatedPrices?.pax90PlusNote ?? existing.price90PlusText;
-
     let isPublished = existing.isPublished;
-    if (pkg.status) {
-      isPublished = pkg.status === 'published';
-    } else if (pkg.isPublished !== undefined) {
-      isPublished = pkg.isPublished;
-    }
+    if (pkg.status) isPublished = pkg.status === 'published';
+    else if (pkg.isPublished !== undefined) isPublished = pkg.isPublished;
 
-    const notesStr = typeof pkg.notes === 'string' ? pkg.notes : (Array.isArray(pkg.notes) ? (pkg.notes as any).join('\n') : existing.notes);
+    const notesStr =
+      typeof pkg.notes === 'string'
+        ? pkg.notes
+        : Array.isArray(pkg.notes)
+          ? (pkg.notes as any).join('\n')
+          : existing.notes;
 
-    await db.execute(
-      `UPDATE event_gathering_packages SET
-        title = ?, slug = ?, destination = ?, duration = ?, image = ?, gallery = ?,
-        description = ?, itinerary = ?, included = ?, excluded = ?, facilities = ?,
-        notes = ?, faq = ?, price_60_pax = ?, price_70_pax = ?, price_80_pax = ?, price_90_pax = ?,
-        price_90_plus_text = ?, is_published = ?, updated_at = ?
-      WHERE id = ?`,
-      [
-        title,
-        pkg.slug ?? existing.slug,
-        pkg.destination ?? existing.destination,
-        pkg.duration ?? existing.duration,
-        image,
-        JSON.stringify(pkg.gallery ?? existing.gallery),
-        pkg.description ?? existing.description,
-        JSON.stringify(pkg.itinerary ?? existing.itinerary),
-        JSON.stringify(included),
-        JSON.stringify(excluded),
-        JSON.stringify(pkg.facilities ?? existing.facilities),
-        notesStr,
-        JSON.stringify(pkg.faq ?? existing.faq ?? []),
-        price60,
-        price70,
-        price80,
-        price90,
-        price90Plus,
-        isPublished ? 1 : 0,
-        now,
-        id
-      ]
+    const col = await this.packagesCol();
+    await col.updateOne(
+      { id: existing.id },
+      {
+        $set: {
+          title: pkg.title ?? pkg.name ?? existing.title,
+          name: pkg.title ?? pkg.name ?? existing.title,
+          slug: pkg.slug ?? existing.slug,
+          destination: pkg.destination ?? existing.destination,
+          duration: pkg.duration ?? existing.duration,
+          image: pkg.image ?? pkg.featuredImage ?? existing.image,
+          featuredImage: pkg.image ?? pkg.featuredImage ?? existing.image,
+          gallery: pkg.gallery ?? existing.gallery,
+          description: pkg.description ?? existing.description,
+          itinerary: pkg.itinerary ?? existing.itinerary,
+          included: pkg.included ?? pkg.includes ?? existing.included,
+          excluded: pkg.excluded ?? pkg.excludes ?? existing.excluded,
+          facilities: pkg.facilities ?? existing.facilities,
+          notes: notesStr,
+          faq: pkg.faq ?? existing.faq ?? [],
+          price60Pax: Number(pkg.price60Pax ?? pkg.estimatedPrices?.pax60 ?? existing.price60Pax),
+          price70Pax: Number(pkg.price70Pax ?? pkg.estimatedPrices?.pax70 ?? existing.price70Pax),
+          price80Pax: Number(pkg.price80Pax ?? pkg.estimatedPrices?.pax80 ?? existing.price80Pax),
+          price90Pax: Number(pkg.price90Pax ?? pkg.estimatedPrices?.pax90 ?? existing.price90Pax),
+          price90PlusText:
+            pkg.price90PlusText ?? pkg.estimatedPrices?.pax90PlusNote ?? existing.price90PlusText,
+          isPublished,
+          updatedAt: new Date().toISOString(),
+        },
+      }
     );
 
-    return await this.getPackageById(id);
+    return this.getPackageById(existing.id);
   }
 
   async togglePublishPackage(id: string): Promise<boolean> {
-    const db = await this.db();
     const pkg = await this.getPackageById(id);
     if (!pkg) return false;
-    const newStatus = pkg.isPublished ? 0 : 1;
-    await db.execute('UPDATE event_gathering_packages SET is_published = ? WHERE id = ?', [newStatus, id]);
+    const col = await this.packagesCol();
+    await col.updateOne(
+      { id: pkg.id },
+      { $set: { isPublished: !pkg.isPublished, updatedAt: new Date().toISOString() } }
+    );
     return true;
   }
 
   async archivePackage(id: string): Promise<boolean> {
-    const db = await this.db();
-    await db.execute('UPDATE event_gathering_packages SET is_archived = 1 WHERE id = ?', [id]);
+    const cleanId = assertSafeString(id, 'id');
+    const col = await this.packagesCol();
+    await col.updateOne(
+      { id: cleanId },
+      { $set: { isArchived: true, updatedAt: new Date().toISOString() } }
+    );
     return true;
   }
 
   async deletePackage(id: string): Promise<boolean> {
-    const db = await this.db();
-    await db.execute('UPDATE event_gathering_packages SET is_archived = 1 WHERE id = ?', [id]);
-    return true;
+    return this.archivePackage(id);
   }
 
   // -------------------------------------------------------------
   // REQUESTS
   // -------------------------------------------------------------
   async getRequests(): Promise<GatheringRequest[]> {
-    const db = await this.db();
-    const rows = await db.query<any>('SELECT * FROM event_gathering_requests ORDER BY created_at DESC');
-    return rows.map(mapRequestFromDb);
+    const col = await this.requestsCol();
+    const docs = await col.find({}, { projection: { _id: 0 } }).sort({ createdAt: -1 }).toArray();
+    return docs.map(mapRequestFromDoc);
   }
 
   async getRequestById(id: string): Promise<GatheringRequest | null> {
-    const db = await this.db();
-    const rows = await db.query<any>('SELECT * FROM event_gathering_requests WHERE id = ? LIMIT 1', [id]);
-    if (!rows.length) return null;
-    return mapRequestFromDb(rows[0]);
+    const cleanId = assertSafeString(id, 'id');
+    if (!cleanId) return null;
+    const col = await this.requestsCol();
+    const doc = await col.findOne({ id: cleanId }, { projection: { _id: 0 } });
+    return doc ? mapRequestFromDoc(doc) : null;
   }
 
   async getRequestByToken(token: string): Promise<GatheringRequest | null> {
-    const db = await this.db();
-    const rows = await db.query<any>('SELECT * FROM event_gathering_requests WHERE secure_token = ? OR id = ? LIMIT 1', [token, token]);
-    if (!rows.length) return null;
-    return mapRequestFromDb(rows[0]);
+    const cleanToken = assertSafeString(token, 'token');
+    if (!cleanToken) return null;
+    const col = await this.requestsCol();
+    const doc = await col.findOne(
+      { $or: [{ secureToken: cleanToken }, { id: cleanToken }] },
+      { projection: { _id: 0 } }
+    );
+    return doc ? mapRequestFromDoc(doc) : null;
   }
 
   async createRequest(reqData: Partial<GatheringRequest>): Promise<GatheringRequest> {
-    const db = await this.db();
     const id = `EGR-${Date.now().toString().slice(-6)}-${Math.floor(100 + Math.random() * 900)}`;
     const secureToken = `tok_${Date.now()}_${Math.random().toString(36).slice(2, 12)}`;
     const now = new Date().toISOString();
 
-    const customerName = reqData.customerName || reqData.picName || 'PIC';
-    const companyName = reqData.companyName || reqData.company || '-';
-    const participants = reqData.estimatedParticipants || reqData.participants || '60';
+    const doc: GatheringRequest = {
+      id,
+      packageId: reqData.packageId || '',
+      packageName: reqData.packageName || 'Event & Gathering',
+      duration: reqData.duration || '2 Days 1 Night',
+      customerName: reqData.customerName || reqData.picName || 'PIC',
+      companyName: reqData.companyName || reqData.company || '-',
+      whatsapp: reqData.whatsapp || '',
+      email: reqData.email || '',
+      estimatedParticipants: reqData.estimatedParticipants || reqData.participants || '60',
+      requestedDate: reqData.requestedDate || '',
+      notes: reqData.notes || '',
+      status: 'REQUESTED',
+      secureToken,
+      createdAt: now,
+      updatedAt: now,
+    };
 
-    await db.execute(
-      `INSERT INTO event_gathering_requests (
-        id, package_id, package_name, duration, customer_name, company_name,
-        whatsapp, email, estimated_participants, requested_date, notes,
-        status, secure_token, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        id,
-        reqData.packageId || '',
-        reqData.packageName || 'Event & Gathering',
-        reqData.duration || '2 Days 1 Night',
-        customerName,
-        companyName,
-        reqData.whatsapp || '',
-        reqData.email || '',
-        participants,
-        reqData.requestedDate || '',
-        reqData.notes || '',
-        'REQUESTED',
-        secureToken,
-        now,
-        now
-      ]
-    );
-
-    const created = await this.getRequestById(id);
-    return created!;
+    const col = await this.requestsCol();
+    await col.insertOne(doc as any);
+    return (await this.getRequestById(id))!;
   }
 
   async updateRequestStatus(id: string, status: GatheringRequest['status']): Promise<boolean> {
-    const db = await this.db();
-    const now = new Date().toISOString();
-    await db.execute(
-      'UPDATE event_gathering_requests SET status = ?, updated_at = ? WHERE id = ?',
-      [status, now, id]
+    const cleanId = assertSafeString(id, 'id');
+    const col = await this.requestsCol();
+    await col.updateOne(
+      { id: cleanId },
+      { $set: { status, updatedAt: new Date().toISOString() } }
     );
     return true;
   }
@@ -684,11 +854,11 @@ export class GatheringRepository {
   // QUOTATIONS
   // -------------------------------------------------------------
   async getQuotations(): Promise<GatheringQuotation[]> {
-    const db = await this.db();
-    const rows = await db.query<any>('SELECT * FROM event_gathering_quotations ORDER BY created_at DESC');
+    const col = await this.quotationsCol();
+    const docs = await col.find({}, { projection: { _id: 0 } }).sort({ createdAt: -1 }).toArray();
     const quotations: GatheringQuotation[] = [];
-    for (const row of rows) {
-      const q = mapQuotationFromDb(row);
+    for (const d of docs) {
+      const q = mapQuotationFromDoc(d);
       q.versions = await this.getQuotationVersions(q.id);
       quotations.push(q);
     }
@@ -696,36 +866,47 @@ export class GatheringRepository {
   }
 
   async getQuotationById(idOrNumber: string): Promise<GatheringQuotation | null> {
-    const db = await this.db();
-    const rows = await db.query<any>(
-      'SELECT * FROM event_gathering_quotations WHERE id = ? OR quotation_number = ? OR request_id = ? ORDER BY created_at DESC LIMIT 1',
-      [idOrNumber, idOrNumber, idOrNumber]
-    );
-    if (!rows.length) return null;
-    const q = mapQuotationFromDb(rows[0]);
+    const cleanVal = assertSafeString(idOrNumber, 'quotationId');
+    if (!cleanVal) return null;
+    const col = await this.quotationsCol();
+    const docs = await col
+      .find(
+        { $or: [{ id: cleanVal }, { quotationNumber: cleanVal }, { requestId: cleanVal }] },
+        { projection: { _id: 0 } }
+      )
+      .sort({ createdAt: -1 })
+      .limit(1)
+      .toArray();
+    if (!docs.length) return null;
+    const q = mapQuotationFromDoc(docs[0]);
     q.versions = await this.getQuotationVersions(q.id);
     return q;
   }
 
   async getQuotationByRequestId(requestId: string): Promise<GatheringQuotation | null> {
-    const db = await this.db();
-    const rows = await db.query<any>(
-      'SELECT * FROM event_gathering_quotations WHERE request_id = ? ORDER BY created_at DESC LIMIT 1',
-      [requestId]
-    );
-    if (!rows.length) return null;
-    const q = mapQuotationFromDb(rows[0]);
+    const cleanReqId = assertSafeString(requestId, 'requestId');
+    if (!cleanReqId) return null;
+    const col = await this.quotationsCol();
+    const docs = await col
+      .find({ requestId: cleanReqId }, { projection: { _id: 0 } })
+      .sort({ createdAt: -1 })
+      .limit(1)
+      .toArray();
+    if (!docs.length) return null;
+    const q = mapQuotationFromDoc(docs[0]);
     q.versions = await this.getQuotationVersions(q.id);
     return q;
   }
 
   async getQuotationVersions(quotationId: string): Promise<GatheringQuotationVersion[]> {
-    const db = await this.db();
-    const rows = await db.query<any>(
-      'SELECT * FROM event_gathering_quotation_versions WHERE quotation_id = ? ORDER BY version_number ASC',
-      [quotationId]
-    );
-    return rows.map(mapVersionFromDb);
+    const cleanId = assertSafeString(quotationId, 'quotationId');
+    if (!cleanId) return [];
+    const col = await this.versionsCol();
+    const docs = await col
+      .find({ quotationId: cleanId }, { projection: { _id: 0 } })
+      .sort({ versionNumber: 1 })
+      .toArray();
+    return docs.map(mapVersionFromDoc);
   }
 
   async createQuotation(data: {
@@ -748,7 +929,6 @@ export class GatheringRepository {
     additionalCost?: number;
     terms?: string[];
   }): Promise<GatheringQuotation> {
-    const db = await this.db();
     const id = `EGQ-${Date.now().toString().slice(-6)}-${Math.floor(100 + Math.random() * 900)}`;
     const randomSeq = Math.floor(1000 + Math.random() * 9000);
     const quotationNumber = `QUO-EG-${new Date().getFullYear()}-${randomSeq}`;
@@ -758,29 +938,33 @@ export class GatheringRepository {
     let subtotal = 0;
     if (items.length > 0) {
       for (const item of items) {
-        subtotal += Number(item.subtotal || ((item.quantity || 1) * (item.unitPrice || 0)) || 0);
+        subtotal += Number(item.subtotal || (item.quantity || 1) * (item.unitPrice || 0) || 0);
       }
     } else {
       const pax = data.participantCount || 60;
-      const unit = (data as any).pricePerPaxIDR || ((data as any).totalPriceIDR ? Math.round((data as any).totalPriceIDR / pax) : 0);
-      const total = (data as any).totalPriceIDR || (pax * unit);
+      const unit =
+        (data as any).pricePerPaxIDR ||
+        ((data as any).totalPriceIDR ? Math.round((data as any).totalPriceIDR / pax) : 0);
+      const total = (data as any).totalPriceIDR || pax * unit;
       subtotal = total;
-      items = [{
-        id: `item-${Date.now()}-1`,
-        name: `Paket ${data.packageName || 'Corporate Gathering'} (${pax} Pax)`,
-        quantity: pax,
-        unitPrice: unit,
-        subtotal: total
-      }];
+      items = [
+        {
+          id: `item-${Date.now()}-1`,
+          name: `Paket ${data.packageName || 'Corporate Gathering'} (${pax} Pax)`,
+          quantity: pax,
+          unitPrice: unit,
+          subtotal: total,
+        },
+      ];
     }
     const discount = Number(data.discount || 0);
     const additionalCost = Number(data.additionalCost || 0);
     const grandTotal = Math.max(0, subtotal - discount + additionalCost);
 
     const linkedReq = data.requestId ? await this.getRequestById(data.requestId) : null;
-    const secureToken = linkedReq?.secureToken || `tok_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+    const secureToken =
+      linkedReq?.secureToken || `tok_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
 
-    // Fetch master package to build immutable snapshot
     const masterPkg = await this.getPackageById(data.packageId);
     const snapshot: PackageSnapshot = {
       packageId: data.packageId,
@@ -799,82 +983,69 @@ export class GatheringRepository {
         price70Pax: masterPkg?.price70Pax,
         price80Pax: masterPkg?.price80Pax,
         price90Pax: masterPkg?.price90Pax,
-        price90PlusText: masterPkg?.price90PlusText
+        price90PlusText: masterPkg?.price90PlusText,
       },
       lineItems: items,
       subtotal,
       discount,
       additionalCost,
-      grandTotal
+      grandTotal,
     };
 
-    const snapshotJson = JSON.stringify(snapshot);
+    const quotationsCol = await this.quotationsCol();
+    const versionsCol = await this.versionsCol();
 
-    await db.execute(
-      `INSERT INTO event_gathering_quotations (
-        id, quotation_number, request_id, package_id, customer_name, company_name,
-        whatsapp, email, event_date, participant_count, valid_until, current_version,
-        status, subtotal, discount, additional_cost, grand_total, currency, package_snapshot, secure_token, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        id,
-        quotationNumber,
-        data.requestId,
-        data.packageId,
-        data.customerName,
-        data.companyName || '-',
-        data.whatsapp,
-        data.email,
-        data.eventDate,
-        data.participantCount || 60,
-        data.validUntil,
-        1,
-        'PROPOSAL_SENT',
-        subtotal,
-        discount,
-        additionalCost,
-        grandTotal,
-        'IDR',
-        snapshotJson,
-        secureToken,
-        now,
-        now
-      ]
-    );
+    await quotationsCol.insertOne({
+      id,
+      quotationNumber,
+      requestId: data.requestId,
+      packageId: data.packageId,
+      packageName: snapshot.packageName,
+      customerName: data.customerName,
+      companyName: data.companyName || '-',
+      whatsapp: data.whatsapp,
+      email: data.email,
+      eventDate: data.eventDate,
+      participantCount: data.participantCount || 60,
+      validUntil: data.validUntil,
+      currentVersion: 1,
+      status: 'PROPOSAL_SENT',
+      subtotal,
+      discount,
+      additionalCost,
+      grandTotal,
+      currency: 'IDR',
+      packageSnapshot: snapshot,
+      secureToken,
+      terms: data.terms || [],
+      notes: snapshot.notes,
+      createdAt: now,
+      updatedAt: now,
+    } as any);
 
-    // Create Version 1 snapshot
-    const versionId = `EQV-${Date.now()}-1`;
-    await db.execute(
-      `INSERT INTO event_gathering_quotation_versions (
-        id, quotation_id, version_number, itinerary, included, excluded, notes,
-        line_items, subtotal, discount, additional_cost, grand_total, package_snapshot, created_by, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        versionId,
-        id,
-        1,
-        JSON.stringify(snapshot.itinerary),
-        JSON.stringify(snapshot.included),
-        JSON.stringify(snapshot.excluded),
-        snapshot.notes,
-        JSON.stringify(items),
-        subtotal,
-        discount,
-        additionalCost,
-        grandTotal,
-        snapshotJson,
-        'admin',
-        now
-      ]
-    );
+    await versionsCol.insertOne({
+      id: `EQV-${Date.now()}-1`,
+      quotationId: id,
+      versionNumber: 1,
+      itinerary: snapshot.itinerary,
+      included: snapshot.included,
+      excluded: snapshot.excluded,
+      notes: snapshot.notes,
+      lineItems: items,
+      subtotal,
+      discount,
+      additionalCost,
+      grandTotal,
+      packageSnapshot: snapshot,
+      createdBy: 'admin',
+      createdAt: now,
+    } as any);
 
-    // Update request status to PROPOSAL_SENT
     if (data.requestId) {
       await this.updateRequestStatus(data.requestId, 'PROPOSAL_SENT');
     }
 
-    const created = await this.getQuotationById(id);
-    return created!;
+    return (await this.getQuotationById(id))!;
   }
 
   async createQuotationVersion(
@@ -893,24 +1064,25 @@ export class GatheringRepository {
       validUntil?: string;
     }
   ): Promise<GatheringQuotation> {
-    const db = await this.db();
-    const existing = await this.getQuotationById(quotationId);
+    const cleanId = assertSafeString(quotationId, 'quotationId');
+    const existing = await this.getQuotationById(cleanId);
     if (!existing) throw new Error('Quotation tidak ditemukan.');
 
     const nextVersionNumber = (existing.currentVersion || 1) + 1;
     const now = new Date().toISOString();
 
     let subtotal = 0;
-    for (const item of (data.lineItems || [])) {
+    for (const item of data.lineItems || []) {
       subtotal += Number(item.subtotal || item.quantity * item.unitPrice || 0);
     }
     const discount = Number(data.discount !== undefined ? data.discount : existing.discount);
-    const additionalCost = Number(data.additionalCost !== undefined ? data.additionalCost : existing.additionalCost);
+    const additionalCost = Number(
+      data.additionalCost !== undefined ? data.additionalCost : existing.additionalCost
+    );
     const grandTotal = Math.max(0, subtotal - discount + additionalCost);
     const eventDate = data.eventDate || existing.eventDate;
     const participantCount = data.participantCount || existing.participantCount;
 
-    // Build updated version snapshot
     const prevSnapshot = existing.packageSnapshot;
     const snapshot: PackageSnapshot = {
       packageId: existing.packageId,
@@ -929,102 +1101,93 @@ export class GatheringRepository {
       subtotal,
       discount,
       additionalCost,
-      grandTotal
+      grandTotal,
     };
 
-    const snapshotJson = JSON.stringify(snapshot);
-    const versionId = `EQV-${Date.now()}-${nextVersionNumber}`;
+    const versionsCol = await this.versionsCol();
+    const quotationsCol = await this.quotationsCol();
 
-    await db.execute(
-      `INSERT INTO event_gathering_quotation_versions (
-        id, quotation_id, version_number, itinerary, included, excluded, notes,
-        line_items, subtotal, discount, additional_cost, grand_total, package_snapshot, revision_notes, created_by, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        versionId,
-        quotationId,
-        nextVersionNumber,
-        JSON.stringify(snapshot.itinerary),
-        JSON.stringify(snapshot.included),
-        JSON.stringify(snapshot.excluded),
-        snapshot.notes,
-        JSON.stringify(data.lineItems || []),
-        subtotal,
-        discount,
-        additionalCost,
-        grandTotal,
-        snapshotJson,
-        data.revisionNotes || '',
-        'admin',
-        now
-      ]
-    );
+    await versionsCol.insertOne({
+      id: `EQV-${Date.now()}-${nextVersionNumber}`,
+      quotationId: existing.id,
+      versionNumber: nextVersionNumber,
+      itinerary: snapshot.itinerary,
+      included: snapshot.included,
+      excluded: snapshot.excluded,
+      notes: snapshot.notes,
+      lineItems: data.lineItems || [],
+      subtotal,
+      discount,
+      additionalCost,
+      grandTotal,
+      packageSnapshot: snapshot,
+      revisionNotes: data.revisionNotes || '',
+      createdBy: 'admin',
+      createdAt: now,
+    } as any);
 
-    await db.execute(
-      `UPDATE event_gathering_quotations SET
-        current_version = ?, status = 'PROPOSAL_SENT', subtotal = ?, discount = ?,
-        additional_cost = ?, grand_total = ?, event_date = ?, participant_count = ?,
-        valid_until = ?, package_snapshot = ?, updated_at = ?
-      WHERE id = ?`,
-      [
-        nextVersionNumber,
-        subtotal,
-        discount,
-        additionalCost,
-        grandTotal,
-        eventDate,
-        participantCount,
-        data.validUntil || existing.validUntil,
-        snapshotJson,
-        now,
-        quotationId
-      ]
+    await quotationsCol.updateOne(
+      { id: existing.id },
+      {
+        $set: {
+          currentVersion: nextVersionNumber,
+          status: 'PROPOSAL_SENT',
+          subtotal,
+          discount,
+          additionalCost,
+          grandTotal,
+          eventDate,
+          participantCount,
+          validUntil: data.validUntil || existing.validUntil,
+          packageSnapshot: snapshot,
+          updatedAt: now,
+        },
+      }
     );
 
     if (existing.requestId) {
       await this.updateRequestStatus(existing.requestId, 'PROPOSAL_SENT');
     }
 
-    return (await this.getQuotationById(quotationId))!;
+    return (await this.getQuotationById(existing.id))!;
   }
 
   async requestRevision(quotationId: string, revisionNotes: string): Promise<boolean> {
-    const db = await this.db();
     const q = await this.getQuotationById(quotationId);
     if (!q) return false;
 
     const now = new Date().toISOString();
-    await db.execute(
-      `UPDATE event_gathering_quotations SET status = 'REVISION_REQUESTED', updated_at = ? WHERE id = ?`,
-      [now, quotationId]
+    const quotationsCol = await this.quotationsCol();
+    await quotationsCol.updateOne(
+      { id: q.id },
+      { $set: { status: 'REVISION_REQUESTED', updatedAt: now } }
     );
 
     if (q.requestId) {
       await this.updateRequestStatus(q.requestId, 'REVISION_REQUESTED');
     }
 
-    // Update latest version record with revision notes
-    const versions = await this.getQuotationVersions(quotationId);
+    const versions = await this.getQuotationVersions(q.id);
     if (versions.length > 0) {
       const latest = versions[versions.length - 1];
-      await db.execute(
-        `UPDATE event_gathering_quotation_versions SET revision_notes = ? WHERE id = ?`,
-        [revisionNotes, latest.id]
-      );
+      const versionsCol = await this.versionsCol();
+      await versionsCol.updateOne({ id: latest.id }, { $set: { revisionNotes } });
     }
 
     return true;
   }
 
   async setQuotationBookingId(quotationId: string, bookingId: string): Promise<void> {
-    const db = await this.db();
+    const cleanQId = assertSafeString(quotationId, 'quotationId');
+    const cleanBId = assertSafeString(bookingId, 'bookingId');
     const now = new Date().toISOString();
-    await db.execute(
-      `UPDATE event_gathering_quotations SET booking_id = ?, status = 'APPROVED', updated_at = ? WHERE id = ?`,
-      [bookingId, now, quotationId]
+    const quotationsCol = await this.quotationsCol();
+    await quotationsCol.updateOne(
+      { id: cleanQId },
+      { $set: { bookingId: cleanBId, status: 'APPROVED', updatedAt: now } }
     );
 
-    const q = await this.getQuotationById(quotationId);
+    const q = await this.getQuotationById(cleanQId);
     if (q?.requestId) {
       await this.updateRequestStatus(q.requestId, 'APPROVED');
     }
@@ -1033,7 +1196,7 @@ export class GatheringRepository {
 
 export const gatheringRepo = new GatheringRepository();
 
-export function createGatheringRepo(db: DatabaseClient) {
+export function createGatheringRepo(_unused?: unknown) {
   return {
     seedDefaultPackages: () => gatheringRepo.seedDefaultPackages(),
     getPackages: (includeUnpublished?: boolean) => gatheringRepo.getPackages(includeUnpublished),
@@ -1055,188 +1218,6 @@ export function createGatheringRepo(db: DatabaseClient) {
     createQuotation: (d: any) => gatheringRepo.createQuotation(d),
     createQuotationVersion: (id: string, d: any) => gatheringRepo.createQuotationVersion(id, d),
     requestRevision: (id: string, n: string) => gatheringRepo.requestRevision(id, n),
-    setQuotationBookingId: (id: string, bId: string) => gatheringRepo.setQuotationBookingId(id, bId)
+    setQuotationBookingId: (id: string, bId: string) => gatheringRepo.setQuotationBookingId(id, bId),
   };
-}
-
-function mapPackageFromDb(row: any): GatheringPackage {
-  const isPublished = Boolean(row.is_published);
-  const isArchived = Boolean(row.is_archived);
-  const title = String(row.title || 'Untitled Gathering Package');
-  const image = String(row.image || '/bromo.png');
-  const included = safeParseJson(row.included, []);
-  const excluded = safeParseJson(row.excluded, []);
-  const p60 = Number(row.price_60_pax || 0);
-  const p70 = Number(row.price_70_pax || 0);
-  const p80 = Number(row.price_80_pax || 0);
-  const p90 = Number(row.price_90_pax || 0);
-  const p90Plus = String(row.price_90_plus_text || 'Hubungi Admin');
-  const rawItinerary = safeParseJson(row.itinerary, []);
-  const itinerary: GatheringItineraryDay[] = rawItinerary.map((it: any) => ({
-    day: Number(it.day || 1),
-    title: String(it.title || ''),
-    desc: it.desc || (Array.isArray(it.activities) ? it.activities.join('\n') : ''),
-    activities: Array.isArray(it.activities) ? it.activities : (it.desc ? [it.desc] : [])
-  }));
-
-  const durationStr = String(row.duration || '2 Days 1 Night');
-  let days = 2;
-  let nights = 1;
-  const dMatch = durationStr.match(/(\d+)\s*(?:Day|Hari|D)/i);
-  if (dMatch) days = parseInt(dMatch[1]);
-  const nMatch = durationStr.match(/(\d+)\s*(?:Night|Malam|N)/i);
-  if (nMatch) nights = parseInt(nMatch[1]);
-
-  return {
-    id: String(row.id),
-    title,
-    name: title,
-    slug: String(row.slug),
-    destination: String(row.destination || ''),
-    duration: durationStr,
-    days,
-    nights,
-    image,
-    featuredImage: image,
-    gallery: safeParseJson(row.gallery, []),
-    description: String(row.description || ''),
-    itinerary,
-    included,
-    includes: included,
-    excluded,
-    excludes: excluded,
-    facilities: safeParseJson(row.facilities, []),
-    notes: String(row.notes || ''),
-    faq: safeParseJson(row.faq, []),
-    price60Pax: p60,
-    price70Pax: p70,
-    price80Pax: p80,
-    price90Pax: p90,
-    price90PlusText: p90Plus,
-    estimatedPrices: {
-      pax60: p60,
-      pax70: p70,
-      pax80: p80,
-      pax90: p90,
-      pax90PlusNote: p90Plus
-    },
-    isPublished,
-    isArchived,
-    status: isArchived ? 'archived' : (isPublished ? 'published' : 'draft'),
-    createdAt: String(row.created_at || ''),
-    updatedAt: String(row.updated_at || '')
-  };
-}
-
-function mapRequestFromDb(row: any): GatheringRequest {
-  const customerName = String(row.customer_name);
-  const companyName = String(row.company_name || '-');
-  const participants = String(row.estimated_participants || '60');
-
-  return {
-    id: String(row.id),
-    packageId: String(row.package_id),
-    packageName: String(row.package_name),
-    duration: row.duration ? String(row.duration) : undefined,
-    customerName,
-    picName: customerName,
-    companyName,
-    company: companyName,
-    whatsapp: String(row.whatsapp),
-    email: String(row.email),
-    estimatedParticipants: participants,
-    participants,
-    requestedDate: String(row.requested_date),
-    notes: row.notes ? String(row.notes) : undefined,
-    status: row.status as GatheringRequest['status'],
-    secureToken: String(row.secure_token),
-    createdAt: String(row.created_at || ''),
-    updatedAt: String(row.updated_at || '')
-  };
-}
-
-function mapQuotationFromDb(row: any): GatheringQuotation {
-  const customerName = String(row.customer_name);
-  const companyName = String(row.company_name || '-');
-  const count = Number(row.participant_count || 60);
-  const grandTotal = Number(row.grand_total || 0);
-
-  return {
-    id: String(row.id),
-    quotationNumber: String(row.quotation_number),
-    requestId: String(row.request_id),
-    packageId: String(row.package_id),
-    packageName: row.package_name ? String(row.package_name) : undefined,
-    customerName,
-    picName: customerName,
-    companyName,
-    company: companyName,
-    whatsapp: String(row.whatsapp),
-    email: String(row.email),
-    eventDate: String(row.event_date),
-    participantCount: count,
-    participants: `${count} Pax`,
-    validUntil: String(row.valid_until),
-    currentVersion: Number(row.current_version || 1),
-    status: row.status as GatheringQuotation['status'],
-    subtotal: Number(row.subtotal || 0),
-    discount: Number(row.discount || 0),
-    additionalCost: Number(row.additional_cost || 0),
-    grandTotal,
-    pricePerPaxIDR: count > 0 ? Math.round(grandTotal / count) : 0,
-    totalPriceIDR: grandTotal,
-    currency: String(row.currency || 'IDR'),
-    bookingId: row.booking_id ? String(row.booking_id) : undefined,
-    packageSnapshot: safeParseJson(row.package_snapshot, null),
-    secureToken: row.secure_token ? String(row.secure_token) : undefined,
-    terms: safeParseJson(row.terms, []),
-    notes: row.notes ? String(row.notes) : '',
-    createdAt: String(row.created_at || ''),
-    updatedAt: String(row.updated_at || '')
-  };
-}
-
-function mapVersionFromDb(row: any): GatheringQuotationVersion {
-  const rawItinerary = safeParseJson(row.itinerary, []);
-  const itinerary: GatheringItineraryDay[] = rawItinerary.map((it: any) => ({
-    day: Number(it.day || 1),
-    title: String(it.title || ''),
-    desc: it.desc || (Array.isArray(it.activities) ? it.activities.join('\n') : ''),
-    activities: Array.isArray(it.activities) ? it.activities : (it.desc ? [it.desc] : [])
-  }));
-  const included = safeParseJson(row.included, []);
-  const excluded = safeParseJson(row.excluded, []);
-  const grandTotal = Number(row.grand_total || 0);
-
-  return {
-    id: String(row.id),
-    quotationId: String(row.quotation_id),
-    versionNumber: Number(row.version_number),
-    itinerary,
-    included,
-    includes: included,
-    excluded,
-    excludes: excluded,
-    notes: String(row.notes || ''),
-    lineItems: safeParseJson(row.line_items, []),
-    subtotal: Number(row.subtotal || 0),
-    discount: Number(row.discount || 0),
-    additionalCost: Number(row.additional_cost || 0),
-    grandTotal,
-    pricePerPaxIDR: grandTotal,
-    packageSnapshot: safeParseJson(row.package_snapshot, null),
-    revisionNotes: row.revision_notes ? String(row.revision_notes) : undefined,
-    createdBy: String(row.created_by || 'admin'),
-    createdAt: String(row.created_at || '')
-  };
-}
-
-function safeParseJson(str: any, fallback: any): any {
-  if (!str) return fallback;
-  if (typeof str === 'object') return str;
-  try {
-    return JSON.parse(str);
-  } catch {
-    return fallback;
-  }
 }

@@ -1,10 +1,10 @@
 // ==============================================================================
 // SMART JOURNEY ADMIN SESSIONS REPOSITORY
-// Pure Relational SQL implementation (MySQL / SQLite)
+// Native MongoDB Atlas implementation
 // ==============================================================================
 
-import { DatabaseClient } from '../types';
-import { getDB } from '../pool';
+import { COLLECTIONS } from '../collections';
+import { getCollection, assertSafeString } from '../database';
 
 export interface AdminSessionEntity {
   token: string;
@@ -15,97 +15,90 @@ export interface AdminSessionEntity {
 }
 
 export class SessionsRepository {
-  private async db(): Promise<DatabaseClient> {
-    return await getDB();
+  private async col() {
+    return getCollection<AdminSessionEntity>(COLLECTIONS.ADMIN_SESSIONS);
   }
 
-  async createSession(token: string, emailOrHours: string | number = 'admin', role: string = 'superadmin', hoursValid: number = 72): Promise<AdminSessionEntity> {
-    const client = await this.db();
+  async createSession(
+    token: string,
+    emailOrHours: string | number = 'admin',
+    role: string = 'superadmin',
+    hoursValid: number = 72
+  ): Promise<AdminSessionEntity> {
+    const cleanToken = assertSafeString(token, 'token');
+    if (!cleanToken) throw new Error('Session token is required');
+    const col = await this.col();
     const now = new Date();
-    const effectiveHours = typeof emailOrHours === 'number' ? (emailOrHours > 1000 ? emailOrHours / (3600 * 1000) : emailOrHours) : hoursValid;
+    const effectiveHours =
+      typeof emailOrHours === 'number'
+        ? emailOrHours > 1000
+          ? emailOrHours / (3600 * 1000)
+          : emailOrHours
+        : hoursValid;
     const effectiveEmail = typeof emailOrHours === 'string' ? emailOrHours : 'admin';
     const expires = new Date(now.getTime() + effectiveHours * 60 * 60 * 1000);
 
     const session: AdminSessionEntity = {
-      token,
+      token: cleanToken,
       email: effectiveEmail,
       role,
       expiresAt: expires.toISOString(),
-      createdAt: now.toISOString()
+      createdAt: now.toISOString(),
     };
 
-    await client.execute(
-      'INSERT INTO admin_sessions (token, email, role, expires_at, created_at) VALUES (?, ?, ?, ?, ?)',
-      [session.token, session.email, session.role, session.expiresAt, session.createdAt]
-    );
-
+    await col.updateOne({ token: cleanToken }, { $set: session }, { upsert: true });
     return session;
   }
 
   async getAllActive(): Promise<AdminSessionEntity[]> {
-    const client = await this.db();
+    const col = await this.col();
     const nowIso = new Date().toISOString();
-    const rows = await client.query<{
-      token: string;
-      email: string;
-      role: string;
-      expires_at: string;
-      created_at: string;
-    }>(
-      'SELECT * FROM admin_sessions WHERE expires_at > ?',
-      [nowIso]
-    );
-    return rows.map(r => ({
+    const docs = await col
+      .find({ expiresAt: { $gt: nowIso } }, { projection: { _id: 0 } })
+      .toArray();
+    return docs.map((r) => ({
       token: r.token,
       email: r.email,
       role: r.role,
-      expiresAt: r.expires_at,
-      createdAt: r.created_at
+      expiresAt: r.expiresAt,
+      createdAt: r.createdAt,
     }));
   }
 
   async getSession(token: string): Promise<AdminSessionEntity | null> {
-    const client = await this.db();
-    const rows = await client.query<{
-      token: string;
-      email: string;
-      role: string;
-      expires_at: string;
-      created_at: string;
-    }>(
-      'SELECT * FROM admin_sessions WHERE token = ? LIMIT 1',
-      [token]
-    );
+    const cleanToken = assertSafeString(token, 'token');
+    if (!cleanToken) return null;
+    const col = await this.col();
+    const doc = await col.findOne({ token: cleanToken }, { projection: { _id: 0 } });
+    if (!doc) return null;
 
-    if (!rows || rows.length === 0) return null;
-    const r = rows[0];
-
-    // Check expiration
-    if (new Date(r.expires_at) < new Date()) {
-      await this.deleteSession(token);
+    if (new Date(doc.expiresAt) < new Date()) {
+      await this.deleteSession(cleanToken);
       return null;
     }
 
     return {
-      token: r.token,
-      email: r.email,
-      role: r.role,
-      expiresAt: r.expires_at,
-      createdAt: r.created_at
+      token: doc.token,
+      email: doc.email,
+      role: doc.role,
+      expiresAt: doc.expiresAt,
+      createdAt: doc.createdAt,
     };
   }
 
   async deleteSession(token: string): Promise<boolean> {
-    const client = await this.db();
-    const res = await client.execute('DELETE FROM admin_sessions WHERE token = ?', [token]);
-    return res.affectedRows > 0;
+    const cleanToken = assertSafeString(token, 'token');
+    if (!cleanToken) return false;
+    const col = await this.col();
+    const res = await col.deleteOne({ token: cleanToken });
+    return res.deletedCount > 0;
   }
 
   async pruneExpiredSessions(): Promise<number> {
-    const client = await this.db();
+    const col = await this.col();
     const nowIso = new Date().toISOString();
-    const res = await client.execute('DELETE FROM admin_sessions WHERE expires_at <= ?', [nowIso]);
-    return res.affectedRows || 0;
+    const res = await col.deleteMany({ expiresAt: { $lte: nowIso } });
+    return res.deletedCount || 0;
   }
 }
 

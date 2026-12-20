@@ -1,5 +1,5 @@
 import './server/env';
-import { getDatabaseEnv, getSessionSecret, isProductionRuntime, isVercelRuntime } from './server/env';
+import { getAppEnvironment, getMongoEnv, getSessionSecret, isProductionRuntime, isVercelRuntime } from './server/env';
 import express from 'express';
 import path from 'path';
 import fs from 'fs';
@@ -7,8 +7,9 @@ import crypto from 'crypto';
 import type { Trip, Batch, Booking } from './src/sharetour/types';
 import type { Tour } from './src/types';
 import { generatePrivateTourPdf } from './src/server/generatePrivateTourPdf';
-import { getDB, initSchema, validateSchema } from './server/db/pool';
-import { runMigrationIfNeeded } from './server/db/migrator';
+import { COLLECTIONS } from './server/db/collections';
+import { connectMongo, checkMongoHealth, getCollection, sanitizeMongoError } from './server/db/database';
+import { ensureMongoIndexes } from './server/db/indexes';
 import { toursRepo } from './server/db/repositories/tours.repository';
 import { shareToursRepo } from './server/db/repositories/shareTours.repository';
 import { bookingsRepo } from './server/db/repositories/bookings.repository';
@@ -90,10 +91,10 @@ const PROJECT_ROOT = resolveProjectRoot();
 
 async function logPersistenceDiagnostics(): Promise<void> {
   try {
-    const db = await getDB();
-    console.log(`[Persistence Engine] Active Database: ${db.engineName()} | Environment: ${process.env.NODE_ENV || 'development'}`);
+    const health = await checkMongoHealth();
+    console.log(`[Persistence Engine] Active Database: ${health.engineDetails} | Environment: ${health.environment}`);
   } catch (err: any) {
-    console.error(`[Persistence Engine Error] Could not connect to database:`, err.message);
+    console.error(`[Persistence Engine Error] Could not connect to MongoDB Atlas:`, sanitizeMongoError(err).message);
   }
 }
 
@@ -917,36 +918,29 @@ function generateUniquePaymentCode(bookings: any[] = []): number {
 // System Health Check Endpoint
 // -------------------------------------------------------------
 
-app.get('/api/health', async (req, res) => {
+app.get('/api/health', async (_req, res) => {
   try {
-    const db = await getDB();
-    const isProd = isProductionRuntime();
-    if (isProd && !db.isMySQL()) {
-      return res.status(500).json({
-        application: 'ok',
-        database: 'disconnected',
-        error: 'Production requires MySQL. SQLite fallback is not allowed.',
-        engine: 'invalid_engine'
-      });
-    }
-
+    const health = await checkMongoHealth();
     res.json({
       application: 'ok',
       database: 'connected',
-      engine: db.isMySQL() ? 'mysql' : 'sqlite',
-      engineDetails: db.engineName(),
+      engine: health.engine,
+      databaseName: health.databaseName,
+      engineDetails: health.engineDetails,
       runtime: isVercelRuntime() ? 'vercel-serverless' : 'node-server',
       rateLimiter: getRateLimiterBackendInfo(),
       mediaStorage: getMediaStorageStatus(),
       timestamp: new Date().toISOString(),
       uptime: Math.floor(process.uptime()),
-      environment: process.env.VERCEL_ENV || process.env.NODE_ENV || 'development'
+      environment: health.environment
     });
   } catch (err: any) {
-    res.status(500).json({
+    res.status(503).json({
       application: 'ok',
       database: 'disconnected',
-      error: err?.message || 'Database connection error'
+      engine: 'mongodb',
+      environment: getAppEnvironment(),
+      error: sanitizeMongoError(err).message || 'MongoDB Atlas connection error'
     });
   }
 });
@@ -6269,18 +6263,11 @@ const handleAdminLogin = async (req: express.Request, res: express.Response) => 
     safeSecretEquals(secretCandidate, configuredSecret)
   );
 
-  // 2. Preview/Sandbox environment ADMIN_PASSWORD override (only in non-production SQLite sandbox;
-  //    never modifies system_meta hash and never overrides production MySQL stored hash)
+  // 2. Preview/Development environment ADMIN_PASSWORD override (strictly non-production;
+  //    never modifies system_meta hash and never overrides production stored hash)
   let isPreviewEnvPasswordValid = false;
-  if (process.env.NODE_ENV !== 'production' && configuredEnvPassword.length > 0 && inputPassword.length > 0) {
-    try {
-      const activeDb = await getDB();
-      if (!activeDb.isMySQL()) {
-        isPreviewEnvPasswordValid = safeSecretEquals(inputPassword, configuredEnvPassword);
-      }
-    } catch {
-      // Ignore DB inspection errors and fall through to standard repository check
-    }
+  if (getAppEnvironment() !== 'production' && configuredEnvPassword.length > 0 && inputPassword.length > 0) {
+    isPreviewEnvPasswordValid = safeSecretEquals(inputPassword, configuredEnvPassword);
   }
 
   // 3. Authoritative Password validation via credentialsRepo (checks SQL system_meta first, env fallback)
@@ -7673,15 +7660,23 @@ app.post(['/api/artopay/webhook', '/artopay/webhook'], async (req, res) => {
     }
 
     // Atomic conditional transition prevents duplicate processing under concurrent webhook deliveries across serverless instances
-    const db = await getDB();
-    const atomicRes = await db.execute(
-      `UPDATE bookings
-       SET payment_status = 'Paid', status = ?, paid_at = ?, payment_id = ?
-       WHERE id = ? AND (payment_status IS NULL OR LOWER(payment_status) <> 'paid')`,
-      [newBookingStatus, paidAt, finalPaymentId || null, booking.id]
+    const bookingsCol = await getCollection<any>(COLLECTIONS.BOOKINGS);
+    const atomicRes = await bookingsCol.updateOne(
+      {
+        id: booking.id,
+        paymentStatus: { $not: /^paid$/i }
+      },
+      {
+        $set: {
+          paymentStatus: 'Paid',
+          status: newBookingStatus,
+          paidAt,
+          paymentId: finalPaymentId || undefined
+        }
+      }
     );
 
-    if (atomicRes.affectedRows === 0) {
+    if (atomicRes.modifiedCount === 0) {
       const refreshed = await bookingsRepo.getById(booking.id);
       console.log(`[ArtoPay Webhook IDEMPOTENT RACE GUARD] Order ${orderId || booking.id} was already transitioned to Paid concurrently.`);
       return res.status(200).json({
@@ -8034,32 +8029,26 @@ export async function ensureAppReady(): Promise<void> {
   }
 
   const initPromise = (async () => {
-    const dbConfig = getDatabaseEnv();
-    const isProd = dbConfig.isProduction;
-    const vercel = dbConfig.isVercel;
+    const mongoConfig = getMongoEnv();
+    const isProd = mongoConfig.isProduction;
+    const vercel = mongoConfig.isVercel;
 
-    console.log(`[Startup] SMART JOURNEY INITIALIZATION (env=${dbConfig.vercelEnv || process.env.NODE_ENV || 'development'}, runtime=${vercel ? 'vercel-serverless' : 'node-server'})`);
+    console.log(`[Startup] SMART JOURNEY INITIALIZATION (env=${mongoConfig.environment}, db=${mongoConfig.dbName}, runtime=${vercel ? 'vercel-serverless' : 'node-server'})`);
 
-    const db = await getDB();
-    await db.query('SELECT 1');
-    console.log(`[Startup] ✅ Verified Database Connection: ${db.engineName()}`);
+    const ctx = await connectMongo();
+    await ctx.db.command({ ping: 1 });
+    console.log(`[Startup] ✅ Verified MongoDB Atlas Connection: ${ctx.dbName} (${ctx.environment})`);
 
-    // Strict Production Guard: Mandatory MySQL 8
-    if (isProd && !db.isMySQL()) {
-      throw new Error('[Startup Fatal] Production requires MySQL as Single Source of Truth. SQLite fallback is strictly forbidden.');
-    }
+    // Ensure idempotent indexes across all 21 collections
+    await ensureMongoIndexes();
 
-    // On Vercel Production, DO NOT run automatic DDL migrations or seeders unless DB_AUTO_MIGRATE=true
-    if (vercel && isProd && !dbConfig.autoMigrate) {
-      console.log('[Startup] Vercel Production mode: skipping automatic schema DDL/seeding (DB_AUTO_MIGRATE is disabled).');
+    // On Vercel Production, DO NOT run automatic seeders unless DB_AUTO_SEED=true
+    if (vercel && isProd && process.env.DB_AUTO_SEED !== 'true') {
+      console.log('[Startup] Vercel Production mode: skipping automatic initial seeding (DB_AUTO_SEED is disabled).');
       await logPersistenceDiagnostics();
       logArtoPayStartupConfig();
       return;
     }
-
-    await initSchema(db);
-    await validateSchema(db);
-    await runMigrationIfNeeded();
 
     const articleSeedResult = await articlesRepo.seedInitialArticles(BLOG_POSTS);
     console.log(`[Startup] ✅ Articles Seed Result: ${articleSeedResult.seeded} new, ${articleSeedResult.skipped} existing (Total: ${articleSeedResult.total})`);
@@ -8076,7 +8065,7 @@ export async function ensureAppReady(): Promise<void> {
     await syncAdminSessionsFromDB();
     await logPersistenceDiagnostics();
     logArtoPayStartupConfig();
-    console.log('[Startup] ✅ Database and Core State Ready for Traffic.');
+    console.log('[Startup] ✅ MongoDB Atlas and Core State Ready for Traffic.');
   })();
 
   globalInitCache.__smartJourneyAppReadyPromise = initPromise;
