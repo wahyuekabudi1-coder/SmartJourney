@@ -63,6 +63,66 @@ async function uploadToVercelBlob(
   return payload.url;
 }
 
+export const MAX_SINGLE_UPLOAD_BYTES = 5 * 1024 * 1024; // 5 MB binary decoded limit per uploaded image
+export const MAX_GALLERY_ITEMS = 20;
+const SKIP_SHARP_REENCODE_MAX_BYTES = 1.5 * 1024 * 1024;
+
+export const ALLOWED_UPLOAD_FORMATS = new Set(['jpeg', 'jpg', 'png', 'webp', 'avif', 'gif']);
+
+export function validateImageBuffer(
+  buffer: Buffer,
+  declaredFormat: string
+): { valid: boolean; detectedFormat?: string; error?: string } {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 12) {
+    return { valid: false, error: 'File gambar kosong atau rusak.' };
+  }
+  const normalized = (declaredFormat || '').toLowerCase().trim();
+  if (normalized === 'svg' || normalized === 'svg+xml') {
+    return { valid: false, error: 'Format SVG tidak diizinkan untuk upload galeri.' };
+  }
+
+  // Magic-byte signatures
+  const isJpeg = buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
+  const isPng =
+    buffer[0] === 0x89 &&
+    buffer[1] === 0x50 &&
+    buffer[2] === 0x4e &&
+    buffer[3] === 0x47 &&
+    buffer[4] === 0x0d &&
+    buffer[5] === 0x0a &&
+    buffer[6] === 0x1a &&
+    buffer[7] === 0x0a;
+  const isGif =
+    buffer.subarray(0, 6).toString('ascii') === 'GIF87a' ||
+    buffer.subarray(0, 6).toString('ascii') === 'GIF89a';
+  const isWebp =
+    buffer.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buffer.subarray(8, 12).toString('ascii') === 'WEBP';
+  const ftyp = buffer.subarray(4, 8).toString('ascii');
+  const brand = buffer.subarray(8, 12).toString('ascii');
+  const isAvif = ftyp === 'ftyp' && (brand === 'avif' || brand === 'avis' || brand === 'mif1' || brand === 'msf1');
+
+  const detected = isJpeg
+    ? 'jpeg'
+    : isPng
+      ? 'png'
+      : isWebp
+        ? 'webp'
+        : isGif
+          ? 'gif'
+          : isAvif
+            ? 'avif'
+            : null;
+
+  if (!detected) {
+    return { valid: false, error: 'Isi file bukan gambar valid (JPG, PNG, WebP, AVIF, atau GIF).' };
+  }
+  if (!ALLOWED_UPLOAD_FORMATS.has(normalized)) {
+    return { valid: false, error: `Format gambar tidak didukung: ${normalized}.` };
+  }
+  return { valid: true, detectedFormat: detected };
+}
+
 /**
  * Validates, decodes, resizes/optimizes and persists a Base64 data URL.
  * - Uses Vercel Blob permanent object storage when BLOB_READ_WRITE_TOKEN is configured.
@@ -99,6 +159,7 @@ export async function sanitizeAndPersistImage(imageStr?: string | null, prefix: 
     let fileExt = 'webp';
 
     // Optimize image using Sharp: resize to max 1920x1920, convert to high-performance WebP
+    // Avoid redundant double-compression if the browser already produced an optimal <= 1920px <= 1.5MB WebP
     try {
       if (format === 'svg' || format === 'svg+xml') {
         finalBuffer = rawBuffer;
@@ -106,15 +167,29 @@ export async function sanitizeAndPersistImage(imageStr?: string | null, prefix: 
       } else {
         const sharpMod = await import('sharp');
         const sharpFn = (sharpMod as any).default || sharpMod;
-        finalBuffer = await sharpFn(rawBuffer)
-          .rotate() // Auto-orient based on EXIF
-          .resize(1920, 1920, {
-            fit: 'inside',
-            withoutEnlargement: true
-          })
-          .webp({ quality: 85, effort: 4 })
-          .toBuffer();
-        fileExt = 'webp';
+        const meta = await sharpFn(rawBuffer).metadata();
+        const isAlreadyOptimalWebp =
+          format === 'webp' &&
+          rawBuffer.length <= SKIP_SHARP_REENCODE_MAX_BYTES &&
+          (meta.width || 0) > 0 &&
+          (meta.height || 0) > 0 &&
+          (meta.width || 0) <= 1920 &&
+          (meta.height || 0) <= 1920;
+
+        if (isAlreadyOptimalWebp) {
+          finalBuffer = rawBuffer;
+          fileExt = 'webp';
+        } else {
+          finalBuffer = await sharpFn(rawBuffer)
+            .rotate() // Auto-orient based on EXIF
+            .resize(1920, 1920, {
+              fit: 'inside',
+              withoutEnlargement: true
+            })
+            .webp({ quality: 82, effort: 4 })
+            .toBuffer();
+          fileExt = 'webp';
+        }
       }
     } catch (sharpErr) {
       console.warn('[Media Storage Optimization Fallback] Sharp failed, using raw buffer:', sharpErr);

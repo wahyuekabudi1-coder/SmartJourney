@@ -36,6 +36,12 @@ import ErrorBoundary from '../components/ErrorBoundary';
 import Sidebar, { AdminModule } from '../components/admin/Sidebar';
 import BookingDetailModal, { UnifiedBookingDetail } from '../components/admin/BookingDetailModal';
 import { getActiveRole, checkModulePermission, getRequiredPermissionLabel } from '../utils/rbac';
+import { OptimizedGalleryManager } from '../components/OptimizedGalleryManager';
+import {
+  SERVER_MAX_PAYLOAD_BYTES,
+  estimateJsonPayloadBytes,
+  formatBytes
+} from '../utils/imageOptimizer';
 
 // Lazy-load heavy Admin module workspaces on demand so /admin login never triggers a massive burst of module requests
 const TaxiExcelManager = safeLazyImport(() => import('../components/admin/TaxiExcelManager'), 'TaxiExcelManager');
@@ -1443,65 +1449,6 @@ export default function AdminView() {
         if (isTourFormOpen) {
           const linkedSchedules = schedules.filter(s => s.tourId === tourForm.id);
 
-          const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-            const files = e.target.files;
-            if (!files) return;
-            processUploadedFiles(files);
-          };
-
-          const processUploadedFiles = (files: FileList) => {
-            if (isUploading) return;
-            setIsUploading(true);
-            setUploadProgress(0);
-            
-            const fileArray = Array.from(files);
-            let loadedCount = 0;
-            const newBase64s: string[] = [];
-
-            if (fileArray.length === 0) {
-              setIsUploading(false);
-              return;
-            }
-
-            fileArray.forEach((file) => {
-              const reader = new FileReader();
-              reader.onload = (event) => {
-                if (event.target?.result && typeof event.target.result === 'string') {
-                  newBase64s.push(event.target.result);
-                }
-                loadedCount++;
-                setUploadProgress(Math.round((loadedCount / fileArray.length) * 100));
-                
-                if (loadedCount === fileArray.length) {
-                  setIsUploading(false);
-                  const currentGallery = tourForm.gallery || [];
-                  const updatedGallery = [...currentGallery, ...newBase64s];
-                  const firstImage = tourForm.image || newBase64s[0] || '';
-                  setTourForm(prev => ({
-                    ...prev,
-                    gallery: updatedGallery,
-                    image: firstImage
-                  }));
-                  triggerToast(`Berhasil mengunggah ${newBase64s.length} foto ke galeri!`);
-                }
-              };
-              reader.onerror = () => {
-                loadedCount++;
-                if (loadedCount === fileArray.length) {
-                  setIsUploading(false);
-                }
-              };
-              reader.readAsDataURL(file);
-            });
-          };
-
-          const handleSimulatedUpload = () => {
-            const fileInput = document.getElementById('tour-gallery-file');
-            if (fileInput) {
-              fileInput.click();
-            }
-          };
-
           return (
             <div className="space-y-6 animate-fade-in text-left">
               {/* Back navigation & breadcrumb header */}
@@ -1615,6 +1562,7 @@ export default function AdminView() {
 
                   const finalTour = {
                     ...tourForm,
+                    image: (tourForm.gallery && tourForm.gallery.length > 0) ? tourForm.gallery[0] : (tourForm.image || ''),
                     status: targetStatus,
                     days: tourDays,
                     nights: tourNights,
@@ -1631,6 +1579,15 @@ export default function AdminView() {
                     whatToBring: parsedWhatToBring,
                     faq: Array.isArray(tourForm.faq) ? tourForm.faq : []
                   };
+
+                  const estimatedBytes = estimateJsonPayloadBytes(finalTour);
+                  if (estimatedBytes > SERVER_MAX_PAYLOAD_BYTES) {
+                    setIsPublishingTour(false);
+                    triggerToast(
+                      `Ukuran data paket (${formatBytes(estimatedBytes)}) melebihi batas maksimal 20 MB. Ganti atau hapus foto lama berukuran besar di tab Gallery.`
+                    );
+                    return;
+                  }
 
                   try {
                     if (editingTour) {
@@ -2147,163 +2104,23 @@ export default function AdminView() {
                         </h4>
 
                         <p className={`text-xs ${theme.textSecondary}`}>
-                          Unggah beberapa foto sekaligus untuk dijadikan galeri paket wisata. Pilih gambar untuk dijadikan cover utama, atau drag &amp; drop file dari komputer Anda.
+                          Unggah hingga 20 foto sekaligus untuk dijadikan galeri paket wisata. Semua foto otomatis dikompres ke WebP berkualitas tinggi di browser sebelum dikirim ke server.
                         </p>
 
-                        {/* Hidden native input */}
-                        <input 
-                          type="file" 
-                          id="tour-gallery-file" 
-                          multiple 
-                          accept="image/*" 
-                          className="hidden" 
-                          onChange={handleFileChange} 
-                        />
-
-                        {/* Interactive Drag & Drop Area */}
-                        <div 
-                          onClick={handleSimulatedUpload}
-                          onDragOver={(e) => { e.preventDefault(); setIsDragging(true); }}
-                          onDragLeave={() => setIsDragging(false)}
-                          onDrop={(e) => {
-                            e.preventDefault();
-                            setIsDragging(false);
-                            if (e.dataTransfer.files) {
-                              processUploadedFiles(e.dataTransfer.files);
-                            }
+                        <OptimizedGalleryManager
+                          gallery={tourForm.gallery || []}
+                          onChange={(nextGallery, nextCover) => {
+                            setTourForm((prev) => ({
+                              ...prev,
+                              gallery: nextGallery,
+                              image: nextCover
+                            }));
                           }}
-                          className={`border-2 border-dashed rounded-xl p-8 text-center cursor-pointer transition-all ${
-                            isDragging 
-                              ? 'border-amber-500 bg-amber-500/10' 
-                              : 'border-neutral-700 hover:border-amber-500 hover:bg-neutral-900/60'
-                          }`}
-                        >
-                          {isUploading ? (
-                            <div className="space-y-3">
-                              <RefreshCw className="h-8 w-8 text-amber-500 animate-spin mx-auto" />
-                              <div className="text-xs font-bold text-neutral-200">Memproses file gambar...</div>
-                              <div className="w-48 bg-neutral-800 h-2 rounded-full overflow-hidden mx-auto">
-                                <div className="bg-amber-500 h-full transition-all duration-100" style={{ width: `${uploadProgress}%` }}></div>
-                              </div>
-                              <span className="text-[10px] font-mono text-neutral-400">{uploadProgress}% Selesai</span>
-                            </div>
-                          ) : (
-                            <div className="space-y-2">
-                              <div className="h-10 w-10 bg-amber-500/10 text-amber-500 rounded-full flex items-center justify-center mx-auto">
-                                <Upload className="h-5 w-5" />
-                              </div>
-                              <div className="text-xs font-bold text-neutral-200">Drag &amp; Drop Beberapa Foto di Sini, atau <span className="text-amber-500 underline">Pilih File Kami</span></div>
-                              <p className="text-[10px] text-neutral-500">Pilih beberapa file foto langsung dari galeri lokal Anda</p>
-                            </div>
-                          )}
-                        </div>
-
-                         {/* Dynamic Gallery Grid (from uploaded file list) */}
-                        {tourForm.gallery && tourForm.gallery.length > 0 && (
-                          <div className="space-y-3">
-                            <div className="flex justify-between items-center">
-                              <span className="text-[10px] font-black text-neutral-400 uppercase tracking-wider block">Foto Galeri Terunggah ({tourForm.gallery.length}):</span>
-                              <span className="text-[9px] text-amber-500 font-bold font-mono uppercase tracking-wider">Slide 1 otomatis menjadi Thumbnail</span>
-                            </div>
-                            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                              {tourForm.gallery.map((imgUrl, idx) => {
-                                const isCover = idx === 0;
-                                return (
-                                  <div 
-                                    key={idx} 
-                                    className={`group relative aspect-[4/3] rounded-xl overflow-hidden border transition-all ${
-                                      isCover ? 'border-amber-500 ring-2 ring-amber-500/25' : 'border-neutral-800'
-                                    }`}
-                                  >
-                                    <img 
-                                      src={imgUrl} 
-                                      alt={`Gallery image ${idx + 1}`} 
-                                      className="w-full h-full object-cover" 
-                                    />
-                                    
-                                    {/* Badges / Overlay */}
-                                    <div className="absolute inset-0 bg-black/60 opacity-0 group-hover:opacity-100 flex flex-col justify-between p-2 transition-opacity">
-                                      <div className="flex justify-between items-center">
-                                        <div className="flex gap-1">
-                                          {/* Move Left */}
-                                          <button
-                                            type="button"
-                                            disabled={idx === 0}
-                                            onClick={() => {
-                                              if (idx === 0) return;
-                                              const newGallery = [...tourForm.gallery];
-                                              const temp = newGallery[idx];
-                                              newGallery[idx] = newGallery[idx - 1];
-                                              newGallery[idx - 1] = temp;
-                                              setTourForm({
-                                                ...tourForm,
-                                                gallery: newGallery,
-                                                image: newGallery[0] || ''
-                                              });
-                                              triggerToast('Posisi gambar digeser ke kiri');
-                                            }}
-                                            className={`p-1 rounded ${isDark ? 'bg-neutral-800 text-neutral-300 hover:text-white hover:bg-neutral-700' : 'bg-white/90 text-slate-700 hover:text-slate-900 hover:bg-white shadow-xs'} transition-colors cursor-pointer ${
-                                              idx === 0 ? 'opacity-30 cursor-not-allowed' : ''
-                                            }`}
-                                            title="Geser Kiri (Jadikan Thumbnail)"
-                                          >
-                                            <ChevronLeft className="h-3 w-3" />
-                                          </button>
-
-                                          {/* Move Right */}
-                                          <button
-                                            type="button"
-                                            disabled={idx === tourForm.gallery.length - 1}
-                                            onClick={() => {
-                                              if (idx === tourForm.gallery.length - 1) return;
-                                              const newGallery = [...tourForm.gallery];
-                                              const temp = newGallery[idx];
-                                              newGallery[idx] = newGallery[idx + 1];
-                                              newGallery[idx + 1] = temp;
-                                              setTourForm({
-                                                ...tourForm,
-                                                gallery: newGallery,
-                                                image: newGallery[0] || ''
-                                              });
-                                              triggerToast('Posisi gambar digeser ke kanan');
-                                            }}
-                                            className={`p-1 rounded ${isDark ? 'bg-neutral-800 text-neutral-300 hover:text-white hover:bg-neutral-700' : 'bg-white/90 text-slate-700 hover:text-slate-900 hover:bg-white shadow-xs'} transition-colors cursor-pointer ${
-                                              idx === tourForm.gallery.length - 1 ? 'opacity-30 cursor-not-allowed' : ''
-                                            }`}
-                                            title="Geser Kanan"
-                                          >
-                                            <ChevronRight className="h-3 w-3" />
-                                          </button>
-                                        </div>
-
-                                        <button
-                                          type="button"
-                                          onClick={() => {
-                                            const updated = tourForm.gallery.filter((_, i) => i !== idx);
-                                            const newCover = updated[0] || '';
-                                            setTourForm({ ...tourForm, gallery: updated, image: newCover });
-                                            triggerToast('Foto dihapus dari galeri');
-                                          }}
-                                          className="p-1 rounded bg-red-500/80 hover:bg-red-500 text-white cursor-pointer"
-                                          title="Hapus Foto"
-                                        >
-                                          <Trash2 className="h-3 w-3" />
-                                        </button>
-                                      </div>
-                                      <span className="text-[8px] text-neutral-400 font-mono">Slide #{idx + 1}</span>
-                                    </div>
-
-                                    {isCover && (
-                                      <div className="absolute top-1.5 left-1.5 bg-amber-500 text-neutral-950 font-black font-mono text-[7px] uppercase tracking-widest px-1.5 py-0.5 rounded shadow">
-                                        Thumbnail (Cover)
-                                      </div>
-                                    )}
-                                  </div>
-                                );
-                              })}
-                            </div>
-                          </div>
-                        )}
+                          uploadPrefix="tour-gallery"
+                          inputId="tour-gallery-file"
+                          isDark={isDark}
+                          onNotify={triggerToast}
+                        />
 
                         {/* Presets Quick Picker */}
                         <div className="space-y-2.5">

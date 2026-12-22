@@ -24,6 +24,12 @@ import {
 import type { Tour } from '../../types';
 import type { Trip as ShareTourTrip } from '../../sharetour/types';
 import {
+  optimizeImageFile,
+  uploadOptimizedImageToServer,
+  validateImageFile,
+  formatBytes
+} from '../../utils/imageOptimizer';
+import {
   type ServicePricingConfig,
   type CostComponent,
   type CostUnitType,
@@ -310,21 +316,25 @@ export default function ServiceWizard({
   const startingWni = useMemo(() => calculateServicePricing(pricingConfig, 1, 'WNI', 1.0), [pricingConfig]);
   const startingWna = useMemo(() => calculateServicePricing(pricingConfig, 1, 'WNA', 1.0), [pricingConfig]);
 
-  // Image file reader helper
-  const handleFileUpload = (file: File, onLoaded: (dataUrl: string) => void) => {
-    if (!file.type.startsWith('image/')) {
-      triggerToast('Format file harus berupa gambar (JPG, PNG, WEBP).');
+  // Image optimizer & uploader helper (EXIF-safe WebP <= 1920px -> permanent URL)
+  const handleFileUpload = async (file: File, onLoaded: (urlOrDataUrl: string) => void) => {
+    const validation = validateImageFile(file);
+    if (!validation.valid) {
+      triggerToast(validation.error || 'Format file harus berupa gambar (JPG, PNG, WEBP, AVIF, GIF).');
       return;
     }
-    if (file.size > 5 * 1024 * 1024) {
-      triggerToast('Ukuran gambar maksimal 5 MB.');
-      return;
+    try {
+      const optimized = await optimizeImageFile(file);
+      try {
+        const uploaded = await uploadOptimizedImageToServer(optimized, 'tour-gallery');
+        onLoaded(uploaded.url);
+        triggerToast(`Foto dioptimalkan (${formatBytes(optimized.originalBytes)} → ${formatBytes(optimized.optimizedBytes)}) & diunggah.`);
+      } catch (uploadErr: any) {
+        triggerToast(uploadErr?.message || 'Gagal mengunggah foto ke penyimpanan server.');
+      }
+    } catch (err: any) {
+      triggerToast(err?.message || 'Gagal memproses file gambar.');
     }
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') onLoaded(reader.result);
-    };
-    reader.readAsDataURL(file);
   };
 
   // Cost Component helpers

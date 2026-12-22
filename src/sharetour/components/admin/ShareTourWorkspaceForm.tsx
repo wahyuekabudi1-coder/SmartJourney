@@ -3,6 +3,7 @@ import { Trip, Batch, Booking, ItineraryItem, FAQItem, TimeSchedule } from '../.
 import { formatTourDuration } from '../../../utils/tourFilterUtils';
 import { AutoSaveStatusBadge, DraftRecoveryBanner } from '../../../components/admin/AutoSaveDraftComponents';
 import { createBatch, updateBatch, deleteBatch } from '../../api';
+import { OptimizedGalleryManager } from '../../../components/OptimizedGalleryManager';
 import {
   Compass,
   Sparkles,
@@ -175,67 +176,7 @@ export default function ShareTourWorkspaceForm({
     return 'Belum diatur';
   };
 
-  // ---------------------------------------------------------------------------
-  // VISUAL MEDIA UPLOAD (Exact match with Private Tour - No URL typing needed)
-  // ---------------------------------------------------------------------------
-  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = e.target.files;
-    if (!files) return;
-    processUploadedFiles(files);
-  };
-
-  const processUploadedFiles = (files: FileList) => {
-    if (isUploading) return;
-    setIsUploading(true);
-    setUploadProgress(0);
-
-    const fileArray = Array.from(files);
-    let loadedCount = 0;
-    const newBase64s: string[] = [];
-
-    if (fileArray.length === 0) {
-      setIsUploading(false);
-      return;
-    }
-
-    fileArray.forEach((file) => {
-      const reader = new FileReader();
-      reader.onload = (event) => {
-        if (event.target?.result && typeof event.target.result === 'string') {
-          newBase64s.push(event.target.result);
-        }
-        loadedCount++;
-        setUploadProgress(Math.round((loadedCount / fileArray.length) * 100));
-
-        if (loadedCount === fileArray.length) {
-          setIsUploading(false);
-          const currentGallery = tripForm.gallery || [];
-          const updatedGallery = [...currentGallery, ...newBase64s];
-          const firstImage = updatedGallery[0] || tripForm.coverImage || '';
-          setTripForm((prev: any) => ({
-            ...prev,
-            gallery: updatedGallery,
-            coverImage: firstImage
-          }));
-          notify(`Berhasil mengunggah ${newBase64s.length} foto ke galeri!`);
-        }
-      };
-      reader.onerror = () => {
-        loadedCount++;
-        if (loadedCount === fileArray.length) {
-          setIsUploading(false);
-        }
-      };
-      reader.readAsDataURL(file);
-    });
-  };
-
-  const handleSimulatedUpload = () => {
-    const fileInput = document.getElementById('sharetour-gallery-file');
-    if (fileInput) {
-      fileInput.click();
-    }
-  };
+  // Visual media upload is handled by OptimizedGalleryManager (browser compression + permanent per-image upload)
 
   // Presets Quick Picker matching Private Tours
   const smartJourneyPresets = [
@@ -1245,178 +1186,23 @@ export default function ShareTourWorkspaceForm({
                 </h4>
 
                 <p className={`text-xs ${t.textSecondary}`}>
-                  Unggah beberapa foto sekaligus untuk dijadikan galeri paket open trip. Foto pertama otomatis menjadi Cover utama katalog. Anda dapat menggeser urutan atau menghapus foto kapan saja.
+                  Unggah hingga 20 foto sekaligus untuk dijadikan galeri paket open trip. Semua foto otomatis dikompres ke WebP berkualitas tinggi sebelum dikirim ke server. Foto pertama otomatis menjadi Cover utama katalog.
                 </p>
 
-                {/* Hidden native input */}
-                <input
-                  type="file"
-                  id="sharetour-gallery-file"
-                  multiple
-                  accept="image/*"
-                  className="hidden"
-                  onChange={handleFileChange}
+                <OptimizedGalleryManager
+                  gallery={tripForm.gallery || []}
+                  onChange={(nextGallery, nextCover) => {
+                    setTripForm((prev: any) => ({
+                      ...prev,
+                      gallery: nextGallery,
+                      coverImage: nextCover
+                    }));
+                  }}
+                  uploadPrefix="sharetour-gallery"
+                  inputId="sharetour-gallery-file"
+                  isDark={isDark}
+                  onNotify={notify}
                 />
-
-                {/* Interactive Drag & Drop Area matching lines 1773-1808 */}
-                <div
-                  onClick={handleSimulatedUpload}
-                  onDragOver={(e) => {
-                    e.preventDefault();
-                    setIsDragging(true);
-                  }}
-                  onDragLeave={() => setIsDragging(false)}
-                  onDrop={(e) => {
-                    e.preventDefault();
-                    setIsDragging(false);
-                    if (e.dataTransfer.files) {
-                      processUploadedFiles(e.dataTransfer.files);
-                    }
-                  }}
-                  className={`border-2 border-dashed rounded-xl p-8 text-center cursor-pointer transition-all ${
-                    isDragging
-                      ? 'border-amber-500 bg-amber-500/10'
-                      : 'border-neutral-700 hover:border-amber-500 hover:bg-neutral-900/60'
-                  }`}
-                >
-                  {isUploading ? (
-                    <div className="space-y-3">
-                      <RefreshCw className="h-8 w-8 text-amber-500 animate-spin mx-auto" />
-                      <div className="text-xs font-bold text-neutral-200">Memproses file gambar...</div>
-                      <div className="w-48 bg-neutral-800 h-2 rounded-full overflow-hidden mx-auto">
-                        <div
-                          className="bg-amber-500 h-full transition-all duration-100"
-                          style={{ width: `${uploadProgress}%` }}
-                        ></div>
-                      </div>
-                      <span className="text-[10px] font-mono text-neutral-400">{uploadProgress}% Selesai</span>
-                    </div>
-                  ) : (
-                    <div className="space-y-2">
-                      <div className="h-10 w-10 bg-amber-500/10 text-amber-500 rounded-full flex items-center justify-center mx-auto">
-                        <Upload className="h-5 w-5" />
-                      </div>
-                      <div className="text-xs font-bold text-neutral-200">
-                        Drag &amp; Drop Beberapa Foto di Sini, atau <span className="text-amber-500 underline">Pilih File dari Komputer</span>
-                      </div>
-                      <p className="text-[10px] text-neutral-500">Pilih file foto JPG, PNG, atau WebP dari perangkat Anda</p>
-                    </div>
-                  )}
-                </div>
-
-                {/* Dynamic Gallery Grid (from uploaded file list) */}
-                {tripForm.gallery && tripForm.gallery.length > 0 && (
-                  <div className="space-y-3">
-                    <div className="flex justify-between items-center">
-                      <span className="text-[10px] font-black text-neutral-400 uppercase tracking-wider block">
-                        Foto Galeri Terunggah ({tripForm.gallery.length}):
-                      </span>
-                      <span className="text-[9px] text-amber-500 font-bold font-mono uppercase tracking-wider">
-                        Slide 1 otomatis menjadi Thumbnail (Cover)
-                      </span>
-                    </div>
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                      {tripForm.gallery.map((imgUrl, idx) => {
-                        const isCover = idx === 0;
-                        return (
-                          <div
-                            key={idx}
-                            className={`group relative aspect-[4/3] rounded-xl overflow-hidden border transition-all ${
-                              isCover ? 'border-amber-500 ring-2 ring-amber-500/25' : 'border-neutral-800'
-                            }`}
-                          >
-                            <img
-                              src={imgUrl}
-                              alt={`Gallery image ${idx + 1}`}
-                              className="w-full h-full object-cover"
-                            />
-
-                            {/* Badges / Overlay */}
-                            <div className="absolute inset-0 bg-black/60 opacity-0 group-hover:opacity-100 flex flex-col justify-between p-2 transition-opacity">
-                              <div className="flex justify-between items-center">
-                                <div className="flex gap-1">
-                                  {/* Move Left */}
-                                  <button
-                                    type="button"
-                                    disabled={idx === 0}
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      if (idx === 0) return;
-                                      const newGallery = [...tripForm.gallery];
-                                      const temp = newGallery[idx];
-                                      newGallery[idx] = newGallery[idx - 1];
-                                      newGallery[idx - 1] = temp;
-                                      setTripForm({
-                                        ...tripForm,
-                                        gallery: newGallery,
-                                        coverImage: newGallery[0] || ''
-                                      });
-                                      notify('Posisi gambar digeser ke kiri (Thumbnail diupdate)');
-                                    }}
-                                    className={`p-1 rounded bg-neutral-800 text-neutral-300 hover:text-white hover:bg-neutral-700 transition-colors cursor-pointer ${
-                                      idx === 0 ? 'opacity-30 cursor-not-allowed' : ''
-                                    }`}
-                                    title="Geser Kiri (Jadikan Thumbnail)"
-                                  >
-                                    <ChevronLeft className="h-3 w-3" />
-                                  </button>
-
-                                  {/* Move Right */}
-                                  <button
-                                    type="button"
-                                    disabled={idx === tripForm.gallery.length - 1}
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      if (idx === tripForm.gallery.length - 1) return;
-                                      const newGallery = [...tripForm.gallery];
-                                      const temp = newGallery[idx];
-                                      newGallery[idx] = newGallery[idx + 1];
-                                      newGallery[idx + 1] = temp;
-                                      setTripForm({
-                                        ...tripForm,
-                                        gallery: newGallery,
-                                        coverImage: newGallery[0] || ''
-                                      });
-                                      notify('Posisi gambar digeser ke kanan');
-                                    }}
-                                    className={`p-1 rounded bg-neutral-800 text-neutral-300 hover:text-white hover:bg-neutral-700 transition-colors cursor-pointer ${
-                                      idx === tripForm.gallery.length - 1 ? 'opacity-30 cursor-not-allowed' : ''
-                                    }`}
-                                    title="Geser Kanan"
-                                  >
-                                    <ChevronRight className="h-3 w-3" />
-                                  </button>
-                                </div>
-
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    const updated = tripForm.gallery.filter((_, i) => i !== idx);
-                                    const newCover = updated[0] || '';
-                                    setTripForm({ ...tripForm, gallery: updated, coverImage: newCover });
-                                    notify('Foto dihapus dari galeri');
-                                  }}
-                                  className="p-1 rounded bg-red-500/80 hover:bg-red-500 text-white cursor-pointer"
-                                  title="Hapus Foto"
-                                >
-                                  <Trash2 className="h-3 w-3" />
-                                </button>
-                              </div>
-                              <span className="text-[8px] text-neutral-400 font-mono">Slide #{idx + 1}</span>
-                            </div>
-
-                            {isCover && (
-                              <div className="absolute top-1.5 left-1.5 bg-amber-500 text-neutral-950 font-black font-mono text-[7px] uppercase tracking-widest px-1.5 py-0.5 rounded shadow">
-                                Thumbnail (Cover)
-                              </div>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  </div>
-                )}
 
                 {/* Presets Quick Picker matching Private Tours */}
                 <div className="space-y-2.5">
