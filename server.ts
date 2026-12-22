@@ -5490,6 +5490,82 @@ app.get([
 // Content-Type: application/pdf
 // Content-Disposition: attachment; filename="SmartJourney-Final-Booking-SJ-XXXXXX.pdf"
 // =========================================================================
+type PdfDiagStage =
+  | 'booking_lookup'
+  | 'shared_trip_lookup'
+  | 'verification_hash'
+  | 'pdf_data_mapping'
+  | 'pdf_generation'
+  | 'pdf_stream_completion';
+
+function safePdfStr(value: unknown, fallback = ''): string {
+  if (value === null || value === undefined) return fallback;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    return trimmed.length > 0 ? trimmed : fallback;
+  }
+  if (typeof value === 'number' || typeof value === 'bigint' || typeof value === 'boolean') {
+    if (typeof value === 'number' && !Number.isFinite(value)) return fallback;
+    return String(value);
+  }
+  if (value instanceof Date) {
+    return Number.isNaN(value.getTime()) ? fallback : value.toISOString();
+  }
+  return fallback;
+}
+
+function safePdfNum(value: unknown, fallback = 0): number {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : fallback;
+  if (typeof value === 'string') {
+    const n = Number(value.trim());
+    return Number.isFinite(n) ? n : fallback;
+  }
+  return fallback;
+}
+
+function safePdfDateId(value: unknown, includeTime: boolean, fallback: string): string {
+  if (value === null || value === undefined || value === '') return fallback;
+  try {
+    const date = value instanceof Date ? value : new Date(value as any);
+    if (Number.isNaN(date.getTime())) {
+      return typeof value === 'string' && value.trim() ? value.trim() : fallback;
+    }
+    const opts: Intl.DateTimeFormatOptions = includeTime
+      ? { day: '2-digit', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit' }
+      : { day: '2-digit', month: 'long', year: 'numeric' };
+    return date.toLocaleDateString('id-ID', opts) + (includeTime ? ' WIB' : '');
+  } catch {
+    return fallback;
+  }
+}
+
+function safePdfNameList(value: unknown, fallbackName: string): string[] {
+  if (Array.isArray(value)) {
+    const list = value.map((item) => safePdfStr(item, '')).filter(Boolean);
+    return list.length > 0 ? list : [fallbackName];
+  }
+  if (typeof value === 'string' && value.trim()) {
+    try {
+      const parsed = JSON.parse(value);
+      if (Array.isArray(parsed)) {
+        const list = parsed.map((item) => safePdfStr(item, '')).filter(Boolean);
+        return list.length > 0 ? list : [fallbackName];
+      }
+    } catch {
+      return [value.trim()];
+    }
+  }
+  return [fallbackName];
+}
+
+function describeValueType(value: unknown): string {
+  if (value === null) return 'null';
+  if (value === undefined) return 'undefined';
+  if (value instanceof Date) return 'Date';
+  if (Array.isArray(value)) return `Array(${value.length})`;
+  return typeof value;
+}
+
 app.get([
   '/api/private-tour/invoice-pdf/:bookingCode',
   '/api/private-tour/final-confirmation-pdf/:bookingCode',
@@ -5498,20 +5574,24 @@ app.get([
   '/api/bookings/:bookingCode/final-confirmation.pdf',
   '/api/bookings/:bookingCode/invoice.pdf'
 ], async (req, res) => {
+  const requestId = crypto.randomUUID();
+  let stage: PdfDiagStage = 'booking_lookup';
   let diagBookingCode = '';
   let diagBookingStatus = '';
   let diagPaymentStatus = '';
+  let dataTypes: Record<string, string> = {};
+
   try {
-    const rawCode = (req.params.bookingCode || '').trim();
+    const rawCode = safePdfStr(req.params.bookingCode, '');
     diagBookingCode = rawCode;
     if (!rawCode) {
-      return res.status(400).json({ error: 'Kode booking wajib diisi' });
+      return res.status(400).json({ error: 'Kode booking wajib diisi', requestId });
     }
 
     const booking: any = await bookingsRepo.getByCode(rawCode);
 
     if (!booking) {
-      return res.status(404).json({ error: `Booking dengan kode "${rawCode}" tidak ditemukan.` });
+      return res.status(404).json({ error: `Booking dengan kode "${rawCode}" tidak ditemukan.`, requestId });
     }
 
     const isAdminRequester = checkIsAdmin(req);
@@ -5519,7 +5599,7 @@ app.get([
     const { paymentStatus, bookingStatus } = access;
     diagBookingStatus = bookingStatus;
     diagPaymentStatus = paymentStatus;
-    diagBookingCode = booking.bookingCode || booking.id || rawCode;
+    diagBookingCode = safePdfStr(booking.bookingCode || booking.id, rawCode);
 
     // Gate access: PDF download locked (HTTP 403 Forbidden) until Paid AND Confirmed/Completed (Admins retain access)
     if (!access.allowed) {
@@ -5527,137 +5607,256 @@ app.get([
         error: 'Dokumen Final Booking Confirmation masih terkunci (403 Forbidden). Dokumen hanya dapat diunduh setelah pembayaran berstatus Lunas (Paid) dan pemesanan telah dikonfirmasi resmi oleh Admin Pusat.',
         bookingStatus,
         paymentStatus,
-        canDownloadFinalSummary: false
+        canDownloadFinalSummary: false,
+        requestId,
       });
     }
 
-    // Determine category
-    const isShared = booking.bookingType === 'shared' || 
-      booking.tourBookingType === 'shared' || 
-      booking.serviceType === 'shared' || 
+    // Stage 2: Shared trip / batch lookup (non-fatal if optional metadata lookup fails)
+    stage = 'shared_trip_lookup';
+    const isShared = booking.bookingType === 'shared' ||
+      booking.tourBookingType === 'shared' ||
+      booking.serviceType === 'shared' ||
       Boolean(booking.batchId);
 
     let matchedTrip: any = null;
     let matchedBatch: any = null;
     if (isShared) {
-      if (booking.tripId) matchedTrip = await shareToursRepo.getTripById(booking.tripId);
-      if (booking.batchId) matchedBatch = await shareToursRepo.getBatchById(booking.batchId);
+      if (booking.tripId) {
+        matchedTrip = await shareToursRepo.getTripById(safePdfStr(booking.tripId, '')).catch((tripErr: any) => {
+          console.warn('[PDF Shared Trip Lookup Notice]', {
+            requestId,
+            bookingCode: diagBookingCode,
+            stage,
+            errorName: tripErr?.name || 'Error',
+            errorMessage: tripErr?.message || String(tripErr),
+          });
+          return null;
+        });
+      }
+      if (booking.batchId) {
+        matchedBatch = await shareToursRepo.getBatchById(safePdfStr(booking.batchId, '')).catch((batchErr: any) => {
+          console.warn('[PDF Shared Batch Lookup Notice]', {
+            requestId,
+            bookingCode: diagBookingCode,
+            stage,
+            errorName: batchErr?.name || 'Error',
+            errorMessage: batchErr?.message || String(batchErr),
+          });
+          return null;
+        });
+      }
     }
 
-    // PDF DATA SOURCE: IMMUTABLE TOUR SNAPSHOT & STORED TRANSACTION DETAILS
-    const tourSnapshot = booking.tourSnapshot || {
-      tourId: booking.tripId || booking.details?.tourId || (isShared ? 'tour-open-trip' : 'tour-private'),
-      tourName: booking.serviceName || booking.tripTitle || matchedTrip?.title || (isShared ? 'Open Trip Smart Journey' : 'Private Tour'),
-      packageName: booking.details?.package || (isShared ? (matchedBatch?.departureDate ? `Open Trip (Jadwal: ${matchedBatch.departureDate})` : 'Paket Open Trip') : 'Private Exclusive'),
-      duration: booking.details?.duration || '1 Hari',
-      vehicleName: booking.details?.vehicleName || (isShared ? 'Armada Wisata Open Trip' : 'Standard Private Tourism Vehicle'),
-      itinerary: booking.details?.itinerary || []
-    };
-
-    const verifiedDiscount = Math.max(0, Math.round(Number(
-      booking.discount !== undefined && booking.discount !== null
-        ? booking.discount
-        : (booking.details?.verifiedDiscount ?? 0)
-    )));
-    const baseAmount = Number(booking.baseAmount) || ((Number(booking.totalPriceIDR || booking.totalPrice || 0)) + verifiedDiscount);
-    const uniqueCode = Number(booking.uniqueCode) || 0;
-    const paymentAmount = Number(booking.paymentAmount) || Math.max(0, baseAmount - verifiedDiscount + uniqueCode);
-
-    if (!booking.verificationHash) {
-      const codeClean = (booking.bookingCode || booking.id).replace(/[^A-Za-z0-9]/g, '').toUpperCase();
-      const seed = (booking.confirmedAt || booking.createdAt || booking.id || 'SJ').replace(/[^A-Za-z0-9]/g, '').slice(-8).toUpperCase();
+    // Stage 3: Verification hash generation & non-blocking persistence
+    stage = 'verification_hash';
+    const bookingCode = safePdfStr(booking.bookingCode || booking.id, rawCode);
+    if (!safePdfStr(booking.verificationHash, '')) {
+      const codeClean = bookingCode.replace(/[^A-Za-z0-9]/g, '').toUpperCase() || 'BOOKING';
+      const seedSource = safePdfStr(booking.confirmedAt || booking.createdAt || booking.id, 'SJ');
+      const seed = seedSource.replace(/[^A-Za-z0-9]/g, '').slice(-8).toUpperCase() || 'SJ';
       booking.verificationHash = `SJ-VERIFIED-${codeClean}-${seed}`;
-      await bookingsRepo.update(booking.id, { verificationHash: booking.verificationHash }).catch((hashErr: any) => {
+      await bookingsRepo.update(safePdfStr(booking.id, bookingCode), {
+        verificationHash: booking.verificationHash
+      }).catch((hashErr: any) => {
         console.warn('[PDF VerificationHash Persist Notice]:', {
-          bookingCode: booking.bookingCode || booking.id,
-          message: hashErr?.message || String(hashErr),
+          requestId,
+          bookingCode,
+          stage,
+          errorName: hashErr?.name || 'Error',
+          errorMessage: hashErr?.message || String(hashErr),
         });
       });
     }
-    const verificationHash = booking.verificationHash;
-    const bookingCode = booking.bookingCode || booking.id;
+    const verificationHash = safePdfStr(booking.verificationHash, `SJ-VERIFIED-${bookingCode}`);
 
-    const rawMembers = booking.participantData?.members || booking.participantsManifest || [];
+    // Stage 4: Safe PDF data mapping (no PII logged)
+    stage = 'pdf_data_mapping';
+    const rawBooking = booking as any;
+    const rawDetails = booking.details && typeof booking.details === 'object' ? booking.details : {};
+    const rawParticipantData = booking.participantData && typeof booking.participantData === 'object'
+      ? booking.participantData
+      : {};
+    const rawSnapshot = booking.tourSnapshot && typeof booking.tourSnapshot === 'object'
+      ? booking.tourSnapshot
+      : null;
+
+    const rawItemsCandidate =
+      rawBooking.items ?? rawBooking.lineItems ?? rawBooking.orderItems ?? rawDetails.items ?? rawSnapshot?.items;
+    const rawPhoneVal = booking.customerPhone ?? booking.phone ?? booking.whatsapp ?? rawParticipantData.whatsapp ?? rawParticipantData.phone ?? rawDetails.whatsapp ?? rawDetails.phone;
+    const rawEmailVal = booking.customerEmail ?? booking.email ?? rawParticipantData.email ?? rawDetails.email ?? rawDetails.customerEmail;
+    const rawNameVal = booking.customerName ?? booking.fullName ?? rawParticipantData.name ?? rawDetails.fullName;
+    const rawPkgVal = rawDetails.package ?? rawSnapshot?.packageName;
+    const rawTitleVal = booking.serviceName ?? booking.tripTitle ?? matchedTrip?.title ?? rawSnapshot?.tourName;
+
+    dataTypes = {
+      isShared: String(isShared),
+      phoneType: describeValueType(rawPhoneVal),
+      emailType: describeValueType(rawEmailVal),
+      nameType: describeValueType(rawNameVal),
+      tripPackageType: describeValueType(rawPkgVal),
+      tripTitleType: describeValueType(rawTitleVal),
+      departureDateType: describeValueType(booking.departureDate ?? matchedBatch?.departureDate ?? rawDetails.date),
+      confirmedAtType: describeValueType(booking.confirmedAt),
+      createdAtType: describeValueType(booking.createdAt),
+      participantsNamesType: describeValueType(booking.participantsNames),
+      itemsType: describeValueType(rawItemsCandidate),
+    };
+
+    const tourSnapshot = {
+      tourId: safePdfStr(rawSnapshot?.tourId || booking.tripId || rawDetails.tourId, isShared ? 'tour-open-trip' : 'tour-private'),
+      tourName: safePdfStr(rawTitleVal || rawSnapshot?.tourName, isShared ? 'Open Trip Smart Journey' : 'Private Tour'),
+      packageName: safePdfStr(
+        rawPkgVal,
+        isShared
+          ? (matchedBatch?.departureDate ? `Open Trip (Jadwal: ${safePdfStr(matchedBatch.departureDate)})` : 'Paket Open Trip')
+          : 'Private Exclusive'
+      ),
+      duration: safePdfStr(rawDetails.duration ?? rawSnapshot?.duration, '1 Hari'),
+      vehicleName: safePdfStr(
+        rawDetails.vehicleName ?? rawSnapshot?.vehicleName,
+        isShared ? 'Armada Wisata Open Trip' : 'Standard Private Tourism Vehicle'
+      ),
+      itinerary: Array.isArray(rawSnapshot?.itinerary)
+        ? rawSnapshot.itinerary
+        : (Array.isArray(rawDetails.itinerary) ? rawDetails.itinerary : [])
+    };
+
+    const verifiedDiscount = Math.max(0, Math.round(safePdfNum(
+      booking.discount !== undefined && booking.discount !== null
+        ? booking.discount
+        : (rawDetails.verifiedDiscount ?? 0),
+      0
+    )));
+    const baseAmount = safePdfNum(booking.baseAmount, 0) || (safePdfNum(booking.totalPriceIDR || booking.totalPrice, 0) + verifiedDiscount);
+    const uniqueCode = Math.max(0, safePdfNum(booking.uniqueCode, 0));
+    const paymentAmount = safePdfNum(booking.paymentAmount, 0) || Math.max(0, baseAmount - verifiedDiscount + uniqueCode);
+
+    const customerNameSafe = safePdfStr(rawNameVal, 'Tamu Terdaftar');
+    const participantNamesSafe = safePdfNameList(booking.participantsNames, customerNameSafe);
+    const rawMembers = rawParticipantData.members || booking.participantsManifest || [];
     const manifestItems = Array.isArray(rawMembers) && rawMembers.length > 0
       ? rawMembers.map((m: any, i: number) => ({
-          name: m.name || m.fullName || `Peserta ${i + 1}`,
-          nationality: m.nationality || m.country || (booking.nationalityType === 'foreign' ? 'International' : 'Indonesia / Domestik')
+          name: safePdfStr(m?.name ?? m?.fullName ?? m, `Peserta ${i + 1}`),
+          nationality: safePdfStr(
+            m?.nationality ?? m?.country,
+            booking.nationalityType === 'foreign' ? 'International' : 'Indonesia / Domestik'
+          )
         }))
-      : (booking.participantsNames || [booking.customerName || booking.fullName || 'Tamu Utama']).map((name: string) => ({
+      : participantNamesSafe.map((name: string) => ({
           name,
           nationality: booking.nationalityType === 'foreign' ? 'International' : 'Indonesia / Domestik'
         }));
 
-    const bookingDateFormatted = booking.createdAt 
-      ? new Date(booking.createdAt).toLocaleDateString('id-ID', { day: '2-digit', month: 'long', year: 'numeric' })
-      : (booking.details?.date || '17 September 2026');
-
-    const paymentDateFormatted = booking.paidAt 
-      ? new Date(booking.paidAt).toLocaleDateString('id-ID', { day: '2-digit', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit' }) + ' WIB'
-      : (booking.details?.paymentDate || bookingDateFormatted);
-
-    const confirmedAtFormatted = booking.confirmedAt 
-      ? new Date(booking.confirmedAt).toLocaleDateString('id-ID', { day: '2-digit', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit' }) + ' WIB'
+    const bookingDateFormatted = safePdfDateId(
+      booking.createdAt,
+      false,
+      safePdfStr(rawDetails.date, '-')
+    );
+    const paymentDateFormatted = safePdfDateId(
+      booking.paidAt,
+      true,
+      safePdfStr(rawDetails.paymentDate, bookingDateFormatted)
+    );
+    const confirmedAtFormatted = booking.confirmedAt
+      ? safePdfDateId(booking.confirmedAt, true, '')
       : undefined;
 
-    const rawBooking = booking as any;
-    const pdfBuffer = await generatePrivateTourPdf({
-      invoiceNumber: rawBooking.invoiceNumber || `INV-${bookingCode}`,
+    const normalizedItems = Array.isArray(rawItemsCandidate)
+      ? rawItemsCandidate
+          .filter((it: any) => it && typeof it === 'object')
+          .map((it: any, idx: number) => ({
+            no: idx + 1,
+            description: safePdfStr(it.description ?? it.name ?? it.title, 'Private Tour Service Item'),
+            qty: it.qty ?? it.quantity ?? 1,
+            unitPrice: safePdfNum(it.unitPrice ?? it.price, 0),
+            amount: safePdfNum(it.amount ?? it.total, 0),
+          }))
+      : undefined;
+
+    const nationalityLabel = (() => {
+      const nat = safePdfStr(
+        rawParticipantData.nationalityType ?? rawDetails.nationalityType ?? rawSnapshot?.nationalityType ?? booking.nationalityType,
+        ''
+      );
+      if (nat === 'WNA_EUROPE') return 'Europe / International';
+      if (nat === 'WNA_CHINA') return 'China';
+      if (nat === 'WNI' || nat === 'domestic') return 'Indonesia (Domestic)';
+      return nat && nat !== 'private' ? nat : 'Indonesia (Domestic)';
+    })();
+
+    const pdfPayload = {
+      invoiceNumber: safePdfStr(rawBooking.invoiceNumber, `INV-${bookingCode}`),
       bookingCode,
       bookingDate: bookingDateFormatted,
       bookingStatus,
       paymentStatus,
-      confirmedAt: confirmedAtFormatted,
+      confirmedAt: confirmedAtFormatted || undefined,
       verificationHash,
-      notes: booking.participantData?.specialRequests || booking.details?.notes || booking.adminNotes || rawBooking.notes || undefined,
+      notes: safePdfStr(rawParticipantData.specialRequests ?? rawDetails.notes ?? booking.adminNotes ?? rawBooking.notes, '') || undefined,
       customer: {
-        name: booking.customerName || booking.fullName || booking.participantData?.name || booking.details?.fullName || 'Tamu Terdaftar',
-        email: booking.customerEmail || booking.email || booking.participantData?.email || booking.details?.email || booking.details?.customerEmail || '-',
-        phone: booking.customerPhone || booking.phone || booking.whatsapp || booking.participantData?.whatsapp || booking.participantData?.phone || booking.details?.whatsapp || booking.details?.phone || '-',
-        nationality: (() => {
-          const nat = booking.participantData?.nationalityType || booking.details?.nationalityType || booking.tourSnapshot?.nationalityType || booking.nationalityType;
-          if (nat === 'WNA_EUROPE') return 'Europe / International';
-          if (nat === 'WNA_CHINA') return 'China';
-          if (nat === 'WNI' || nat === 'domestic') return 'Indonesia (Domestic)';
-          return booking.nationalityType && booking.nationalityType !== 'private' ? booking.nationalityType : 'Indonesia (Domestic)';
-        })(),
-        pickupLocation: booking.details?.pickupLocation || booking.participantData?.pickupLocation || (isShared ? 'Meeting Point Open Trip' : 'Sesuai Konfirmasi'),
-        dropoffLocation: booking.details?.dropoffLocation || booking.participantData?.dropoffLocation || undefined,
+        name: customerNameSafe,
+        email: safePdfStr(rawEmailVal, '-'),
+        phone: safePdfStr(rawPhoneVal, '-'),
+        nationality: nationalityLabel,
+        pickupLocation: safePdfStr(
+          rawDetails.pickupLocation ?? rawParticipantData.pickupLocation,
+          isShared ? 'Meeting Point Open Trip' : 'Sesuai Konfirmasi'
+        ),
+        dropoffLocation: safePdfStr(rawDetails.dropoffLocation ?? rawParticipantData.dropoffLocation, '') || undefined,
       },
       pickup: {
-        location: booking.details?.pickupLocation || booking.participantData?.pickupLocation || (isShared ? 'Meeting Point Open Trip' : 'Hotel Lobby / Meeting Point'),
-        date: booking.departureDate || matchedBatch?.departureDate || booking.details?.date || undefined,
-        time: booking.details?.pickupTime || (booking.participantData as any)?.pickupTime || undefined
+        location: safePdfStr(
+          rawDetails.pickupLocation ?? rawParticipantData.pickupLocation,
+          isShared ? 'Meeting Point Open Trip' : 'Hotel Lobby / Meeting Point'
+        ),
+        date: safePdfStr(booking.departureDate ?? matchedBatch?.departureDate ?? rawDetails.date, '') || undefined,
+        time: safePdfStr(rawDetails.pickupTime ?? rawParticipantData.pickupTime, '') || undefined,
       },
       trip: {
-        title: booking.serviceName || booking.tripTitle || matchedTrip?.title || tourSnapshot.tourName || (isShared ? 'Open Trip Smart Journey' : 'Private Tour'),
-        package: booking.details?.package || tourSnapshot.packageName || (isShared ? 'Paket Open Trip' : 'Private Exclusive'),
-        departureDate: booking.departureDate || matchedBatch?.departureDate || booking.details?.date || '',
-        duration: booking.details?.duration || tourSnapshot.duration || '1 Hari',
-        participantsCount: booking.participantsCount || booking.details?.guests || booking.details?.passengers || manifestItems.length || 1,
-        participantsNames: booking.participantsNames || [booking.customerName || booking.fullName || 'Tamu Utama'],
+        title: tourSnapshot.tourName,
+        package: tourSnapshot.packageName,
+        departureDate: safePdfStr(booking.departureDate ?? matchedBatch?.departureDate ?? rawDetails.date, '-'),
+        duration: tourSnapshot.duration,
+        participantsCount: Math.max(1, Math.round(safePdfNum(
+          booking.participantsCount ?? rawDetails.guests ?? rawDetails.passengers,
+          manifestItems.length || 1
+        ))),
+        participantsNames: participantNamesSafe,
         participantsManifest: manifestItems,
-        vehicleName: booking.details?.vehicleName || tourSnapshot.vehicleName || (isShared ? 'Armada Wisata Open Trip' : 'Standard Private Tourism Vehicle'),
-        pickupLocation: booking.details?.pickupLocation || booking.participantData?.pickupLocation || (isShared ? 'Meeting Point Open Trip' : 'Sesuai Konfirmasi'),
-        dropoffLocation: booking.details?.dropoffLocation || booking.participantData?.dropoffLocation || undefined,
-        itinerary: tourSnapshot.itinerary || []
+        vehicleName: tourSnapshot.vehicleName,
+        pickupLocation: safePdfStr(
+          rawDetails.pickupLocation ?? rawParticipantData.pickupLocation,
+          isShared ? 'Meeting Point Open Trip' : 'Sesuai Konfirmasi'
+        ),
+        dropoffLocation: safePdfStr(rawDetails.dropoffLocation ?? rawParticipantData.dropoffLocation, '') || undefined,
+        itinerary: tourSnapshot.itinerary,
       },
-      items: rawBooking.items || rawBooking.lineItems || rawBooking.orderItems || booking.details?.items || (tourSnapshot as any)?.items || undefined,
+      items: normalizedItems,
       payment: {
         baseAmount,
         uniqueCode,
         discount: verifiedDiscount,
         totalPaid: paymentAmount,
         currency: 'IDR',
-        paidAt: booking.paidAt || '',
+        paidAt: safePdfStr(booking.paidAt, ''),
         paymentDate: paymentDateFormatted,
-        paymentId: booking.paymentId || booking.paymentIntentId || (paymentStatus === 'Paid' ? 'SETTLED_ARTOPAY' : 'PENDING_PAYMENT'),
-        paymentMethod: booking.participantData?.paymentMethod || 'ArtoPay Gateway',
-        paymentProvider: rawBooking.paymentProvider || 'ArtoPay',
-        paymentReference: booking.paymentId || booking.paymentIntentId || `TX-${bookingCode}`
-      }
-    });
+        paymentId: safePdfStr(
+          booking.paymentId ?? booking.paymentIntentId,
+          paymentStatus === 'Paid' ? 'SETTLED_ARTOPAY' : 'PENDING_PAYMENT'
+        ),
+        paymentMethod: safePdfStr(rawParticipantData.paymentMethod, 'ArtoPay Gateway'),
+        paymentProvider: safePdfStr(rawBooking.paymentProvider, 'ArtoPay'),
+        paymentReference: safePdfStr(booking.paymentId ?? booking.paymentIntentId, `TX-${bookingCode}`),
+      },
+    };
 
+    // Stage 5: PDF generation
+    stage = 'pdf_generation';
+    const pdfBuffer = await generatePrivateTourPdf(pdfPayload);
+
+    // Stage 6: PDF stream validation & response completion
+    stage = 'pdf_stream_completion';
     if (!isValidPdfBuffer(pdfBuffer)) {
       const actualLen = Buffer.isBuffer(pdfBuffer) ? (pdfBuffer as Buffer).length : 0;
       throw new Error(`Invalid PDF binary output (length=${actualLen})`);
@@ -5671,15 +5870,27 @@ app.get([
     res.setHeader('X-Content-Type-Options', 'nosniff');
     return res.status(200).end(pdfBuffer);
   } catch (error: any) {
+    const errName = error?.name || 'Error';
+    const errMessage = error?.message || String(error);
     console.error('[Invoice PDF Error]', {
+      requestId,
       route: req.originalUrl || req.path,
-      bookingCode: diagBookingCode || req.params.bookingCode,
+      bookingCode: diagBookingCode || safePdfStr(req.params.bookingCode, 'unknown'),
+      stage,
       bookingStatus: diagBookingStatus || 'unknown',
       paymentStatus: diagPaymentStatus || 'unknown',
-      message: error?.message || String(error),
+      errorName: errName,
+      errorMessage: errMessage,
+      dataTypes,
       stack: error?.stack,
     });
-    return res.status(500).json({ error: 'Gagal menghasilkan dokumen PDF', details: error?.message || 'Internal PDF error' });
+    return res.status(500).json({
+      error: 'Gagal menghasilkan dokumen PDF',
+      code: 'PDF_GENERATION_FAILED',
+      requestId,
+      stage,
+      details: `${errName}: ${errMessage}`.slice(0, 240),
+    });
   }
 });
 

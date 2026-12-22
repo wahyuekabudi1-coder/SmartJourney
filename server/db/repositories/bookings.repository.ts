@@ -110,21 +110,31 @@ export function docToBooking(doc: any): BookingEntity {
           ? totalPriceIDR + uniqueCode
           : Number(doc.totalPrice) || 0;
 
+  const toIsoOrStr = (val: any): string | undefined => {
+    if (val === null || val === undefined || val === '') return undefined;
+    if (val instanceof Date) return Number.isNaN(val.getTime()) ? undefined : val.toISOString();
+    return String(val);
+  };
+  const toOptStr = (val: any): string | undefined => {
+    if (val === null || val === undefined || val === '') return undefined;
+    return typeof val === 'string' ? val : String(val);
+  };
+
   return {
-    id: doc.id,
-    bookingCode: doc.bookingCode,
+    id: String(doc.id ?? ''),
+    bookingCode: String(doc.bookingCode ?? doc.id ?? ''),
     serviceType: doc.serviceType,
     serviceId: doc.serviceId || undefined,
     serviceName: doc.serviceName || undefined,
     bookingType: doc.bookingType || undefined,
     tourBookingType: doc.tourBookingType || undefined,
-    departureDate: doc.departureDate || undefined,
-    fullName: doc.fullName || doc.customerName || 'Customer',
-    customerName: doc.customerName || doc.fullName || 'Customer',
-    email: doc.email || doc.customerEmail || '',
-    customerEmail: doc.customerEmail || doc.email || '',
-    phone: doc.phone || doc.customerPhone || '',
-    customerPhone: doc.customerPhone || doc.phone || '',
+    departureDate: toIsoOrStr(doc.departureDate),
+    fullName: toOptStr(doc.fullName || doc.customerName) || 'Customer',
+    customerName: toOptStr(doc.customerName || doc.fullName) || 'Customer',
+    email: toOptStr(doc.email || doc.customerEmail) || '',
+    customerEmail: toOptStr(doc.customerEmail || doc.email) || '',
+    phone: toOptStr(doc.phone || doc.customerPhone) || '',
+    customerPhone: toOptStr(doc.customerPhone || doc.phone) || '',
     participantsCount: Number(doc.participantsCount) || 1,
     participantsNames: asObject<string[]>(doc.participantsNames, []),
     proofOfPayment: doc.proofOfPayment || undefined,
@@ -142,21 +152,21 @@ export function docToBooking(doc: any): BookingEntity {
     totalAmountUSD: Math.round(effectiveTotalPayment / 15500),
     finalPaymentAmount: effectiveTotalPayment,
     totalPaid: effectiveTotalPayment,
-    invoiceNumber: `INV-${doc.bookingCode || doc.id}`,
+    invoiceNumber: `INV-${String(doc.bookingCode ?? doc.id ?? '')}`,
     currency: doc.currency || 'IDR',
-    createdAt: doc.createdAt || new Date().toISOString(),
+    createdAt: toIsoOrStr(doc.createdAt) || new Date().toISOString(),
     details: parsedDetails,
     tourSnapshot: asObject<any>(doc.tourSnapshot, {}),
     discount: verifiedDiscount,
     promoCode: doc.promoCode || undefined,
     adminNotes: doc.adminNotes || undefined,
-    paidAt: doc.paidAt || undefined,
-    paymentId: doc.paymentId || undefined,
-    paymentIntentId: doc.paymentIntentId || undefined,
+    paidAt: toIsoOrStr(doc.paidAt),
+    paymentId: toOptStr(doc.paymentId),
+    paymentIntentId: toOptStr(doc.paymentIntentId),
     checkoutUrl: doc.checkoutUrl || undefined,
-    confirmedAt: doc.confirmedAt || undefined,
+    confirmedAt: toIsoOrStr(doc.confirmedAt),
     rejectReason: doc.rejectReason || undefined,
-    verificationHash: doc.verificationHash || undefined,
+    verificationHash: toOptStr(doc.verificationHash),
     tripId: parsedDetails.tripId || doc.serviceId || undefined,
     tripTitle: parsedDetails.tripTitle || doc.serviceName || undefined,
     batchId: parsedDetails.batchId || undefined,
