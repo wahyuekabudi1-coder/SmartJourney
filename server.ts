@@ -74,6 +74,12 @@ import {
   type InventoryProductType
 } from './src/utils/seasonalPricingEngine';
 import { executeRestoreBromoTour } from './server/db/migrations/restoreBromoTour';
+import {
+  CLEAN_CONFIRMATION_PHRASE,
+  auditTourCatalog,
+  createTourCatalogBackup,
+  executeCleanTourCatalog,
+} from './server/db/migrations/cleanTourCatalog';
 
 // Ensure any Google AI Studio container settings are loaded
 if (fs.existsSync('/app/.dev.env.json')) {
@@ -2192,6 +2198,124 @@ app.all('/api/admin/migrations/restore-bromo-tour', (_req, res) => {
     error: 'Method Not Allowed. Endpoint ini hanya menerima POST.',
     message: 'Method Not Allowed. Endpoint ini hanya menerima POST.',
   });
+});
+
+// -------------------------------------------------------------
+// GUARDED TOUR CATALOG CLEANUP ENDPOINTS (SUPER ADMINISTRATOR ONLY)
+// Strictly operates on the single active isolated DB (e.g. smartjourney_production),
+// requires verified backup download + HMAC backup token + confirmation phrase,
+// and NEVER modifies bookings, invoices, payments, auth, media, or non-tour services.
+// -------------------------------------------------------------
+async function verifyStrictSuperAdmin(req: express.Request): Promise<{ ok: boolean; error?: string }> {
+  const cred = extractAdminCredential(req);
+  let authoritativeRole = '';
+  const hydratedRole = (req as any)._verifiedAdminSession?.role;
+  if (typeof hydratedRole === 'string' && hydratedRole.trim().length > 0) {
+    authoritativeRole = normalizeRoleName(hydratedRole);
+  } else if (cred.token) {
+    const session = await sessionsRepo.getSession(cred.token);
+    if (session?.role) {
+      authoritativeRole = normalizeRoleName(session.role);
+    }
+  }
+  if (authoritativeRole !== 'Super Administrator') {
+    return {
+      ok: false,
+      error: 'Akses ditolak: tindakan pembersihan katalog tour hanya diizinkan untuk Super Administrator.',
+    };
+  }
+  const headerRole = (req.headers['x-admin-role'] || req.headers['x-role']) as string | undefined;
+  if (headerRole && typeof headerRole === 'string' && headerRole.trim().length > 0) {
+    if (normalizeRoleName(headerRole) !== 'Super Administrator') {
+      return {
+        ok: false,
+        error: 'Akses ditolak: peran aktif saat ini bukan Super Administrator.',
+      };
+    }
+  }
+  return { ok: true };
+}
+
+app.get('/api/admin/migrations/clean-tour-catalog/audit', requireAdminAuth, async (req, res) => {
+  try {
+    const authCheck = await verifyStrictSuperAdmin(req);
+    if (!authCheck.ok) {
+      return res.status(403).json({ ok: false, error: authCheck.error });
+    }
+    const report = await auditTourCatalog();
+    res.setHeader('Cache-Control', 'no-store');
+    return res.json({ ok: true, report });
+  } catch (err: any) {
+    return res.status(500).json({
+      ok: false,
+      error: err?.message || 'Gagal menjalankan audit katalog tour.',
+    });
+  }
+});
+
+app.post('/api/admin/migrations/clean-tour-catalog/backup', requireAdminAuth, async (req, res) => {
+  try {
+    const authCheck = await verifyStrictSuperAdmin(req);
+    if (!authCheck.ok) {
+      return res.status(403).json({ ok: false, error: authCheck.error });
+    }
+    const isServerless = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME);
+    const backupDir = isServerless ? '/tmp/smartjourney-backups' : path.resolve(process.cwd(), 'backups');
+    const backup = await createTourCatalogBackup({ backupDir });
+    res.setHeader('Cache-Control', 'no-store');
+    return res.json(backup);
+  } catch (err: any) {
+    return res.status(500).json({
+      ok: false,
+      error: err?.message || 'Gagal membuat backup katalog tour.',
+    });
+  }
+});
+
+app.post('/api/admin/migrations/clean-tour-catalog/execute', requireAdminAuth, async (req, res) => {
+  try {
+    const authCheck = await verifyStrictSuperAdmin(req);
+    if (!authCheck.ok) {
+      return res.status(403).json({ ok: false, error: authCheck.error });
+    }
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, any>;
+    const confirmationPhrase = String(body.confirmationPhrase || '').trim();
+    const backupToken = String(body.backupToken || '').trim();
+    const backupSha256 = String(body.backupSha256 || '').trim();
+
+    if (confirmationPhrase !== CLEAN_CONFIRMATION_PHRASE) {
+      return res.status(400).json({
+        ok: false,
+        error: `Frasa konfirmasi wajib "${CLEAN_CONFIRMATION_PHRASE}".`,
+      });
+    }
+    if (!backupToken || !backupSha256) {
+      return res.status(400).json({
+        ok: false,
+        error: 'Backup terverifikasi wajib dibuat dan diunduh sebelum penghapusan katalog tour.',
+      });
+    }
+
+    const isServerless = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME);
+    const backupDir = isServerless ? '/tmp/smartjourney-backups' : path.resolve(process.cwd(), 'backups');
+
+    const result = await executeCleanTourCatalog({
+      dryRun: false,
+      confirmationPhrase,
+      backupDir,
+      requireSignedBackupToken: {
+        backupToken,
+        backupSha256,
+      },
+    });
+    res.setHeader('Cache-Control', 'no-store');
+    return res.json(result);
+  } catch (err: any) {
+    return res.status(500).json({
+      ok: false,
+      error: err?.message || 'Gagal menjalankan pembersihan katalog tour.',
+    });
+  }
 });
 
 // -------------------------------------------------------------

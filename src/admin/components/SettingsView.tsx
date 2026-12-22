@@ -309,6 +309,124 @@ export default function SettingsView({
     }
   };
 
+  // ---------------------------------------------------------------------------
+  // SUPER ADMINISTRATOR BACKUP-FIRST CLEAN TOUR CATALOG CONTROL
+  // ---------------------------------------------------------------------------
+  const [cleanAudit, setCleanAudit] = useState<any | null>(null);
+  const [isAuditingCatalog, setIsAuditingCatalog] = useState(false);
+  const [cleanBackupReceipt, setCleanBackupReceipt] = useState<{
+    fileName: string;
+    sha256: string;
+    byteSize: number;
+    totalBackedUpDocuments: number;
+    backupToken: string;
+    databaseName: string;
+  } | null>(null);
+  const [isCreatingBackup, setIsCreatingBackup] = useState(false);
+  const [cleanConfirmInput, setCleanConfirmInput] = useState('');
+  const [isExecutingClean, setIsExecutingClean] = useState(false);
+  const [cleanResult, setCleanResult] = useState<any | null>(null);
+  const [cleanError, setCleanError] = useState<string | null>(null);
+
+  const handleAuditTourCatalog = async () => {
+    if (!isSuperAdmin) return;
+    setIsAuditingCatalog(true);
+    setCleanError(null);
+    setCleanResult(null);
+    try {
+      const res = await fetch('/api/admin/migrations/clean-tour-catalog/audit', {
+        method: 'GET',
+        headers: getAdminHeaders(),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.ok) {
+        throw new Error(data?.error || 'Gagal mengaudit katalog tour.');
+      }
+      setCleanAudit(data.report);
+      triggerToast(`Audit katalog tour selesai pada ${data.report?.databaseName}.`);
+    } catch (err: any) {
+      setCleanError(err?.message || 'Gagal mengaudit katalog tour.');
+    } finally {
+      setIsAuditingCatalog(false);
+    }
+  };
+
+  const handleDownloadCatalogBackup = async () => {
+    if (!isSuperAdmin) return;
+    setIsCreatingBackup(true);
+    setCleanError(null);
+    try {
+      const res = await fetch('/api/admin/migrations/clean-tour-catalog/backup', {
+        method: 'POST',
+        headers: getAdminHeaders(),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.ok || !data?.payload) {
+        throw new Error(data?.error || 'Gagal membuat backup katalog tour.');
+      }
+
+      // Trigger automatic JSON backup download for the Super Administrator
+      const blob = new Blob([JSON.stringify(data.payload, null, 2)], {
+        type: 'application/json;charset=utf-8',
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = data.fileName || 'tour-catalog-backup.json';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+
+      setCleanBackupReceipt({
+        fileName: data.fileName,
+        sha256: data.sha256,
+        byteSize: data.byteSize,
+        totalBackedUpDocuments: data.totalBackedUpDocuments,
+        backupToken: data.backupToken,
+        databaseName: data.databaseName,
+      });
+      triggerToast(`Backup terverifikasi (${data.totalBackedUpDocuments} dokumen) berhasil diunduh.`);
+    } catch (err: any) {
+      setCleanError(err?.message || 'Gagal membuat backup katalog tour.');
+    } finally {
+      setIsCreatingBackup(false);
+    }
+  };
+
+  const handleExecuteCleanCatalog = async () => {
+    if (!isSuperAdmin || !cleanBackupReceipt) return;
+    if (cleanConfirmInput.trim() !== 'CLEAN-TOUR-CATALOG') {
+      setCleanError('Ketik tepat "CLEAN-TOUR-CATALOG" untuk mengonfirmasi pembersihan.');
+      return;
+    }
+    setIsExecutingClean(true);
+    setCleanError(null);
+    try {
+      const res = await fetch('/api/admin/migrations/clean-tour-catalog/execute', {
+        method: 'POST',
+        headers: getAdminHeaders(),
+        body: JSON.stringify({
+          confirmationPhrase: cleanConfirmInput.trim(),
+          backupToken: cleanBackupReceipt.backupToken,
+          backupSha256: cleanBackupReceipt.sha256,
+        }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.ok) {
+        throw new Error(data?.error || data?.message || 'Gagal membersihkan katalog tour.');
+      }
+      setCleanResult(data);
+      setCleanConfirmInput('');
+      setCleanBackupReceipt(null);
+      triggerToast('Katalog tour berhasil dikosongkan. Seluruh booking, invoice, & pembayaran tetap utuh.');
+    } catch (err: any) {
+      setCleanError(err?.message || 'Gagal menjalankan pembersihan katalog tour.');
+    } finally {
+      setIsExecutingClean(false);
+    }
+  };
+
   return (
     <div className="space-y-6 text-left">
       {/* ------------------------------------------------------------------- */}
@@ -708,6 +826,118 @@ export default function SettingsView({
                           <div>PricingConfig: <strong>{restoreOutcome.verification.hasPricingConfig ? 'YES' : 'NO'}</strong></div>
                         </div>
                       )}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Super Administrator Backup-First Clean Tour Catalog Control */}
+              {isSuperAdmin && (
+                <div className={`${theme.card} border border-rose-500/30 rounded-2xl p-6 space-y-4`}>
+                  <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
+                    <div className="space-y-1">
+                      <span className="inline-flex items-center gap-1.5 text-[10px] font-mono uppercase tracking-wider font-bold text-rose-400">
+                        <ShieldAlert className="h-3.5 w-3.5" />
+                        <span>Catalog Maintenance • Super Administrator Only</span>
+                      </span>
+                      <h4 className={`text-sm font-black ${isDark ? 'text-white' : 'text-slate-900'}`}>
+                        Clean Tour Catalog (Backup-First)
+                      </h4>
+                      <p className={`text-xs ${theme.textSecondary} max-w-2xl`}>
+                        Mengaudit, mengunduh backup JSON terverifikasi SHA-256, lalu mengosongkan seluruh katalog tour lama
+                        (<span className="font-mono">tours</span>, <span className="font-mono">share_tours</span>, <span className="font-mono">batches</span>, dan konfigurasi tour yatim) pada database aktif.
+                        <strong> Tidak menyentuh</strong> booking, invoice, pembayaran ArtoPay, akun admin, media, maupun layanan non-tour.
+                      </p>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={handleAuditTourCatalog}
+                        disabled={isAuditingCatalog || isExecutingClean}
+                        className={`text-xs font-bold px-3.5 py-2 rounded-xl border cursor-pointer disabled:opacity-50 ${
+                          isDark
+                            ? 'border-neutral-700 text-neutral-200 hover:bg-neutral-800'
+                            : 'border-slate-300 text-slate-800 hover:bg-slate-100'
+                        }`}
+                      >
+                        {isAuditingCatalog ? 'Mengaudit...' : '1. Audit Katalog'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleDownloadCatalogBackup}
+                        disabled={isCreatingBackup || isExecutingClean}
+                        className="bg-amber-500 hover:bg-amber-400 text-neutral-950 font-black text-xs px-4 py-2 rounded-xl cursor-pointer disabled:opacity-50"
+                      >
+                        {isCreatingBackup ? 'Membuat Backup...' : '2. Unduh Backup JSON'}
+                      </button>
+                    </div>
+                  </div>
+
+                  {cleanError && (
+                    <div className="p-3 rounded-xl border border-rose-500/40 bg-rose-500/10 text-xs text-rose-400 font-semibold">
+                      {cleanError}
+                    </div>
+                  )}
+
+                  {cleanAudit && (
+                    <div className={`p-4 rounded-xl border text-xs space-y-2 ${isDark ? 'border-neutral-800 bg-neutral-950/60' : 'border-slate-200 bg-slate-50'}`}>
+                      <div className="flex flex-wrap justify-between gap-2 font-mono">
+                        <span>Database Aktif: <strong className="text-amber-500">{cleanAudit.databaseName}</strong> ({cleanAudit.environment})</span>
+                        <span>Total Target Hapus: <strong>{cleanAudit.totalDocumentsTargetedForDeletion}</strong> dokumen</span>
+                      </div>
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono text-[11px]">
+                        <div>Private/Main Tours: <strong>{cleanAudit.primaryCatalog?.tours?.total ?? 0}</strong></div>
+                        <div>Open Trip/ShareTour: <strong>{cleanAudit.primaryCatalog?.share_tours?.total ?? 0}</strong></div>
+                        <div>Batches: <strong>{cleanAudit.primaryCatalog?.batches?.total ?? 0}</strong></div>
+                        <div>Protected Bookings: <strong className="text-emerald-500">{cleanAudit.protectedCollections?.find((c: any) => c.collection === 'bookings')?.countBefore ?? 0}</strong></div>
+                      </div>
+                    </div>
+                  )}
+
+                  {cleanBackupReceipt && (
+                    <div className="p-4 rounded-xl border border-rose-500/40 bg-rose-500/10 space-y-3 text-xs">
+                      <div className="space-y-1">
+                        <p className="font-bold text-emerald-400">
+                          Backup terverifikasi siap: <span className="font-mono">{cleanBackupReceipt.fileName}</span> ({cleanBackupReceipt.totalBackedUpDocuments} dokumen)
+                        </p>
+                        <p className="font-mono text-[11px] opacity-80 break-all">
+                          DB: {cleanBackupReceipt.databaseName} • SHA-256: {cleanBackupReceipt.sha256}
+                        </p>
+                      </div>
+                      <div className="flex flex-col sm:flex-row gap-2">
+                        <input
+                          type="text"
+                          value={cleanConfirmInput}
+                          onChange={(e) => setCleanConfirmInput(e.target.value)}
+                          placeholder='Ketik CLEAN-TOUR-CATALOG untuk konfirmasi'
+                          className={`flex-1 px-3 py-2 rounded-lg border text-xs font-mono ${
+                            isDark
+                              ? 'bg-neutral-900 border-neutral-700 text-white'
+                              : 'bg-white border-slate-300 text-slate-900'
+                          }`}
+                        />
+                        <button
+                          type="button"
+                          onClick={handleExecuteCleanCatalog}
+                          disabled={isExecutingClean || cleanConfirmInput.trim() !== 'CLEAN-TOUR-CATALOG'}
+                          className="bg-rose-600 hover:bg-rose-500 text-white font-black text-xs px-4 py-2 rounded-lg cursor-pointer disabled:opacity-40"
+                        >
+                          {isExecutingClean ? 'Membersihkan...' : '3. Bersihkan Katalog Tour'}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {cleanResult && (
+                    <div className="p-4 rounded-xl border border-emerald-500/40 bg-emerald-500/10 text-xs space-y-2">
+                      <p className="font-bold text-emerald-400">{cleanResult.message}</p>
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono text-[11px]">
+                        <div>Tours tersisa: <strong>{cleanResult.after?.tours ?? 0}</strong></div>
+                        <div>Share Tours tersisa: <strong>{cleanResult.after?.share_tours ?? 0}</strong></div>
+                        <div>Batches tersisa: <strong>{cleanResult.after?.batches ?? 0}</strong></div>
+                        <div>Data dilindungi utuh: <strong>{cleanResult.protectedIntegrity?.allIntact ? '100% UTUH' : 'CEK'}</strong></div>
+                      </div>
                     </div>
                   )}
                 </div>
