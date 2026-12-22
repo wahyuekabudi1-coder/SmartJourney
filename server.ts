@@ -5868,10 +5868,12 @@ app.get([
     res.setHeader('Content-Length', String(pdfBuffer.length));
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-PDF-Request-Id', requestId);
     return res.status(200).end(pdfBuffer);
   } catch (error: any) {
     const errName = error?.name || 'Error';
-    const errMessage = error?.message || String(error);
+    const rawErrMessage = error?.message || String(error);
+    const safeErrMessage = sanitizeMongoError(rawErrMessage);
     console.error('[Invoice PDF Error]', {
       requestId,
       route: req.originalUrl || req.path,
@@ -5880,18 +5882,139 @@ app.get([
       bookingStatus: diagBookingStatus || 'unknown',
       paymentStatus: diagPaymentStatus || 'unknown',
       errorName: errName,
-      errorMessage: errMessage,
+      errorMessage: safeErrMessage,
       dataTypes,
       stack: error?.stack,
     });
+    res.setHeader('X-PDF-Request-Id', requestId);
     return res.status(500).json({
       error: 'Gagal menghasilkan dokumen PDF',
       code: 'PDF_GENERATION_FAILED',
       requestId,
       stage,
-      details: `${errName}: ${errMessage}`.slice(0, 240),
+      details: `${errName}: ${safeErrMessage}`.slice(0, 240),
     });
   }
+});
+
+// Read-only Admin PDF Runtime & Booking Diagnostics (zero mutation, zero PII)
+app.get('/api/admin/diagnostics/pdf', requireAdminAuth, requirePermission('manageBookings'), async (req, res) => {
+  const requestId = crypto.randomUUID();
+  const bookingCodeParam = safePdfStr(req.query.bookingCode, '');
+  const cwd = process.cwd();
+
+  const fontChecks = {
+    pdfkitPackageJson: fs.existsSync(path.join(cwd, 'node_modules', 'pdfkit', 'package.json')),
+    helveticaCjs: fs.existsSync(path.join(cwd, 'node_modules', 'pdfkit', 'js', 'standard-fonts', 'Helvetica.cjs')),
+    helveticaBoldCjs: fs.existsSync(path.join(cwd, 'node_modules', 'pdfkit', 'js', 'standard-fonts', 'HelveticaBold.cjs')),
+    standardFontsChunksDir: fs.existsSync(path.join(cwd, 'node_modules', 'pdfkit', 'js', 'standard-fonts', 'chunks')),
+    iccProfile: fs.existsSync(path.join(cwd, 'node_modules', 'pdfkit', 'js', 'data', 'sRGB_IEC61966_2_1.icc')),
+    logoPngAtCwd: fs.existsSync(path.join(cwd, 'public', 'logo.png')),
+  };
+
+  let pdfkitVersion = 'unknown';
+  try {
+    const pkgRaw = fs.readFileSync(path.join(cwd, 'node_modules', 'pdfkit', 'package.json'), 'utf8');
+    pdfkitVersion = JSON.parse(pkgRaw)?.version || 'unknown';
+  } catch {
+    pdfkitVersion = 'unreadable';
+  }
+
+  let smokeTest: { ok: boolean; bytes?: number; header?: string; error?: string } = { ok: false };
+  try {
+    const buf = await generatePrivateTourPdf({
+      bookingCode: 'DIAG-SMOKE',
+      bookingDate: '22 Desember 2026',
+      bookingStatus: 'Confirmed',
+      paymentStatus: 'Paid',
+      customer: { name: 'Diag Smoke', email: '-', phone: '-', pickupLocation: '-' },
+      trip: {
+        title: 'Diagnostic Smoke Test',
+        package: 'Private',
+        departureDate: '-',
+        duration: '1 Hari',
+        participantsCount: 1,
+        participantsNames: ['Diag Smoke'],
+        vehicleName: '-',
+        pickupLocation: '-',
+      },
+      payment: {
+        baseAmount: 0,
+        uniqueCode: 0,
+        discount: 0,
+        totalPaid: 0,
+        currency: 'IDR',
+        paidAt: '',
+        paymentDate: '-',
+        paymentId: 'DIAG',
+        paymentMethod: '-',
+      },
+    });
+    smokeTest = {
+      ok: isValidPdfBuffer(buf),
+      bytes: buf.length,
+      header: buf.subarray(0, 8).toString('ascii'),
+    };
+  } catch (smokeErr: any) {
+    smokeTest = {
+      ok: false,
+      error: `${smokeErr?.name || 'Error'}: ${sanitizeMongoError(smokeErr?.message || String(smokeErr))}`.slice(0, 240),
+    };
+  }
+
+  let bookingDiag: Record<string, any> | null = null;
+  if (bookingCodeParam) {
+    try {
+      const booking: any = await bookingsRepo.getByCode(bookingCodeParam);
+      if (!booking) {
+        bookingDiag = { found: false, bookingCode: bookingCodeParam };
+      } else {
+        const access = evaluateInvoicePdfAccess(booking, false);
+        bookingDiag = {
+          found: true,
+          bookingCode: safePdfStr(booking.bookingCode || booking.id, bookingCodeParam),
+          status: booking.status,
+          paymentStatus: booking.paymentStatus,
+          normalizedBookingStatus: access.bookingStatus,
+          normalizedPaymentStatus: access.paymentStatus,
+          canDownloadForCustomer: access.allowed,
+          hasConfirmedAt: Boolean(booking.confirmedAt),
+          hasPaidAt: Boolean(booking.paidAt),
+          hasVerificationHash: Boolean(booking.verificationHash),
+          hasTourSnapshot: Boolean(booking.tourSnapshot && typeof booking.tourSnapshot === 'object'),
+          fieldTypes: {
+            phone: describeValueType(booking.customerPhone ?? booking.phone),
+            email: describeValueType(booking.customerEmail ?? booking.email),
+            participantsNames: describeValueType(booking.participantsNames),
+            confirmedAt: describeValueType(booking.confirmedAt),
+            paidAt: describeValueType(booking.paidAt),
+            createdAt: describeValueType(booking.createdAt),
+            detailsPackage: describeValueType(booking.details?.package),
+            items: describeValueType(booking.items ?? booking.details?.items),
+          },
+        };
+      }
+    } catch (lookupErr: any) {
+      bookingDiag = {
+        found: false,
+        error: `${lookupErr?.name || 'Error'}: ${sanitizeMongoError(lookupErr?.message || String(lookupErr))}`.slice(0, 240),
+      };
+    }
+  }
+
+  return res.json({
+    requestId,
+    runtime: {
+      nodeVersion: process.version,
+      vercel: isVercelRuntime(),
+      vercelEnv: process.env.VERCEL_ENV || null,
+      cwd,
+      pdfkitVersion,
+    },
+    assets: fontChecks,
+    smokeTest,
+    booking: bookingDiag,
+  });
 });
 
 // TAHAP 9 & 10: Standalone Printable A4 Document / PDF Service (HTML Fallback)
