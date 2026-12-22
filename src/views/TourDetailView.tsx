@@ -617,7 +617,7 @@ export default function TourDetailView({ tourId, onBack }: TourDetailViewProps) 
           }}
         />
 
-        {/* 2. REORDERED BOOKING MODULE (Step 1 Date → Step 2 WNI/WNA → Step 3 Summary) */}
+        {/* 2. BOOKING MODULE + FULL DETAIL SECTIONS WITH STICKY FLOATING TOUR SUMMARY */}
         <BookingConfigurator
           mode="private"
           selectedDate={selectedDate}
@@ -636,11 +636,23 @@ export default function TourDetailView({ tourId, onBack }: TourDetailViewProps) 
           isPricingLoading={isPricingLoading}
           pricingError={pricingError}
           onProceed={handleProceedToBooking}
-        />
-
-        {/* 3. DETAIL INFORMASI PAKET */}
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-          <div className="lg:col-span-8 space-y-6">
+          tourMeta={{
+            name: tour.name,
+            image: galleryImages[0] || tour.image,
+            category: tour.category || 'Private Tour',
+            duration: tour.duration,
+            location: tour.location,
+            wniStartingPriceFormatted: baseStartingPricing?.wniAvailable
+              ? formatIDR(baseStartingPricing.wniUnitPriceIDR)
+              : null,
+            wnaStartingPriceFormatted: baseStartingPricing?.wnaAvailable
+              ? formatIDR(baseStartingPricing.wnaUnitPriceIDR)
+              : null,
+            highlights: Array.isArray(tour.highlights) ? tour.highlights : []
+          }}
+        >
+          {/* 3. DETAIL INFORMASI PAKET (inside left column so right summary stays sticky throughout) */}
+          <div className="space-y-6">
             {/* Overview & Highlights */}
             <section className="bg-white rounded-2xl border border-[#E2E8E5] p-5 sm:p-6 shadow-xs space-y-5">
               <div className="space-y-2">
@@ -813,49 +825,47 @@ export default function TourDetailView({ tourId, onBack }: TourDetailViewProps) 
               </section>
             )}
           </div>
+        </BookingConfigurator>
 
-          {/* Right Rail: Other Services Shortcuts */}
-          <aside className="lg:col-span-4 space-y-4">
-            <div className="bg-white rounded-2xl border border-[#E2E8E5] p-5 shadow-xs space-y-3">
-              <h3 className="text-sm font-bold text-gray-900">Layanan Terkait Lainnya</h3>
-              <div className="space-y-2">
-                <button
-                  type="button"
-                  onClick={() => setPage('airport')}
-                  className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-gray-200 hover:border-[#315B4F] flex items-center justify-between text-xs sm:text-sm font-medium text-gray-700 cursor-pointer transition-colors"
-                >
-                  <span className="flex items-center gap-2">
-                    <Plane className="w-4 h-4 text-[#315B4F]" />
-                    Airport Transfer (SUB / YIA)
-                  </span>
-                  <ArrowRight className="w-4 h-4 text-gray-400" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setPage('taxi')}
-                  className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-gray-200 hover:border-[#315B4F] flex items-center justify-between text-xs sm:text-sm font-medium text-gray-700 cursor-pointer transition-colors"
-                >
-                  <span className="flex items-center gap-2">
-                    <Route className="w-4 h-4 text-[#315B4F]" />
-                    Executive Intercity Taxi
-                  </span>
-                  <ArrowRight className="w-4 h-4 text-gray-400" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setPage('car-rental')}
-                  className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-gray-200 hover:border-[#315B4F] flex items-center justify-between text-xs sm:text-sm font-medium text-gray-700 cursor-pointer transition-colors"
-                >
-                  <span className="flex items-center gap-2">
-                    <Car className="w-4 h-4 text-[#315B4F]" />
-                    Car Rental with Driver
-                  </span>
-                  <ArrowRight className="w-4 h-4 text-gray-400" />
-                </button>
-              </div>
-            </div>
-          </aside>
-        </div>
+        {/* Other Services Shortcuts */}
+        <section className="bg-white rounded-2xl border border-[#E2E8E5] p-5 shadow-xs space-y-3">
+          <h3 className="text-sm font-bold text-gray-900">Layanan Terkait Lainnya</h3>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            <button
+              type="button"
+              onClick={() => setPage('airport')}
+              className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-gray-200 hover:border-[#315B4F] flex items-center justify-between text-xs sm:text-sm font-medium text-gray-700 cursor-pointer transition-colors"
+            >
+              <span className="flex items-center gap-2 min-w-0">
+                <Plane className="w-4 h-4 text-[#315B4F] shrink-0" />
+                <span className="truncate">Airport Transfer (SUB / YIA)</span>
+              </span>
+              <ArrowRight className="w-4 h-4 text-gray-400 shrink-0" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setPage('taxi')}
+              className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-gray-200 hover:border-[#315B4F] flex items-center justify-between text-xs sm:text-sm font-medium text-gray-700 cursor-pointer transition-colors"
+            >
+              <span className="flex items-center gap-2 min-w-0">
+                <Route className="w-4 h-4 text-[#315B4F] shrink-0" />
+                <span className="truncate">Executive Intercity Taxi</span>
+              </span>
+              <ArrowRight className="w-4 h-4 text-gray-400 shrink-0" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setPage('car-rental')}
+              className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-gray-200 hover:border-[#315B4F] flex items-center justify-between text-xs sm:text-sm font-medium text-gray-700 cursor-pointer transition-colors"
+            >
+              <span className="flex items-center gap-2 min-w-0">
+                <Car className="w-4 h-4 text-[#315B4F] shrink-0" />
+                <span className="truncate">Car Rental with Driver</span>
+              </span>
+              <ArrowRight className="w-4 h-4 text-gray-400 shrink-0" />
+            </button>
+          </div>
+        </section>
 
         {/* Similar Tours */}
         {similarTours.length > 0 && (
@@ -913,7 +923,7 @@ export default function TourDetailView({ tourId, onBack }: TourDetailViewProps) 
         />
       </div>
 
-      {/* Mobile Sticky Bottom Bar */}
+      {/* Mobile Sticky Bottom Bar + Expandable Summary Sheet */}
       <BookingStickyBar
         summaryText={stickySummaryText}
         totalFormatted={
@@ -925,6 +935,33 @@ export default function TourDetailView({ tourId, onBack }: TourDetailViewProps) 
         }
         ctaLabel={canProceedToForm ? 'Lanjutkan' : 'Pilih Tanggal'}
         onCtaClick={canProceedToForm ? handleProceedToBooking : scrollToBooking}
+        summaryDetails={{
+          tourName: tour.name,
+          image: galleryImages[0] || tour.image,
+          category: tour.category || 'Private Tour',
+          duration: tour.duration,
+          dateLabel: selectedDate || 'Belum dipilih',
+          participantLabel:
+            mixedPricing.totalPax > 0
+              ? wniCount > 0
+                ? `${wniCount} WNI (${mixedPricing.totalPax} orang)`
+                : `${wnaCount} WNA (${mixedPricing.totalPax} orang)`
+              : 'Belum dipilih',
+          wniStartingPriceFormatted: baseStartingPricing?.wniAvailable
+            ? formatIDR(baseStartingPricing.wniUnitPriceIDR)
+            : null,
+          wnaStartingPriceFormatted: baseStartingPricing?.wnaAvailable
+            ? formatIDR(baseStartingPricing.wnaUnitPriceIDR)
+            : null,
+          statusLabel: isPricingLoading
+            ? 'Menghitung...'
+            : pricingError
+              ? 'Gagal memuat tarif'
+              : mixedPricing.pricingPublished
+                ? 'Tersedia'
+                : 'Belum dipublikasikan',
+          highlights: Array.isArray(tour.highlights) ? tour.highlights : []
+        }}
       />
 
       {/* Lightbox */}

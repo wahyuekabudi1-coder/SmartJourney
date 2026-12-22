@@ -1,8 +1,10 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Calendar,
+  Check,
   ChevronLeft,
   ChevronRight,
+  Compass,
   Minus,
   Plus,
   AlertCircle,
@@ -75,6 +77,21 @@ export interface BookingConfiguratorProps {
   pricingError?: string | null;
   onProceed: () => void;
   isProceedDisabled?: boolean;
+  /** Real tour/trip metadata displayed at the top of the sticky summary card */
+  tourMeta?: TourSummaryMeta;
+  /** Detail sections rendered in the left column so the summary stays sticky across the entire page */
+  children?: React.ReactNode;
+}
+
+export interface TourSummaryMeta {
+  name: string;
+  image?: string;
+  category?: string;
+  duration?: string;
+  location?: string;
+  wniStartingPriceFormatted?: string | null;
+  wnaStartingPriceFormatted?: string | null;
+  highlights?: string[];
 }
 
 const MONTH_NAMES_ID = [
@@ -122,8 +139,14 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
   isPricingLoading = false,
   pricingError = null,
   onProceed,
-  isProceedDisabled = false
+  isProceedDisabled = false,
+  tourMeta,
+  children
 }) => {
+  const [summaryImgFailed, setSummaryImgFailed] = useState(false);
+  useEffect(() => {
+    setSummaryImgFailed(false);
+  }, [tourMeta?.image]);
   const todayIso = useMemo(() => getTodayIsoLocal(), []);
   const activeBatch = useMemo(
     () => availableBatches.find((b) => b.id === selectedBatchId) || null,
@@ -309,14 +332,14 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
   return (
     <section
       id="booking-section"
-      className="scroll-mt-24 grid grid-cols-1 lg:grid-cols-12 gap-6 items-start"
+      className="scroll-mt-28 grid grid-cols-1 lg:grid-cols-12 gap-6 items-start"
     >
-      {/* Left Column: Step 1 (Date) + Step 2 (WNI & WNA) */}
-      <div className="lg:col-span-7 xl:col-span-8 space-y-5">
+      {/* Left Column: Step 1 (Date) + Step 2 (WNI & WNA) + optional detail sections */}
+      <div className="lg:col-span-7 xl:col-span-8 space-y-6 min-w-0">
         {/* LANGKAH 1 — PILIH TANGGAL */}
         <div
           id="booking-step-date"
-          className="scroll-mt-24 bg-white rounded-2xl border border-[#E2E8E5] p-5 sm:p-6 shadow-xs"
+          className="scroll-mt-28 bg-white rounded-2xl border border-[#E2E8E5] p-5 sm:p-6 shadow-xs"
         >
           <div className="flex items-start justify-between gap-3 mb-4">
             <div className="space-y-1">
@@ -874,19 +897,96 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
             </p>
           )}
         </div>
+
+        {/* Full tour detail sections stay in the left column so the summary remains sticky beside them */}
+        {children}
       </div>
 
-      {/* Right Column: LANGKAH 3 — RINGKASAN HARGA BOOKING (Sticky on Desktop) */}
-      <aside id="booking-summary-card" className="scroll-mt-24 lg:col-span-5 xl:col-span-4 lg:sticky lg:top-24">
-        <div className="bg-white rounded-2xl border border-[#E2E8E5] p-5 sm:p-6 shadow-sm space-y-4">
-          <div className="pb-3 border-b border-gray-100">
-            <h2 className="text-base sm:text-lg font-bold text-gray-900">
-              {l.step3Title}
-            </h2>
-            <p className="text-xs text-gray-500 mt-0.5">
-              Harga resmi sesuai konfigurasi aktif saat ini.
-            </p>
-          </div>
+      {/* Right Column: Sticky Floating Tour & Booking Summary (Desktop) */}
+      <aside
+        id="booking-summary-card"
+        aria-label="Ringkasan Tour dan Harga Booking"
+        className="scroll-mt-28 lg:col-span-5 xl:col-span-4 lg:self-start lg:sticky lg:top-24 min-w-0"
+      >
+        <div className="bg-white rounded-2xl border border-[#E2E8E5] shadow-sm overflow-hidden lg:max-h-[calc(100vh-7rem)] flex flex-col">
+          {/* Natural green top hairline accent matching Smart Journey identity */}
+          <div className="h-1 w-full bg-[#315B4F] shrink-0" aria-hidden="true" />
+
+          <div className="p-5 sm:p-6 space-y-4 overflow-y-auto overscroll-contain">
+            {tourMeta && (
+              <div className="pb-4 border-b border-gray-100 space-y-3">
+                <div className="flex items-start gap-3">
+                  {tourMeta.image && !summaryImgFailed ? (
+                    <img
+                      src={tourMeta.image}
+                      alt={tourMeta.name}
+                      referrerPolicy="no-referrer"
+                      onError={() => setSummaryImgFailed(true)}
+                      className="w-16 h-16 rounded-xl object-cover shrink-0 bg-[#EFF3F1]"
+                    />
+                  ) : (
+                    <div
+                      className="w-16 h-16 rounded-xl bg-[#EFF3F1] text-[#315B4F] flex items-center justify-center shrink-0"
+                      aria-hidden="true"
+                    >
+                      <Compass className="w-6 h-6" />
+                    </div>
+                  )}
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <p className="text-[11px] font-medium text-[#315B4F] truncate">
+                      {[tourMeta.category, tourMeta.duration].filter(Boolean).join(' · ') || 'Ringkasan Tour'}
+                    </p>
+                    <h3 className="text-sm font-bold text-gray-900 leading-snug line-clamp-2">
+                      {tourMeta.name}
+                    </h3>
+                    {tourMeta.location && (
+                      <p className="text-[11px] text-gray-500 truncate">{tourMeta.location}</p>
+                    )}
+                  </div>
+                </div>
+
+                {(tourMeta.wniStartingPriceFormatted || tourMeta.wnaStartingPriceFormatted) && (
+                  <div className="grid grid-cols-2 gap-2 pt-2 border-t border-gray-100">
+                    {tourMeta.wniStartingPriceFormatted && (
+                      <div className="min-w-0">
+                        <p className="text-[10px] font-medium text-gray-500">Mulai WNI</p>
+                        <p className="text-xs font-bold text-[#315B4F] tabular-nums truncate">
+                          {tourMeta.wniStartingPriceFormatted}
+                        </p>
+                      </div>
+                    )}
+                    {tourMeta.wnaStartingPriceFormatted && (
+                      <div className="min-w-0">
+                        <p className="text-[10px] font-medium text-gray-500">Mulai WNA</p>
+                        <p className="text-xs font-bold text-[#315B4F] tabular-nums truncate">
+                          {tourMeta.wnaStartingPriceFormatted}
+                        </p>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {Array.isArray(tourMeta.highlights) && tourMeta.highlights.length > 0 && (
+                  <ul className="space-y-1.5 pt-2 border-t border-gray-100">
+                    {tourMeta.highlights.slice(0, 3).map((item, idx) => (
+                      <li key={idx} className="flex items-start gap-2 text-xs text-gray-600 leading-snug">
+                        <Check className="w-3.5 h-3.5 text-[#315B4F] shrink-0 mt-0.5" />
+                        <span className="line-clamp-2">{item}</span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
+
+            <div className="pb-3 border-b border-gray-100">
+              <h2 className="text-base sm:text-lg font-bold text-gray-900">
+                {l.step3Title}
+              </h2>
+              <p className="text-xs text-gray-500 mt-0.5">
+                Harga resmi sesuai konfigurasi aktif saat ini.
+              </p>
+            </div>
 
           <dl className="space-y-2.5 text-sm">
             <div className="flex items-start justify-between gap-3">
@@ -1017,6 +1117,7 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
           <p className="text-[11px] text-gray-400 text-center">
             Harga final akan diverifikasi ulang oleh server saat pesanan dibuat.
           </p>
+          </div>
         </div>
       </aside>
 

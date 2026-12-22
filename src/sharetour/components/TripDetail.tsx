@@ -429,7 +429,7 @@ export default function TripDetail({
         }}
       />
 
-      {/* 2. REORDERED BOOKING MODULE (Step 1 Active Batch → Step 2 WNI/WNA → Step 3 Summary) */}
+      {/* 2. BOOKING MODULE + FULL DETAIL SECTIONS WITH STICKY FLOATING TOUR SUMMARY */}
       <BookingConfigurator
         mode="shared"
         selectedDate={selectedDate}
@@ -448,9 +448,22 @@ export default function TripDetail({
         isPricingLoading={isPricingLoading}
         pricingError={pricingError}
         onProceed={handleProceed}
-      />
-
-      {/* 3. DETAIL INFORMASI PAKET */}
+        tourMeta={{
+          name: t(trip.title),
+          image: galleryImages[0] || trip.coverImage,
+          category: "Open Trip",
+          duration: t(trip.duration),
+          location: t(trip.location),
+          wniStartingPriceFormatted: baseStartingPricing?.wniAvailable
+            ? formatIDR(baseStartingPricing.wniUnitPriceIDR)
+            : null,
+          wnaStartingPriceFormatted: baseStartingPricing?.wnaAvailable
+            ? formatIDR(baseStartingPricing.wnaUnitPriceIDR)
+            : null,
+          highlights: highlightText ? [t(highlightText)] : []
+        }}
+      >
+      {/* 3. DETAIL INFORMASI PAKET (inside left column so right summary stays sticky throughout) */}
       <div className="space-y-6">
         {/* Overview & Highlight */}
         <section className="bg-white rounded-2xl border border-[#E2E8E5] p-5 sm:p-6 shadow-xs grid grid-cols-1 md:grid-cols-12 gap-6">
@@ -686,6 +699,7 @@ export default function TripDetail({
           </section>
         )}
       </div>
+      </BookingConfigurator>
 
       {/* Reviews */}
       <CustomerReviewsSection
@@ -744,7 +758,7 @@ export default function TripDetail({
         </section>
       )}
 
-      {/* Mobile Sticky Bottom Bar */}
+      {/* Mobile Sticky Bottom Bar + Expandable Summary Sheet */}
       <BookingStickyBar
         summaryText={stickySummaryText}
         totalFormatted={
@@ -756,6 +770,33 @@ export default function TripDetail({
         }
         ctaLabel={canProceed ? "Lanjutkan" : "Pilih Jadwal"}
         onCtaClick={canProceed ? handleProceed : scrollToBooking}
+        summaryDetails={{
+          tourName: t(trip.title),
+          image: galleryImages[0] || trip.coverImage,
+          category: "Open Trip",
+          duration: t(trip.duration),
+          dateLabel: selectedDate || "Belum dipilih",
+          participantLabel:
+            mixedPricing.totalPax > 0
+              ? wniCount > 0
+                ? `${wniCount} WNI (${mixedPricing.totalPax} orang)`
+                : `${wnaCount} WNA (${mixedPricing.totalPax} orang)`
+              : "Belum dipilih",
+          wniStartingPriceFormatted: baseStartingPricing?.wniAvailable
+            ? formatIDR(baseStartingPricing.wniUnitPriceIDR)
+            : null,
+          wnaStartingPriceFormatted: baseStartingPricing?.wnaAvailable
+            ? formatIDR(baseStartingPricing.wnaUnitPriceIDR)
+            : null,
+          statusLabel: isPricingLoading
+            ? "Menghitung..."
+            : pricingError
+              ? "Gagal memuat tarif"
+              : mixedPricing.pricingPublished
+                ? "Tersedia"
+                : "Belum dipublikasikan",
+          highlights: highlightText ? [t(highlightText)] : []
+        }}
       />
 
       {/* Lightbox */}
