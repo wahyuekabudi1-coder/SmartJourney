@@ -287,9 +287,13 @@ export function createAdminServicesRouter({
         });
       }
 
+      const rawSelectedVehicles = req.body?.selectedVehiclesByPax;
+      const wniSelectedVehicles = rawSelectedVehicles?.wni || (rawSelectedVehicles && !rawSelectedVehicles.wni && !rawSelectedVehicles.wna ? rawSelectedVehicles : undefined);
+      const wnaSelectedVehicles = rawSelectedVehicles?.wna || (rawSelectedVehicles && !rawSelectedVehicles.wni && !rawSelectedVehicles.wna ? rawSelectedVehicles : undefined);
+
       const vehicleConflictReport = detectVehicleCapacityConflicts(pricingConfig?.vehicleCapacityRules);
-      const wniRows = generatePricingSimulation(pricingConfig, 'WNI', customPaxList, surchargeMultiplier, departureDate);
-      const wnaRows = generatePricingSimulation(pricingConfig, 'WNA', customPaxList, surchargeMultiplier, departureDate);
+      const wniRows = generatePricingSimulation(pricingConfig, 'WNI', customPaxList, surchargeMultiplier, departureDate, wniSelectedVehicles);
+      const wnaRows = generatePricingSimulation(pricingConfig, 'WNA', customPaxList, surchargeMultiplier, departureDate, wnaSelectedVehicles);
 
       return res.json({
         valid: true,
@@ -316,6 +320,9 @@ export function createAdminServicesRouter({
       const serviceTypeLower = rawServiceType.toLowerCase();
       const serviceId = String(req.body?.serviceId || '').trim();
       const batchId = req.body?.batchId ? String(req.body.batchId).trim() : '';
+      const selectedVehicleRuleId = typeof req.body?.selectedVehicleRuleId === 'string' && req.body.selectedVehicleRuleId.trim()
+        ? req.body.selectedVehicleRuleId.trim()
+        : null;
       const rawNatInput = String(req.body?.nationalityType || req.body?.category || '').trim().toUpperCase();
       if (rawNatInput === 'MIXED') {
         return res.status(400).json({
@@ -410,7 +417,7 @@ export function createAdminServicesRouter({
           sanitizedTour.pricingConfig.vehicleCapacityRules.length > 0
         ) {
           const vehicleReport = detectVehicleCapacityConflicts(sanitizedTour.pricingConfig.vehicleCapacityRules);
-          if (vehicleReport.hasConflicts || vehicleReport.hasUnconfirmed) {
+          if (vehicleReport.hasConflicts || vehicleReport.hasUnconfirmed || vehicleReport.invalidRules.length > 0) {
             return res.status(400).json({
               error: 'Konfigurasi rentang kapasitas kendaraan untuk paket ini belum dikonfirmasi Admin.',
               code: 'VEHICLE_RANGE_UNCONFIRMED'
@@ -447,30 +454,60 @@ export function createAdminServicesRouter({
           wniCount,
           wnaCount,
           effectiveMultiplier,
-          normalizedSelectedDate || null
+          normalizedSelectedDate || null,
+          selectedVehicleRuleId
         );
 
         let mixed = baseMixed;
         if (useSeasonalEngine && seasonalData && seasonalData.seasonal.isSeasonalOverride) {
-          const applied = applySeasonalPriceToMixedQuote({
-            baseWniUnitIDR: baseMixed.wniUnitPriceIDR,
-            baseWnaUnitIDR: baseMixed.wnaUnitPriceIDR,
-            baseWniSubtotalIDR: baseMixed.wniSubtotalIDR,
-            baseWnaSubtotalIDR: baseMixed.wnaSubtotalIDR,
-            wniCount: baseMixed.wniCount,
-            wnaCount: baseMixed.wnaCount,
-            seasonal: seasonalData.seasonal,
-          });
-          mixed = {
-            ...baseMixed,
-            wniUnitPriceIDR: applied.wniUnitPriceIDR,
-            wnaUnitPriceIDR: applied.wnaUnitPriceIDR,
-            wniSubtotalIDR: applied.wniSubtotalIDR,
-            wnaSubtotalIDR: applied.wnaSubtotalIDR,
-            totalPriceIDR: applied.totalPriceIDR,
-            totalPriceUSD: Math.round(applied.totalPriceIDR / 16000),
-            surchargeMultiplier: 1.0,
-          };
+          const seasonalVehicleOptions = Array.isArray(baseMixed.availableVehicleOptions)
+            ? baseMixed.availableVehicleOptions.map(opt => {
+                const appliedOpt = applySeasonalPriceToMixedQuote({
+                  baseWniUnitIDR: wniCount > 0 ? opt.pricePerPersonIDR : 0,
+                  baseWnaUnitIDR: wnaCount > 0 ? opt.pricePerPersonIDR : 0,
+                  baseWniSubtotalIDR: wniCount > 0 ? opt.totalSellingIDR : 0,
+                  baseWnaSubtotalIDR: wnaCount > 0 ? opt.totalSellingIDR : 0,
+                  wniCount,
+                  wnaCount,
+                  seasonal: seasonalData!.seasonal,
+                });
+                const optUnit = wniCount > 0 ? appliedOpt.wniUnitPriceIDR : appliedOpt.wnaUnitPriceIDR;
+                return {
+                  ...opt,
+                  totalSellingIDR: appliedOpt.totalPriceIDR,
+                  pricePerPersonIDR: optUnit,
+                };
+              })
+            : undefined;
+
+          if (!baseMixed.requiresVehicleSelection) {
+            const applied = applySeasonalPriceToMixedQuote({
+              baseWniUnitIDR: baseMixed.wniUnitPriceIDR,
+              baseWnaUnitIDR: baseMixed.wnaUnitPriceIDR,
+              baseWniSubtotalIDR: baseMixed.wniSubtotalIDR,
+              baseWnaSubtotalIDR: baseMixed.wnaSubtotalIDR,
+              wniCount: baseMixed.wniCount,
+              wnaCount: baseMixed.wnaCount,
+              seasonal: seasonalData.seasonal,
+            });
+            mixed = {
+              ...baseMixed,
+              wniUnitPriceIDR: applied.wniUnitPriceIDR,
+              wnaUnitPriceIDR: applied.wnaUnitPriceIDR,
+              wniSubtotalIDR: applied.wniSubtotalIDR,
+              wnaSubtotalIDR: applied.wnaSubtotalIDR,
+              totalPriceIDR: applied.totalPriceIDR,
+              totalPriceUSD: Math.round(applied.totalPriceIDR / 16000),
+              surchargeMultiplier: 1.0,
+              availableVehicleOptions: seasonalVehicleOptions,
+            };
+          } else {
+            mixed = {
+              ...baseMixed,
+              surchargeMultiplier: 1.0,
+              availableVehicleOptions: seasonalVehicleOptions,
+            };
+          }
         }
 
         const legacyUnitIDR = nationalityType === 'WNI' ? mixed.wniUnitPriceIDR : mixed.wnaUnitPriceIDR;
@@ -500,6 +537,10 @@ export function createAdminServicesRouter({
           pricingPublished: mixed.pricingPublished,
           unavailableReasons: mixed.unavailableReasons,
           highSeasonInfo: mixed.highSeasonInfo || null,
+          selectedVehicleRuleId: mixed.selectedVehicleRuleId || null,
+          selectedVehicleName: mixed.selectedVehicleName || null,
+          requiresVehicleSelection: Boolean(mixed.requiresVehicleSelection),
+          availableVehicleOptions: mixed.availableVehicleOptions || [],
           seasonalPricing: seasonalData ? seasonalData.seasonal : null,
           dateAvailability: seasonalData ? seasonalData.availability : null
         });

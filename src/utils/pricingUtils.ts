@@ -12,6 +12,7 @@
 import {
   ServicePricingConfig,
   PublicServicePricing,
+  PublicVehicleOption,
   calculateServicePricing,
   calculateFromPublicPricing,
   calculateMixedGroupServicePricing,
@@ -49,6 +50,10 @@ export interface TourPricingResult {
   highSeasonLabel?: string | null;
   highSeasonSurchargePerPaxIDR?: number;
   highSeasonSurchargeTotalIDR?: number;
+  selectedVehicleRuleId?: string | null;
+  selectedVehicleName?: string | null;
+  requiresVehicleSelection?: boolean;
+  availableVehicleOptions?: PublicVehicleOption[];
   vehicleConflict?: string | null;
   isVehicleRangeConfirmed?: boolean;
 }
@@ -97,18 +102,37 @@ export function calculatePrivateTourPricing(
   nationalityType: 'WNI' | 'WNA' | 'WNA_CHINA' | 'WNA_EUROPE' = 'WNI',
   pax: number = 1,
   surchargeMultiplier: number = 1.0,
-  departureDate?: string | null
+  departureDate?: string | null,
+  selectedVehicleRuleId?: string | null
 ): TourPricingResult {
   const safePax = Math.max(1, Math.floor(Number(pax) || 1));
   const mult = Math.max(1.0, Number(surchargeMultiplier) || 1.0);
 
   // Dynamic Pricing Config (Server-Side / Admin Full Config — published only)
   if (tour?.pricingConfig && tour.pricingConfig.method && !tour.pricingConfig.isPricingDraft) {
-    const res = calculateServicePricing(tour.pricingConfig, safePax, nationalityType, mult, departureDate);
+    const res = calculateServicePricing(
+      tour.pricingConfig,
+      safePax,
+      nationalityType,
+      mult,
+      departureDate,
+      selectedVehicleRuleId
+    );
     const totalPriceIDR = Math.round(res.totalSellingIDR);
     const unitPriceIDR = Math.round(res.pricePerPersonIDR);
     const unitPriceUSD = unitPriceIDR > 0 ? Math.round(unitPriceIDR / EXCHANGE_RATE_USD_TO_IDR) : 0;
     const totalPriceUSD = totalPriceIDR > 0 ? Math.round(totalPriceIDR / EXCHANGE_RATE_USD_TO_IDR) : 0;
+    const sanitizedOptions: PublicVehicleOption[] | undefined =
+      Array.isArray(res.availableVehicleOptions) && res.availableVehicleOptions.length > 0
+        ? res.availableVehicleOptions.map((o) => ({
+            id: o.id,
+            name: o.name,
+            minPax: o.minPax,
+            maxPax: o.maxPax,
+            totalSellingIDR: Math.round(o.totalSellingIDR),
+            pricePerPersonIDR: Math.round(o.pricePerPersonIDR)
+          }))
+        : undefined;
     return {
       unitPriceUSD,
       unitPriceIDR,
@@ -124,6 +148,10 @@ export function calculatePrivateTourPricing(
       highSeasonLabel: res.highSeasonLabel,
       highSeasonSurchargePerPaxIDR: res.highSeasonSurchargePerPaxIDR,
       highSeasonSurchargeTotalIDR: res.highSeasonSurchargeTotalIDR,
+      selectedVehicleRuleId: res.selectedVehicleRuleId || null,
+      selectedVehicleName: res.selectedVehicleName || null,
+      requiresVehicleSelection: Boolean(res.requiresVehicleSelection),
+      ...(sanitizedOptions ? { availableVehicleOptions: sanitizedOptions } : {}),
       vehicleConflict: res.vehicleConflict,
       isVehicleRangeConfirmed: res.isVehicleRangeConfirmed
     };
@@ -329,6 +357,10 @@ export interface MixedTourPricingResult {
     surchargeWnaIDR: number;
     surchargeTotalIDR: number;
   } | null;
+  selectedVehicleRuleId?: string | null;
+  selectedVehicleName?: string | null;
+  requiresVehicleSelection?: boolean;
+  availableVehicleOptions?: PublicVehicleOption[];
   vehicleConflict?: string | null;
   seasonalPricing?: EffectiveSeasonalPriceResult | null;
   dateAvailability?: {
@@ -462,7 +494,8 @@ export function calculateMixedPrivateTourPricing(
   wniCountInput: number,
   wnaCountInput: number,
   surchargeMultiplier: number = 1.0,
-  departureDate?: string | null
+  departureDate?: string | null,
+  selectedVehicleRuleIdInput?: string | null
 ): MixedTourPricingResult {
   const wniCount = Math.max(0, Math.floor(Number(wniCountInput) || 0));
   const wnaCount = Math.max(0, Math.floor(Number(wnaCountInput) || 0));
@@ -470,19 +503,50 @@ export function calculateMixedPrivateTourPricing(
   const tierPax = Math.max(1, totalPax);
   const mult = Math.max(1.0, Number(surchargeMultiplier) || 1.0);
 
-  const wniRateRes = calculatePrivateTourPricing(tour, 'WNI', tierPax, mult, departureDate);
-  const wnaRateRes = calculatePrivateTourPricing(tour, 'WNA', tierPax, mult, departureDate);
+  const wniRateRes = calculatePrivateTourPricing(
+    tour,
+    'WNI',
+    tierPax,
+    mult,
+    departureDate,
+    selectedVehicleRuleIdInput
+  );
+  const wnaRateRes = calculatePrivateTourPricing(
+    tour,
+    'WNA',
+    tierPax,
+    mult,
+    departureDate,
+    selectedVehicleRuleIdInput
+  );
 
-  const wniAvailable = wniRateRes.unitPriceIDR > 0 && !wniRateRes.vehicleConflict;
-  const wnaAvailable = wnaRateRes.unitPriceIDR > 0 && !wnaRateRes.vehicleConflict;
+  // When alternative vehicles require explicit selection, the category IS configured & available
+  // (it simply awaits user/admin vehicle selection rather than showing "price unavailable").
+  const wniHasSelectableVehicles = Boolean(
+    wniRateRes.requiresVehicleSelection &&
+      Array.isArray(wniRateRes.availableVehicleOptions) &&
+      wniRateRes.availableVehicleOptions.length > 1
+  );
+  const wnaHasSelectableVehicles = Boolean(
+    wnaRateRes.requiresVehicleSelection &&
+      Array.isArray(wnaRateRes.availableVehicleOptions) &&
+      wnaRateRes.availableVehicleOptions.length > 1
+  );
 
-  let wniUnitPriceIDR = wniAvailable ? Math.round(wniRateRes.unitPriceIDR) : 0;
-  let wnaUnitPriceIDR = wnaAvailable ? Math.round(wnaRateRes.unitPriceIDR) : 0;
+  const wniAvailable = (wniRateRes.unitPriceIDR > 0 || wniHasSelectableVehicles) && !wniRateRes.vehicleConflict;
+  const wnaAvailable = (wnaRateRes.unitPriceIDR > 0 || wnaHasSelectableVehicles) && !wnaRateRes.vehicleConflict;
+
+  let wniUnitPriceIDR = wniRateRes.unitPriceIDR > 0 && !wniRateRes.vehicleConflict ? Math.round(wniRateRes.unitPriceIDR) : 0;
+  let wnaUnitPriceIDR = wnaRateRes.unitPriceIDR > 0 && !wnaRateRes.vehicleConflict ? Math.round(wnaRateRes.unitPriceIDR) : 0;
   let wniSubtotalIDR = 0;
   let wnaSubtotalIDR = 0;
   let totalPriceIDR = 0;
   let highSeasonInfo: MixedTourPricingResult['highSeasonInfo'] = null;
   let vehicleConflict: string | null = null;
+  let requiresVehicleSelection = false;
+  let selectedVehicleRuleId: string | null = null;
+  let selectedVehicleName: string | null = null;
+  let availableVehicleOptions: PublicVehicleOption[] | undefined = undefined;
 
   // Authoritative mixed-group calculation for automatic cost-based pricing:
   // Shared components (Jeep capacity, Shuttle, Toll) counted ONCE for totalPax = wniCount + wnaCount.
@@ -492,8 +556,32 @@ export function calculateMixedPrivateTourPricing(
     Boolean(!hasFullAutoConfig && tour?.publicPricing && tour.publicPricing.method === 'automatic' && tour.publicPricing.isPublished !== false);
 
   if (totalPax > 0 && wniCount > 0 && wnaCount > 0 && hasFullAutoConfig && wniAvailable && wnaAvailable) {
-    const autoMix = calculateMixedGroupServicePricing(tour.pricingConfig!, wniCount, wnaCount, mult, departureDate);
-    if (autoMix.vehicleConflict) {
+    const autoMix = calculateMixedGroupServicePricing(
+      tour.pricingConfig!,
+      wniCount,
+      wnaCount,
+      mult,
+      departureDate,
+      selectedVehicleRuleIdInput
+    );
+    if (Array.isArray(autoMix.availableVehicleOptions) && autoMix.availableVehicleOptions.length > 0) {
+      availableVehicleOptions = autoMix.availableVehicleOptions.map((o) => ({
+        id: o.id,
+        name: o.name,
+        minPax: o.minPax,
+        maxPax: o.maxPax,
+        totalSellingIDR: Math.round(o.totalSellingIDR),
+        pricePerPersonIDR: Math.round(o.pricePerPersonIDR)
+      }));
+    }
+    if (autoMix.requiresVehicleSelection) {
+      requiresVehicleSelection = true;
+      wniUnitPriceIDR = 0;
+      wnaUnitPriceIDR = 0;
+      wniSubtotalIDR = 0;
+      wnaSubtotalIDR = 0;
+      totalPriceIDR = 0;
+    } else if (autoMix.vehicleConflict) {
       vehicleConflict = autoMix.vehicleConflict;
       wniUnitPriceIDR = 0;
       wnaUnitPriceIDR = 0;
@@ -501,6 +589,8 @@ export function calculateMixedPrivateTourPricing(
       wnaSubtotalIDR = 0;
       totalPriceIDR = 0;
     } else {
+      selectedVehicleRuleId = autoMix.selectedVehicleRuleId || null;
+      selectedVehicleName = autoMix.selectedVehicleName || null;
       wniUnitPriceIDR = autoMix.wniUnitPriceIDR;
       wnaUnitPriceIDR = autoMix.wnaUnitPriceIDR;
       wniSubtotalIDR = autoMix.wniSubtotalIDR;
@@ -532,10 +622,18 @@ export function calculateMixedPrivateTourPricing(
   } else {
     // Pure single-nationality uses exact pricing engine total (zero rounding drift);
     // tiered/manual mixed uses unitPrice(tierPax) * count per category.
-    wniSubtotalIDR = wniCount > 0 && wniAvailable
+    const activeRateRes = wnaCount > 0 && wniCount === 0 ? wnaRateRes : wniRateRes;
+    if (totalPax > 0) {
+      requiresVehicleSelection = Boolean(activeRateRes.requiresVehicleSelection);
+      selectedVehicleRuleId = activeRateRes.selectedVehicleRuleId || null;
+      selectedVehicleName = activeRateRes.selectedVehicleName || null;
+      availableVehicleOptions = activeRateRes.availableVehicleOptions;
+    }
+
+    wniSubtotalIDR = wniCount > 0 && wniAvailable && !wniRateRes.requiresVehicleSelection
       ? (wnaCount === 0 ? Math.round(wniRateRes.totalPriceIDR) : wniUnitPriceIDR * wniCount)
       : 0;
-    wnaSubtotalIDR = wnaCount > 0 && wnaAvailable
+    wnaSubtotalIDR = wnaCount > 0 && wnaAvailable && !wnaRateRes.requiresVehicleSelection
       ? (wniCount === 0 ? Math.round(wnaRateRes.totalPriceIDR) : wnaUnitPriceIDR * wnaCount)
       : 0;
     totalPriceIDR = wniSubtotalIDR + wnaSubtotalIDR;
@@ -614,6 +712,10 @@ export function calculateMixedPrivateTourPricing(
     tierPreview: preview.items,
     unavailableReasons,
     highSeasonInfo,
+    selectedVehicleRuleId,
+    selectedVehicleName,
+    requiresVehicleSelection,
+    ...(availableVehicleOptions && availableVehicleOptions.length > 0 ? { availableVehicleOptions } : {}),
     vehicleConflict
   };
 }
@@ -720,6 +822,7 @@ export async function fetchAuthoritativePricingQuote(
     date?: string;
     wniCount: number;
     wnaCount: number;
+    selectedVehicleRuleId?: string | null;
   },
   signal?: AbortSignal
 ): Promise<MixedTourPricingResult> {
@@ -732,6 +835,7 @@ export async function fetchAuthoritativePricingQuote(
       serviceId: params.serviceId,
       ...(params.batchId ? { batchId: params.batchId } : {}),
       ...(params.date ? { date: params.date } : {}),
+      ...(params.selectedVehicleRuleId ? { selectedVehicleRuleId: params.selectedVehicleRuleId } : {}),
       wniCount: Math.max(0, Math.floor(Number(params.wniCount) || 0)),
       wnaCount: Math.max(0, Math.floor(Number(params.wnaCount) || 0))
     })
@@ -763,6 +867,13 @@ export async function fetchAuthoritativePricingQuote(
     hasTieredPricing: false,
     tierPreview: [],
     unavailableReasons: Array.isArray(data?.unavailableReasons) ? data.unavailableReasons : [],
+    highSeasonInfo: data?.highSeasonInfo || null,
+    selectedVehicleRuleId: data?.selectedVehicleRuleId || null,
+    selectedVehicleName: data?.selectedVehicleName || null,
+    requiresVehicleSelection: Boolean(data?.requiresVehicleSelection),
+    ...(Array.isArray(data?.availableVehicleOptions) && data.availableVehicleOptions.length > 0
+      ? { availableVehicleOptions: data.availableVehicleOptions }
+      : {}),
     seasonalPricing: data?.seasonalPricing || null,
     dateAvailability: data?.dateAvailability || null
   };

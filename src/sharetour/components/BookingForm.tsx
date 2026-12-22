@@ -43,6 +43,8 @@ interface BookingFormProps {
   initialUnitPriceIDR?: number;
   surchargeMultiplier?: number;
   nationalityType?: "WNI" | "WNA" | "WNA_CHINA" | "WNA_EUROPE" | null;
+  selectedVehicleRuleId?: string;
+  selectedVehicleName?: string;
   onBack: () => void;
   onSuccess: (booking: Booking) => void;
 }
@@ -71,6 +73,8 @@ export default function BookingForm({
   expectedTotalPriceIDR,
   surchargeMultiplier = 1.0,
   nationalityType = "WNI",
+  selectedVehicleRuleId,
+  selectedVehicleName,
   onBack,
   onSuccess
 }: BookingFormProps) {
@@ -151,6 +155,7 @@ export default function BookingForm({
   const [payLoading, setPayLoading] = useState(false);
   const [serverQuote, setServerQuote] = useState<MixedTourPricingResult | null>(null);
   const [isPricingLoading, setIsPricingLoading] = useState(false);
+  const [chosenVehicleRuleId, setChosenVehicleRuleId] = useState<string | null>(selectedVehicleRuleId || null);
 
   const isWniActive = selectedCategory === "WNI";
   const isWnaActive = selectedCategory === "WNA";
@@ -220,7 +225,8 @@ export default function BookingForm({
         batchId: !isPrivate ? batch?.id : undefined,
         date: selectedDepartureDate || undefined,
         wniCount,
-        wnaCount
+        wnaCount,
+        selectedVehicleRuleId: chosenVehicleRuleId || undefined
       },
       controller.signal
     )
@@ -239,22 +245,32 @@ export default function BookingForm({
       active = false;
       controller.abort();
     };
-  }, [isPrivate, sanitizedTrip?.id, batch?.id, selectedDepartureDate, wniCount, wnaCount, totalPax]);
+  }, [isPrivate, sanitizedTrip?.id, batch?.id, selectedDepartureDate, wniCount, wnaCount, totalPax, chosenVehicleRuleId]);
 
   const mixedPricing = useMemo(() => {
     if (serverQuote && serverQuote.wniCount === wniCount && serverQuote.wnaCount === wnaCount) {
       return serverQuote;
     }
     if (isPrivate) {
-      return calculateMixedPrivateTourPricing(sanitizedTrip, wniCount, wnaCount, surchargeMultiplier);
+      return calculateMixedPrivateTourPricing(
+        sanitizedTrip,
+        wniCount,
+        wnaCount,
+        surchargeMultiplier,
+        selectedDepartureDate || null,
+        chosenVehicleRuleId
+      );
     }
     return calculateMixedShareTourPricing(sanitizedTrip, batch, wniCount, wnaCount);
-  }, [serverQuote, isPrivate, sanitizedTrip, batch, wniCount, wnaCount, surchargeMultiplier]);
+  }, [serverQuote, isPrivate, sanitizedTrip, batch, wniCount, wnaCount, surchargeMultiplier, selectedDepartureDate, chosenVehicleRuleId]);
 
   // Clear stale override when user edits counts
   useEffect(() => {
     setConfirmedTotalOverrideIDR(undefined);
     setPriceChangedState(null);
+    if (wniCount !== initialSplit.wni || wnaCount !== initialSplit.wna) {
+      setChosenVehicleRuleId(null);
+    }
   }, [wniCount, wnaCount]);
 
   const effectiveExpectedTotalIDR = confirmedTotalOverrideIDR ?? mixedPricing.totalPriceIDR;
@@ -333,6 +349,11 @@ export default function BookingForm({
       return;
     }
 
+    if (mixedPricing.requiresVehicleSelection) {
+      setErrorMsg("Silakan pilih kendaraan terlebih dahulu untuk jumlah peserta ini.");
+      return;
+    }
+
     setLoading(true);
     setErrorMsg("");
 
@@ -342,6 +363,8 @@ export default function BookingForm({
     });
 
     const expectedToSend = overrideExpectedIDR ?? effectiveExpectedTotalIDR;
+    const effectiveVehicleRuleId = mixedPricing.selectedVehicleRuleId || chosenVehicleRuleId || undefined;
+    const effectiveVehicleName = mixedPricing.selectedVehicleName || selectedVehicleName || undefined;
 
     try {
       const payload: any = {
@@ -350,6 +373,12 @@ export default function BookingForm({
         bookingType: isPrivate ? "private" : "shared",
         tourBookingType: isPrivate ? "private" : "shared",
         departureDate: selectedDepartureDate,
+        ...(effectiveVehicleRuleId ? { selectedVehicleRuleId: effectiveVehicleRuleId } : {}),
+        ...(effectiveVehicleName ? { selectedVehicleName: effectiveVehicleName } : {}),
+        details: {
+          ...(effectiveVehicleRuleId ? { selectedVehicleRuleId: effectiveVehicleRuleId } : {}),
+          ...(effectiveVehicleName ? { vehicleName: effectiveVehicleName, selectedVehicleName: effectiveVehicleName } : {})
+        },
         fullName: name.trim(),
         customerName: name.trim(),
         email: email.toLowerCase().trim(),
@@ -388,6 +417,8 @@ export default function BookingForm({
           wniCount,
           wnaCount,
           wnaRegion: wnaCount > 0 ? wnaRegion : undefined,
+          ...(effectiveVehicleRuleId ? { selectedVehicleRuleId: effectiveVehicleRuleId } : {}),
+          ...(effectiveVehicleName ? { selectedVehicleName: effectiveVehicleName } : {}),
           promoCode: appliedPromo?.code || undefined,
           discountAmount: appliedPromo?.discount || 0
         },
@@ -1115,6 +1146,48 @@ export default function BookingForm({
                   </div>
                 </div>
 
+                {/* Alternative Vehicle Selection when >1 confirmed vehicle matches pax count */}
+                {isPrivate &&
+                  mixedPricing.availableVehicleOptions &&
+                  mixedPricing.availableVehicleOptions.length > 1 && (
+                    <div className="pt-4 border-t border-gray-100 space-y-2.5">
+                      <div>
+                        <p className="text-xs font-bold text-gray-800">Pilih Kendaraan</p>
+                        <p className="text-[11px] text-gray-500">
+                          Tersedia beberapa pilihan armada untuk {totalPax} peserta. Pilih salah satu kendaraan untuk menentukan tarif final.
+                        </p>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        {mixedPricing.availableVehicleOptions.map((opt) => {
+                          const isChosen = (mixedPricing.selectedVehicleRuleId || chosenVehicleRuleId) === opt.id;
+                          return (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              onClick={() => setChosenVehicleRuleId(opt.id)}
+                              className={`text-left p-3 rounded-xl border-2 transition-all cursor-pointer ${
+                                isChosen
+                                  ? "border-[#315B4F] bg-[#F6FAF8]"
+                                  : "border-gray-200 bg-white hover:border-[#315B4F]/60"
+                              }`}
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-xs font-bold text-gray-900">{opt.name}</span>
+                                <span className="text-xs font-bold text-[#315B4F] tabular-nums">
+                                  {formatIDR(opt.totalSellingIDR)}
+                                </span>
+                              </div>
+                              <div className="flex items-center justify-between text-[11px] text-gray-500 mt-0.5">
+                                <span>{opt.minPax}–{opt.maxPax} peserta</span>
+                                <span className="tabular-nums">{formatIDR(opt.pricePerPersonIDR)}/pax</span>
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
                 {/* Companion Names */}
                 {totalPax > 1 && (
                   <div className="pt-4 border-t border-gray-100 space-y-3">
@@ -1191,6 +1264,14 @@ export default function BookingForm({
                     <dt className="text-gray-500">Tanggal Keberangkatan</dt>
                     <dd className="font-semibold text-gray-900 tabular-nums">{formatDateID(selectedDepartureDate)}</dd>
                   </div>
+                  {(mixedPricing.selectedVehicleName || selectedVehicleName) && (
+                    <div className="py-2.5 flex justify-between gap-4">
+                      <dt className="text-gray-500">Kendaraan</dt>
+                      <dd className="font-semibold text-gray-900 text-right">
+                        {mixedPricing.selectedVehicleName || selectedVehicleName}
+                      </dd>
+                    </div>
+                  )}
                   {companionNames.length > 0 && (
                     <div className="py-2.5 flex justify-between gap-4">
                       <dt className="text-gray-500">Pendamping</dt>

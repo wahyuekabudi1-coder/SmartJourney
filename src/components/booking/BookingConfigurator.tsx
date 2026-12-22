@@ -12,6 +12,7 @@ import {
   CheckCircle2,
   Users,
   ArrowRight,
+  Car,
   Info,
   X
 } from 'lucide-react';
@@ -59,6 +60,9 @@ export interface BookingConfiguratorProps {
   onChangeWnaRegion: (region: 'WNA_CHINA' | 'WNA_EUROPE') => void;
   /** Authoritative mixed pricing result from pricingUtils */
   pricing: MixedTourPricingResult;
+  /** Selected alternative vehicle rule ID when >1 confirmed vehicle matches pax count */
+  selectedVehicleRuleId?: string | null;
+  onSelectVehicleRuleId?: (ruleId: string) => void;
   /** Format IDR amount using app's currency formatter */
   formatIDR: (amountIDR: number) => string;
   /** Labels (Indonesian default, customizable for i18n) */
@@ -152,6 +156,8 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
   wnaRegion,
   onChangeWnaRegion,
   pricing,
+  selectedVehicleRuleId = null,
+  onSelectVehicleRuleId,
   formatIDR,
   labels,
   isPricingLoading = false,
@@ -337,6 +343,7 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
     totalPax > 0 &&
     !isPricingLoading &&
     !pricingError &&
+    !pricing.requiresVehicleSelection &&
     pricing.totalPriceIDR > 0 &&
     !hasInvalidSelectedCategory &&
     !isProceedDisabled;
@@ -1082,6 +1089,77 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
             </div>
           )}
 
+          {/* Alternative Vehicle Selector (shown whenever >1 confirmed vehicle matches pax & category) */}
+          {hasSelectedDate &&
+            totalPax > 0 &&
+            pricing.availableVehicleOptions &&
+            pricing.availableVehicleOptions.length > 1 &&
+            onSelectVehicleRuleId && (
+              <div
+                id="booking-vehicle-selector"
+                className="mt-5 pt-5 border-t border-gray-100 space-y-3"
+              >
+                <div className="space-y-0.5">
+                  <h3 className="text-sm font-bold text-gray-900 flex items-center gap-2">
+                    <Car className="w-4 h-4 text-[#315B4F]" />
+                    <span>Pilih Kendaraan</span>
+                  </h3>
+                  <p className="text-xs text-gray-500">
+                    Untuk {totalPax} peserta ({isWniActive ? 'WNI' : 'WNA'}), tersedia {pricing.availableVehicleOptions.length} pilihan armada. Pilih kendaraan yang diinginkan untuk menampilkan harga final.
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  {pricing.availableVehicleOptions.map((opt) => {
+                    const activeId = pricing.selectedVehicleRuleId || selectedVehicleRuleId;
+                    const isChosen = activeId === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => onSelectVehicleRuleId(opt.id)}
+                        data-testid={`vehicle-option-${opt.id}`}
+                        className={`text-left p-4 rounded-xl border-2 transition-all cursor-pointer flex flex-col justify-between gap-2.5 ${
+                          isChosen
+                            ? 'border-[#315B4F] bg-[#F6FAF8] shadow-xs'
+                            : 'border-gray-200 bg-white hover:border-[#315B4F]/60'
+                        }`}
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="flex items-start gap-2.5 min-w-0">
+                            <span
+                              className={`mt-0.5 w-4 h-4 rounded-full border-2 flex items-center justify-center shrink-0 ${
+                                isChosen ? 'border-[#315B4F] bg-white' : 'border-gray-300 bg-white'
+                              }`}
+                            >
+                              {isChosen && <span className="w-2 h-2 rounded-full bg-[#315B4F]" />}
+                            </span>
+                            <div className="min-w-0">
+                              <p className="text-sm font-bold text-gray-900 truncate">{opt.name}</p>
+                              <p className="text-[11px] text-gray-500">
+                                Kapasitas {opt.minPax}–{opt.maxPax} peserta
+                              </p>
+                            </div>
+                          </div>
+                          {isChosen && (
+                            <span className="text-[11px] font-bold text-[#315B4F] shrink-0">Dipilih</span>
+                          )}
+                        </div>
+                        <div className="pl-6 pt-2 border-t border-gray-200/70 flex items-baseline justify-between gap-2">
+                          <span className="text-sm font-bold text-[#315B4F] tabular-nums">
+                            {formatIDR(opt.totalSellingIDR)}
+                          </span>
+                          <span className="text-[11px] text-gray-500 tabular-nums">
+                            {formatIDR(opt.pricePerPersonIDR)} /orang
+                          </span>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
           {mode === 'shared' && activeBatch && (
             <p className="mt-3 text-xs text-gray-500 flex items-center gap-1.5">
               <Users className="w-3.5 h-3.5 text-[#315B4F]" />
@@ -1282,18 +1360,31 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
               <span className="font-semibold text-gray-800 tabular-nums">{totalPax} orang</span>
             </div>
 
+            {(pricing.selectedVehicleName || pricing.requiresVehicleSelection) && totalPax > 0 && (
+              <div className="flex items-center justify-between text-xs text-gray-500 gap-2">
+                <span>Kendaraan</span>
+                <span className={`font-semibold text-right ${pricing.requiresVehicleSelection ? 'text-amber-700' : 'text-gray-900'}`}>
+                  {pricing.requiresVehicleSelection
+                    ? 'Belum dipilih'
+                    : pricing.selectedVehicleName}
+                </span>
+              </div>
+            )}
+
             <div className="flex items-center justify-between text-xs text-gray-500">
               <span>Status Harga</span>
-              <span className={`font-semibold ${pricing.pricingPublished && !hasInvalidSelectedCategory && !pricingError ? 'text-[#315B4F]' : 'text-amber-700'}`}>
+              <span className={`font-semibold ${pricing.pricingPublished && !hasInvalidSelectedCategory && !pricingError && !pricing.requiresVehicleSelection ? 'text-[#315B4F]' : 'text-amber-700'}`}>
                 {isPricingLoading
                   ? 'Menghitung...'
                   : pricingError
                     ? 'Gagal memuat tarif'
-                    : !pricing.pricingPublished
-                      ? 'Belum dipublikasikan'
-                      : hasInvalidSelectedCategory
-                        ? 'Kategori belum tersedia'
-                        : 'Tersedia'}
+                    : pricing.requiresVehicleSelection
+                      ? 'Menunggu pilihan kendaraan'
+                      : !pricing.pricingPublished
+                        ? 'Belum dipublikasikan'
+                        : hasInvalidSelectedCategory
+                          ? 'Kategori belum tersedia'
+                          : 'Tersedia'}
               </span>
             </div>
           </dl>
@@ -1303,9 +1394,11 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
             <span className="text-xl sm:text-2xl font-bold text-[#315B4F] tabular-nums" data-testid="total-booking-value">
               {isPricingLoading
                 ? 'Menghitung...'
-                : pricing.totalPriceIDR > 0
-                  ? formatIDR(pricing.totalPriceIDR)
-                  : formatIDR(0)}
+                : pricing.requiresVehicleSelection
+                  ? 'Pilih kendaraan'
+                  : pricing.totalPriceIDR > 0
+                    ? formatIDR(pricing.totalPriceIDR)
+                    : formatIDR(0)}
             </span>
           </div>
 
@@ -1320,6 +1413,12 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
           )}
           {hasSelectedDate && totalPax === 0 && (
             <p className="text-xs text-gray-500">{l.selectGuestPrompt}</p>
+          )}
+          {hasSelectedDate && totalPax > 0 && pricing.requiresVehicleSelection && (
+            <div className="rounded-xl bg-slate-50 border border-slate-200 p-3 text-xs text-slate-700 flex items-start gap-2">
+              <Info className="w-4 h-4 text-[#315B4F] shrink-0 mt-0.5" />
+              <span>Pilih kendaraan yang diinginkan pada bagian <strong>Pilih Kendaraan</strong> untuk menghitung harga final dan melanjutkan pemesanan.</span>
+            </div>
           )}
           {hasSelectedDate && pricing.unavailableReasons.length > 0 && (
             <div className="rounded-xl bg-amber-50 border border-amber-200 p-3 text-xs text-amber-900 space-y-1">

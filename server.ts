@@ -1812,9 +1812,15 @@ function deriveReferencePricesFromConfig(pricingConfig: ServicePricingConfig): {
     : 1;
   const wniRes = calculateServicePricing(pricingConfig, refPax, 'WNI', 1.0);
   const wnaRes = calculateServicePricing(pricingConfig, refPax, 'WNA', 1.0);
+  const wniFromOptions = wniRes.requiresVehicleSelection && wniRes.availableVehicleOptions?.length
+    ? Math.min(...wniRes.availableVehicleOptions.map(o => o.pricePerPersonIDR).filter(v => v > 0))
+    : 0;
+  const wnaFromOptions = wnaRes.requiresVehicleSelection && wnaRes.availableVehicleOptions?.length
+    ? Math.min(...wnaRes.availableVehicleOptions.map(o => o.pricePerPersonIDR).filter(v => v > 0))
+    : 0;
   return {
-    wniIDR: Math.round(wniRes.pricePerPersonIDR || wniRes.totalSellingIDR || 0),
-    wnaIDR: Math.round(wnaRes.pricePerPersonIDR || wnaRes.totalSellingIDR || 0)
+    wniIDR: Math.round(wniRes.pricePerPersonIDR || wniRes.totalSellingIDR || wniFromOptions || 0),
+    wnaIDR: Math.round(wnaRes.pricePerPersonIDR || wnaRes.totalSellingIDR || wnaFromOptions || 0)
   };
 }
 
@@ -4926,7 +4932,7 @@ app.post('/api/bookings', async (req, res) => {
             const vehicleReport = detectVehicleCapacityConflicts(
               resolvedPricingSource.pricingConfig.vehicleCapacityRules
             );
-            if (vehicleReport.hasConflicts || vehicleReport.hasUnconfirmed) {
+            if (vehicleReport.hasConflicts || vehicleReport.hasUnconfirmed || vehicleReport.invalidRules.length > 0) {
               return res.status(400).json({
                 error: 'Konfigurasi rentang kapasitas kendaraan untuk paket ini belum dikonfirmasi Admin sehingga belum dapat dipesan.',
                 code: 'VEHICLE_RANGE_UNCONFIRMED'
@@ -4972,13 +4978,26 @@ app.post('/api/bookings', async (req, res) => {
             return res.status(400).json({ error: 'Minimal harus ada 1 peserta WNI atau WNA.' });
           }
 
+          const selectedVehicleRuleId = String(
+            payload.selectedVehicleRuleId || payload.details?.selectedVehicleRuleId || ''
+          ).trim() || null;
+
           const baseMixedTourPricing = calculateMixedPrivateTourPricing(
             resolvedPricingSource,
             ptWniCount,
             ptWnaCount,
             serverMultiplier,
-            selectedDate || null
+            selectedDate || null,
+            selectedVehicleRuleId
           );
+
+          if (baseMixedTourPricing.requiresVehicleSelection) {
+            return res.status(400).json({
+              error: 'Silakan pilih kendaraan terlebih dahulu untuk jumlah peserta ini.',
+              code: 'VEHICLE_SELECTION_REQUIRED',
+              availableVehicleOptions: baseMixedTourPricing.availableVehicleOptions || []
+            });
+          }
 
           let mixedTourPricing = baseMixedTourPricing;
           if (usePtSeasonalEngine && ptSeasonalResolved.seasonal.isSeasonalOverride) {
@@ -5036,6 +5055,8 @@ app.post('/api/bookings', async (req, res) => {
                 wnaSubtotalIDR: mixedTourPricing.wnaSubtotalIDR,
                 totalPriceIDR: mixedTourPricing.totalPriceIDR,
                 surchargeMultiplier: mixedTourPricing.surchargeMultiplier,
+                selectedVehicleRuleId: mixedTourPricing.selectedVehicleRuleId || null,
+                selectedVehicleName: mixedTourPricing.selectedVehicleName || null,
                 seasonalPricing: ptSeasonalResolved.seasonal
               }
             });
@@ -5058,7 +5079,9 @@ app.post('/api/bookings', async (req, res) => {
             tourId: resolvedTour.id,
             tourName: resolvedTitle,
             duration: payload.details?.duration || resolvedTour.duration || '1 Hari',
-            vehicleName: payload.details?.vehicleName || 'Standard Private Tourism Vehicle',
+            vehicleName: mixedTourPricing.selectedVehicleName || payload.details?.vehicleName || 'Standard Private Tourism Vehicle',
+            ...(mixedTourPricing.selectedVehicleRuleId ? { selectedVehicleRuleId: mixedTourPricing.selectedVehicleRuleId } : {}),
+            ...(mixedTourPricing.selectedVehicleName ? { selectedVehicleName: mixedTourPricing.selectedVehicleName } : {}),
             startingPriceIDR: resolvedPricingSource.startingPriceIDR,
             wnaPriceIDR: resolvedPricingSource.wnaPriceIDR,
             unitPriceIDR: effectiveUnitIDR,
@@ -5088,6 +5111,8 @@ app.post('/api/bookings', async (req, res) => {
               totalPriceIDR: mixedTourPricing.totalPriceIDR,
               surchargeMultiplier: mixedTourPricing.surchargeMultiplier,
               matchedTierLabel: mixedTourPricing.matchedTierLabel,
+              ...(mixedTourPricing.selectedVehicleRuleId ? { selectedVehicleRuleId: mixedTourPricing.selectedVehicleRuleId } : {}),
+              ...(mixedTourPricing.selectedVehicleName ? { selectedVehicleName: mixedTourPricing.selectedVehicleName } : {}),
               seasonalPricingSnapshot: ptSeasonalResolved.seasonal,
               capturedAt: new Date().toISOString()
             },

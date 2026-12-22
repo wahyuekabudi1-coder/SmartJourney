@@ -76,13 +76,44 @@ export interface VehicleCapacityConflict {
   ruleBRange: string;
   overlapStart: number;
   overlapEnd: number;
+  isConfirmedAlternative?: boolean;
   message: string;
 }
 
+export interface VehicleOptionQuote {
+  id: string;
+  name: string;
+  participantCategory: ParticipantCategory;
+  minPax: number;
+  maxPax: number;
+  costPerVehicleIDR: number;
+  totalModalIDR: number;
+  totalSellingIDR: number;
+  pricePerPersonIDR: number;
+  profitIDR: number;
+  highSeasonApplied?: boolean;
+  highSeasonSurchargeTotalIDR?: number;
+}
+
+export interface PublicVehicleOption {
+  id: string;
+  name: string;
+  minPax: number;
+  maxPax: number;
+  totalSellingIDR: number;
+  pricePerPersonIDR: number;
+}
+
 export interface VehicleCapacityConflictReport {
+  /** True ONLY when invalid rules or UNCONFIRMED overlapping rules exist. Confirmed alternative ranges do NOT set this true. */
   hasConflicts: boolean;
   hasUnconfirmed: boolean;
+  /** True when two or more confirmed vehicle rules intentionally cover overlapping pax counts as selectable alternatives. */
+  hasAlternatives: boolean;
+  /** Unconfirmed overlapping rules that still require Admin confirmation. */
   conflicts: VehicleCapacityConflict[];
+  /** Confirmed overlapping rules treated as valid, selectable alternative vehicle options (neutral info, never fatal error). */
+  alternativeRanges: VehicleCapacityConflict[];
   unconfirmedRules: VehicleCapacityRule[];
   invalidRules: string[];
 }
@@ -194,6 +225,8 @@ export interface PricingCalculationResult {
   selectedVehicleName?: string | null;
   selectedVehicleCostIDR?: number;
   isVehicleRangeConfirmed?: boolean;
+  requiresVehicleSelection?: boolean;
+  availableVehicleOptions?: VehicleOptionQuote[];
   vehicleConflict?: string | null;
   totalSellingIDR: number;
   pricePerPersonIDR: number;
@@ -304,14 +337,18 @@ export const COST_COMPONENT_TEMPLATES: Record<string, { label: string; descripti
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 /**
- * Detects overlapping pax ranges, invalid bounds, and unconfirmed vehicle capacity rules
- * separately for WNI and WNA so ambiguous vehicle tiers NEVER silently guess a price.
+ * Validates vehicle capacity rules separately by participant category (WNI vs WNA; 'all' applies to both).
+ * - Structural errors (empty name, min < 1, max < min, negative cost) are ALWAYS hard errors (`invalidRules`).
+ * - Overlapping ranges where BOTH rules are confirmed by Admin are returned as neutral `alternativeRanges`
+ *   (valid selectable vehicle choices — NEVER treated as fatal errors).
+ * - Overlapping ranges where at least one rule is NOT confirmed yet are returned in `conflicts` so Admin can confirm them.
  */
 export function detectVehicleCapacityConflicts(
   rules?: VehicleCapacityRule[] | null
 ): VehicleCapacityConflictReport {
   const list = Array.isArray(rules) ? rules : [];
   const conflicts: VehicleCapacityConflict[] = [];
+  const alternativeRanges: VehicleCapacityConflict[] = [];
   const unconfirmedRules: VehicleCapacityRule[] = [];
   const invalidRules: string[] = [];
 
@@ -328,8 +365,8 @@ export function detectVehicleCapacityConflicts(
     if (!Number.isFinite(min) || min < 1) {
       invalidRules.push(`Rentang kendaraan "${label}": batas minimal peserta harus >= 1.`);
     }
-    if (!Number.isFinite(max) || max < min) {
-      invalidRules.push(`Rentang kendaraan "${label}": batas maksimal (${max}) harus >= minimal (${min}).`);
+    if (!Number.isFinite(max) || max < 1 || (Number.isFinite(min) && max < min)) {
+      invalidRules.push(`Rentang kendaraan "${label}": batas maksimal (${Number.isFinite(max) ? max : 'kosong'}) harus >= minimal (${Number.isFinite(min) ? min : 'kosong'}).`);
     }
     if (!Number.isFinite(cost) || cost < 0) {
       invalidRules.push(`Biaya kendaraan "${label}" tidak boleh bernilai negatif.`);
@@ -339,6 +376,8 @@ export function detectVehicleCapacityConflicts(
     }
   }
 
+  // Strictly compare WNI with WNI (+ 'all'), and WNA with WNA (+ 'all').
+  // Never compare WNI-only rules against WNA-only rules.
   for (const nationality of ['WNI', 'WNA'] as const) {
     const applicable = list.filter((r) => {
       const cat = String(r.participantCategory || 'all').trim().toUpperCase();
@@ -353,7 +392,16 @@ export function detectVehicleCapacityConflicts(
         const aMax = Math.floor(Number(a.maxPax));
         const bMin = Math.floor(Number(b.minPax));
         const bMax = Math.floor(Number(b.maxPax));
-        if (!Number.isFinite(aMin) || !Number.isFinite(aMax) || !Number.isFinite(bMin) || !Number.isFinite(bMax)) {
+        if (
+          !Number.isFinite(aMin) ||
+          !Number.isFinite(aMax) ||
+          !Number.isFinite(bMin) ||
+          !Number.isFinite(bMax) ||
+          aMin < 1 ||
+          aMax < aMin ||
+          bMin < 1 ||
+          bMax < bMin
+        ) {
           continue;
         }
         const overlapStart = Math.max(aMin, bMin);
@@ -361,18 +409,38 @@ export function detectVehicleCapacityConflicts(
         if (overlapStart <= overlapEnd) {
           const ruleARange = `${aMin}–${aMax} pax`;
           const ruleBRange = `${bMin}–${bMax} pax`;
-          conflicts.push({
-            nationality,
-            ruleAId: a.id,
-            ruleAName: a.name,
-            ruleARange,
-            ruleBId: b.id,
-            ruleBName: b.name,
-            ruleBRange,
-            overlapStart,
-            overlapEnd,
-            message: `Konflik rentang kendaraan ${nationality} pada ${overlapStart}–${overlapEnd} peserta: "${a.name}" (${ruleARange}) bertabrakan dengan "${b.name}" (${ruleBRange}).`
-          });
+          const bothConfirmed = a.confirmed === true && b.confirmed === true;
+          const paxRangeText = overlapStart === overlapEnd ? `${overlapStart}` : `${overlapStart}–${overlapEnd}`;
+
+          if (bothConfirmed) {
+            alternativeRanges.push({
+              nationality,
+              ruleAId: a.id,
+              ruleAName: a.name,
+              ruleARange,
+              ruleBId: b.id,
+              ruleBName: b.name,
+              ruleBRange,
+              overlapStart,
+              overlapEnd,
+              isConfirmedAlternative: true,
+              message: `Pilihan kendaraan alternatif ${nationality} untuk ${paxRangeText} peserta: "${a.name}" (${ruleARange}) atau "${b.name}" (${ruleBRange}).`
+            });
+          } else {
+            conflicts.push({
+              nationality,
+              ruleAId: a.id,
+              ruleAName: a.name,
+              ruleARange,
+              ruleBId: b.id,
+              ruleBName: b.name,
+              ruleBRange,
+              overlapStart,
+              overlapEnd,
+              isConfirmedAlternative: false,
+              message: `Rentang kendaraan ${nationality} tumpang tindih pada ${paxRangeText} peserta: "${a.name}" (${ruleARange}) dan "${b.name}" (${ruleBRange}). Centang Terkonfirmasi pada kedua kendaraan jika disengaja sebagai pilihan alternatif.`
+            });
+          }
         }
       }
     }
@@ -381,55 +449,107 @@ export function detectVehicleCapacityConflicts(
   return {
     hasConflicts: conflicts.length > 0 || invalidRules.length > 0,
     hasUnconfirmed: unconfirmedRules.length > 0,
+    hasAlternatives: alternativeRanges.length > 0,
     conflicts,
+    alternativeRanges,
     unconfirmedRules,
     invalidRules
   };
 }
 
 /**
- * Resolves the single matching VehicleCapacityRule for a given pax count and nationality.
- * Never guesses when 0 or >1 rules match.
+ * Resolves the VehicleCapacityRule(s) for a given pax count and nationality.
+ * - Single matching rule: resolved automatically.
+ * - Multiple matching rules where ALL are confirmed:
+ *   - If `selectedVehicleRuleId` matches one of them, resolves THAT exact chosen vehicle.
+ *   - Otherwise returns `requiresVehicleSelection: true` + `availableVehicles` (NEVER silently guesses!).
+ * - Multiple matching rules where any is unconfirmed: returns blocking `conflict`.
  */
 export function resolveVehicleCapacityRule(
   rules: VehicleCapacityRule[] | undefined | null,
   pax: number,
-  nationality: 'WNI' | 'WNA'
+  nationality: 'WNI' | 'WNA',
+  selectedVehicleRuleId?: string | null
 ): {
   active: boolean;
   rule: VehicleCapacityRule | null;
   conflict: string | null;
+  requiresVehicleSelection: boolean;
+  availableVehicles: VehicleCapacityRule[];
 } {
   if (!Array.isArray(rules) || rules.length === 0) {
-    return { active: false, rule: null, conflict: null };
+    return {
+      active: false,
+      rule: null,
+      conflict: null,
+      requiresVehicleSelection: false,
+      availableVehicles: []
+    };
   }
   const safePax = Math.max(1, Math.floor(Number(pax) || 1));
   const applicable = rules.filter((r) => {
     const cat = String(r.participantCategory || 'all').trim().toUpperCase();
-    return (cat === 'ALL' || cat === nationality) &&
-      safePax >= Math.floor(Number(r.minPax)) &&
-      safePax <= Math.floor(Number(r.maxPax));
+    const min = Math.floor(Number(r.minPax));
+    const max = Math.floor(Number(r.maxPax));
+    if (!Number.isFinite(min) || !Number.isFinite(max) || min < 1 || max < min) return false;
+    return (cat === 'ALL' || cat === nationality) && safePax >= min && safePax <= max;
   });
 
   if (applicable.length === 0) {
     return {
       active: true,
       rule: null,
-      conflict: `Belum ada rentang kendaraan ${nationality} yang mencakup ${safePax} peserta.`
+      conflict: `Belum ada rentang kendaraan ${nationality} yang mencakup ${safePax} peserta.`,
+      requiresVehicleSelection: false,
+      availableVehicles: []
     };
   }
-  if (applicable.length > 1) {
+
+  if (applicable.length === 1) {
+    return {
+      active: true,
+      rule: applicable[0],
+      conflict: null,
+      requiresVehicleSelection: false,
+      availableVehicles: applicable
+    };
+  }
+
+  // Multiple vehicles cover this pax count for this nationality.
+  const hasAnyUnconfirmed = applicable.some((r) => r.confirmed !== true);
+  if (hasAnyUnconfirmed) {
     const labels = applicable.map((r) => `${r.name} (${r.minPax}–${r.maxPax} pax)`).join(' vs ');
     return {
       active: true,
       rule: null,
-      conflict: `Rentang kendaraan ${nationality} tumpang tindih untuk ${safePax} peserta: ${labels}. Admin wajib mengonfirmasi rentang kapasitas.`
+      conflict: `Rentang kendaraan ${nationality} tumpang tindih untuk ${safePax} peserta dan belum dikonfirmasi Admin: ${labels}.`,
+      requiresVehicleSelection: false,
+      availableVehicles: []
     };
   }
+
+  // All matching rules are confirmed -> intentional alternative vehicles!
+  const trimmedId = typeof selectedVehicleRuleId === 'string' ? selectedVehicleRuleId.trim() : '';
+  if (trimmedId) {
+    const chosen = applicable.find((r) => r.id === trimmedId);
+    if (chosen) {
+      return {
+        active: true,
+        rule: chosen,
+        conflict: null,
+        requiresVehicleSelection: false,
+        availableVehicles: applicable
+      };
+    }
+  }
+
+  // NEVER silently pick one when multiple confirmed alternatives exist.
   return {
     active: true,
-    rule: applicable[0],
-    conflict: null
+    rule: null,
+    conflict: null,
+    requiresVehicleSelection: true,
+    availableVehicles: applicable
   };
 }
 
@@ -510,6 +630,11 @@ export function validatePricingConfig(
       for (const inv of report.invalidRules) {
         errors.push(inv);
       }
+      // Confirmed alternative ranges are informational ONLY (never block Save or Publish)
+      for (const alt of report.alternativeRanges) {
+        warnings.push(alt.message);
+      }
+      // Unconfirmed overlapping rules still require explicit Admin confirmation before Publish
       for (const c of report.conflicts) {
         if (options.requireConfirmedVehicleRanges) {
           errors.push(c.message);
@@ -692,27 +817,42 @@ export function validateTourForPublishing(tour: {
   if (tour.pricingConfig && tour.pricingConfig.method) {
     const pricingValidation = validatePricingConfig(tour.pricingConfig, { requireConfirmedVehicleRanges: true });
     const hasPricingConfigErrors = !pricingValidation.valid;
+    const vehicleReport = detectVehicleCapacityConflicts(tour.pricingConfig.vehicleCapacityRules);
     addCheck(
       'pricing_config',
-      'Konfigurasi harga & rentang kendaraan terkonfirmasi tanpa tumpang tindih',
+      'Konfigurasi harga & rentang kendaraan terkonfirmasi',
       !hasPricingConfigErrors,
-      hasPricingConfigErrors ? pricingValidation.errors.join(' ') : 'Konfigurasi harga valid & siap dijual.'
+      hasPricingConfigErrors
+        ? pricingValidation.errors.join(' ')
+        : vehicleReport.hasAlternatives
+          ? `Konfigurasi harga valid & siap dijual (${vehicleReport.alternativeRanges.length} rentang pilihan kendaraan alternatif aktif).`
+          : 'Konfigurasi harga valid & siap dijual.'
     );
     if (pricingValidation.errors.length > 1) {
       for (const err of pricingValidation.errors.slice(1)) {
         if (!errors.includes(err)) errors.push(err);
       }
     }
+    if (pricingValidation.warnings && pricingValidation.warnings.length > 0) {
+      for (const w of pricingValidation.warnings) {
+        if (!warnings.includes(w)) warnings.push(w);
+      }
+    }
 
     // Verify sample calculation has zero NaN/negative/empty prices when pricingConfig is valid
     if (!hasPricingConfigErrors) {
+      const isResultPriceValid = (res: PricingCalculationResult): boolean => {
+        if (res.vehicleConflict) return false;
+        if (res.requiresVehicleSelection && Array.isArray(res.availableVehicleOptions) && res.availableVehicleOptions.length > 0) {
+          return res.availableVehicleOptions.every(
+            (opt) => Number.isFinite(opt.totalSellingIDR) && opt.totalSellingIDR > 0
+          );
+        }
+        return Number.isFinite(res.totalSellingIDR) && res.totalSellingIDR > 0;
+      };
       const wni1 = calculateServicePricing(tour.pricingConfig, 1, 'WNI', 1.0);
       const wna1 = tour.pricingConfig.supportsWNA !== false ? calculateServicePricing(tour.pricingConfig, 1, 'WNA', 1.0) : null;
-      const calcValid =
-        Number.isFinite(wni1.totalSellingIDR) &&
-        wni1.totalSellingIDR > 0 &&
-        !wni1.vehicleConflict &&
-        (!wna1 || (Number.isFinite(wna1.totalSellingIDR) && wna1.totalSellingIDR > 0 && !wna1.vehicleConflict));
+      const calcValid = isResultPriceValid(wni1) && (!wna1 || isResultPriceValid(wna1));
       addCheck(
         'price_simulation',
         'Kalkulasi harga WNI/WNA valid (> Rp 0, tanpa NaN)',
@@ -848,7 +988,9 @@ export function calculateServicePricing(
   pax: number = 1,
   nationalityInput: 'WNI' | 'WNA' | 'WNA_CHINA' | 'WNA_EUROPE' | string = 'WNI',
   surchargeMultiplier: number = 1.0,
-  departureDate?: string | null
+  departureDate?: string | null,
+  selectedVehicleRuleIdInput?: string | null,
+  _skipVehicleOptionsExpansion: boolean = false
 ): PricingCalculationResult {
   const safePax = Math.max(1, Math.floor(Number(pax) || 1));
   const nationality = normalizeNationality(nationalityInput);
@@ -868,11 +1010,53 @@ export function calculateServicePricing(
   let selectedVehicleName: string | null = null;
   let selectedVehicleCostIDR = 0;
   let isVehicleRangeConfirmed = true;
+  let requiresVehicleSelection = false;
+  let availableVehicleOptions: VehicleOptionQuote[] | undefined = undefined;
   let vehicleConflict: string | null = null;
 
   if (config.method === 'automatic' && Array.isArray(config.vehicleCapacityRules) && config.vehicleCapacityRules.length > 0) {
-    const vehicleRes = resolveVehicleCapacityRule(config.vehicleCapacityRules, safePax, nationality);
-    if (vehicleRes.conflict || !vehicleRes.rule) {
+    const vehicleRes = resolveVehicleCapacityRule(
+      config.vehicleCapacityRules,
+      safePax,
+      nationality,
+      selectedVehicleRuleIdInput
+    );
+
+    // When multiple confirmed alternative vehicles cover this pax count, compute exact per-option quotes
+    // so Admin and customers can compare & choose explicitly without the engine ever guessing silently.
+    if (!_skipVehicleOptionsExpansion && vehicleRes.availableVehicles.length > 1) {
+      availableVehicleOptions = vehicleRes.availableVehicles.map((opt) => {
+        const optCalc = calculateServicePricing(
+          config,
+          safePax,
+          nationality,
+          surchargeMultiplier,
+          departureDate,
+          opt.id,
+          true
+        );
+        return {
+          id: opt.id,
+          name: opt.name,
+          participantCategory: opt.participantCategory,
+          minPax: Math.floor(Number(opt.minPax)),
+          maxPax: Math.floor(Number(opt.maxPax)),
+          costPerVehicleIDR: Math.max(0, Number(opt.costPerVehicleIDR) || 0),
+          totalModalIDR: optCalc.totalModalIDR,
+          totalSellingIDR: optCalc.totalSellingIDR,
+          pricePerPersonIDR: optCalc.pricePerPersonIDR,
+          profitIDR: optCalc.profitIDR,
+          highSeasonApplied: optCalc.highSeasonApplied,
+          highSeasonSurchargeTotalIDR: optCalc.highSeasonSurchargeTotalIDR
+        };
+      });
+    }
+
+    if (vehicleRes.requiresVehicleSelection) {
+      requiresVehicleSelection = true;
+      isVehicleRangeConfirmed = true;
+      vehicleConflict = null;
+    } else if (vehicleRes.conflict || !vehicleRes.rule) {
       vehicleConflict = vehicleRes.conflict || `Rentang kendaraan untuk ${safePax} peserta (${nationality}) belum valid.`;
       isVehicleRangeConfirmed = false;
     } else {
@@ -938,11 +1122,14 @@ export function calculateServicePricing(
       return cat === 'WNA' && Number(c.amount) > 0;
     });
 
-    if (vehicleConflict) {
+    if (vehicleConflict || requiresVehicleSelection) {
       baseSellingIDR = 0;
       totalSellingIDR = 0;
       pricePerPersonIDR = 0;
       rawSellingUnrounded = 0;
+      if (requiresVehicleSelection) {
+        totalModalIDR = 0;
+      }
     } else if (nationality === 'WNA' && config.supportsWNA === false) {
       baseSellingIDR = 0;
       totalSellingIDR = 0;
@@ -1081,6 +1268,8 @@ export function calculateServicePricing(
     selectedVehicleName,
     selectedVehicleCostIDR,
     isVehicleRangeConfirmed,
+    requiresVehicleSelection,
+    ...(availableVehicleOptions && availableVehicleOptions.length > 0 ? { availableVehicleOptions } : {}),
     vehicleConflict,
     totalSellingIDR,
     pricePerPersonIDR,
@@ -1140,8 +1329,11 @@ export interface MixedGroupServicePricingResult {
   highSeasonSurchargeWniIDR?: number;
   highSeasonSurchargeWnaIDR?: number;
   highSeasonSurchargeTotalIDR?: number;
+  selectedVehicleRuleId?: string | null;
   selectedVehicleName?: string | null;
   isVehicleRangeConfirmed?: boolean;
+  requiresVehicleSelection?: boolean;
+  availableVehicleOptions?: VehicleOptionQuote[];
   vehicleConflict?: string | null;
   wniSubtotalIDR: number;
   wnaSubtotalIDR: number;
@@ -1162,7 +1354,8 @@ export function calculateMixedGroupServicePricing(
   wniCountInput: number,
   wnaCountInput: number,
   surchargeMultiplier: number = 1.0,
-  departureDate?: string | null
+  departureDate?: string | null,
+  selectedVehicleRuleIdInput?: string | null
 ): MixedGroupServicePricingResult {
   const wniCount = Math.max(0, Math.floor(Number(wniCountInput) || 0));
   const wnaCount = Math.max(0, Math.floor(Number(wnaCountInput) || 0));
@@ -1225,8 +1418,11 @@ export function calculateMixedGroupServicePricing(
   const wnaRes = wnaCount > 0 ? calculateCostBreakdown(wnaComponents, wnaCount, 'WNA') : { totalModalIDR: 0, breakdown: [], totalVehicleUnits: 0, vehicleUnitsSummary: '-' };
 
   let vehicleModalIDR = 0;
+  let selectedVehicleRuleId: string | null = null;
   let selectedVehicleName: string | null = null;
   let isVehicleRangeConfirmed = true;
+  let requiresVehicleSelection = false;
+  let availableVehicleOptions: VehicleOptionQuote[] | undefined = undefined;
   let vehicleConflict: string | null = null;
   const extraBreakdown: ComponentBreakdownItem[] = [];
   let extraVehicleUnits = 0;
@@ -1235,12 +1431,49 @@ export function calculateMixedGroupServicePricing(
   if (Array.isArray(config.vehicleCapacityRules) && config.vehicleCapacityRules.length > 0) {
     // Use WNA vehicle rule when group includes WNA (higher capacity standards), else WNI
     const targetNat: 'WNI' | 'WNA' = wnaCount > 0 ? 'WNA' : 'WNI';
-    const vRes = resolveVehicleCapacityRule(config.vehicleCapacityRules, totalPax, targetNat);
-    if (vRes.conflict || !vRes.rule) {
+    const vRes = resolveVehicleCapacityRule(
+      config.vehicleCapacityRules,
+      totalPax,
+      targetNat,
+      selectedVehicleRuleIdInput
+    );
+    if (vRes.availableVehicles.length > 1) {
+      availableVehicleOptions = vRes.availableVehicles.map((opt) => {
+        const optCalc = calculateServicePricing(
+          config,
+          totalPax,
+          targetNat,
+          surchargeMultiplier,
+          departureDate,
+          opt.id,
+          true
+        );
+        return {
+          id: opt.id,
+          name: opt.name,
+          participantCategory: opt.participantCategory,
+          minPax: Math.floor(Number(opt.minPax)),
+          maxPax: Math.floor(Number(opt.maxPax)),
+          costPerVehicleIDR: Math.max(0, Number(opt.costPerVehicleIDR) || 0),
+          totalModalIDR: optCalc.totalModalIDR,
+          totalSellingIDR: optCalc.totalSellingIDR,
+          pricePerPersonIDR: optCalc.pricePerPersonIDR,
+          profitIDR: optCalc.profitIDR,
+          highSeasonApplied: optCalc.highSeasonApplied,
+          highSeasonSurchargeTotalIDR: optCalc.highSeasonSurchargeTotalIDR
+        };
+      });
+    }
+    if (vRes.requiresVehicleSelection) {
+      requiresVehicleSelection = true;
+      isVehicleRangeConfirmed = true;
+      vehicleConflict = null;
+    } else if (vRes.conflict || !vRes.rule) {
       vehicleConflict = vRes.conflict || `Rentang kendaraan untuk ${totalPax} peserta belum valid.`;
       isVehicleRangeConfirmed = false;
     } else {
       vehicleModalIDR = Math.max(0, Number(vRes.rule.costPerVehicleIDR) || 0);
+      selectedVehicleRuleId = vRes.rule.id;
       selectedVehicleName = vRes.rule.name;
       isVehicleRangeConfirmed = vRes.rule.confirmed === true;
       extraVehicleUnits = 1;
@@ -1274,17 +1507,17 @@ export function calculateMixedGroupServicePricing(
   const wnaSpecificModalIDR = wnaRes.totalModalIDR;
   const totalModalIDR = sharedModalIDR + wniSpecificModalIDR + wnaSpecificModalIDR;
 
-  if (vehicleConflict) {
+  if (vehicleConflict || requiresVehicleSelection) {
     return {
       wniCount,
       wnaCount,
       totalPax,
-      sharedModalIDR,
-      wniSpecificModalIDR,
-      wnaSpecificModalIDR,
+      sharedModalIDR: requiresVehicleSelection ? 0 : sharedModalIDR,
+      wniSpecificModalIDR: requiresVehicleSelection ? 0 : wniSpecificModalIDR,
+      wnaSpecificModalIDR: requiresVehicleSelection ? 0 : wnaSpecificModalIDR,
       wniAllocatedModalIDR: 0,
       wnaAllocatedModalIDR: 0,
-      totalModalIDR,
+      totalModalIDR: requiresVehicleSelection ? 0 : totalModalIDR,
       rawTotalSellingIDR: 0,
       baseSellingIDR: 0,
       markupAmountIDR: 0,
@@ -1294,8 +1527,11 @@ export function calculateMixedGroupServicePricing(
       highSeasonSurchargeWniIDR: 0,
       highSeasonSurchargeWnaIDR: 0,
       highSeasonSurchargeTotalIDR: 0,
+      selectedVehicleRuleId: null,
       selectedVehicleName: null,
-      isVehicleRangeConfirmed: false,
+      isVehicleRangeConfirmed,
+      requiresVehicleSelection,
+      ...(availableVehicleOptions && availableVehicleOptions.length > 0 ? { availableVehicleOptions } : {}),
       vehicleConflict,
       wniSubtotalIDR: 0,
       wnaSubtotalIDR: 0,
@@ -1376,8 +1612,11 @@ export function calculateMixedGroupServicePricing(
     highSeasonSurchargeWniIDR,
     highSeasonSurchargeWnaIDR,
     highSeasonSurchargeTotalIDR,
+    selectedVehicleRuleId,
     selectedVehicleName,
     isVehicleRangeConfirmed,
+    requiresVehicleSelection: false,
+    ...(availableVehicleOptions && availableVehicleOptions.length > 0 ? { availableVehicleOptions } : {}),
     vehicleConflict: null,
     wniSubtotalIDR,
     wnaSubtotalIDR,
@@ -1402,9 +1641,19 @@ export function generatePricingSimulation(
   nationality: 'WNI' | 'WNA' = 'WNI',
   paxPoints: number[] = SIMULATION_PAX_POINTS,
   surchargeMultiplier: number = 1.0,
-  departureDate?: string | null
+  departureDate?: string | null,
+  selectedVehiclesByPax?: Record<number, string> | null
 ): PricingCalculationResult[] {
-  return paxPoints.map(p => calculateServicePricing(config, p, nationality, surchargeMultiplier, departureDate));
+  return paxPoints.map((p) =>
+    calculateServicePricing(
+      config,
+      p,
+      nationality,
+      surchargeMultiplier,
+      departureDate,
+      selectedVehiclesByPax?.[p] || null
+    )
+  );
 }
 
 /**
@@ -1476,11 +1725,19 @@ export function buildPublicServicePricing(config?: ServicePricingConfig | null):
     const wni = calculateServicePricing(config, p, 'WNI', 1.0);
     if (wni.totalSellingIDR > 0 && wni.pricePerPersonIDR > 0 && !wni.vehicleConflict) {
       minWNI = Math.min(minWNI, wni.pricePerPersonIDR);
+    } else if (wni.requiresVehicleSelection && Array.isArray(wni.availableVehicleOptions)) {
+      for (const opt of wni.availableVehicleOptions) {
+        if (opt.pricePerPersonIDR > 0) minWNI = Math.min(minWNI, opt.pricePerPersonIDR);
+      }
     }
     if (config.supportsWNA !== false) {
       const wna = calculateServicePricing(config, p, 'WNA', 1.0);
       if (wna.totalSellingIDR > 0 && wna.pricePerPersonIDR > 0 && !wna.vehicleConflict) {
         minWNA = Math.min(minWNA, wna.pricePerPersonIDR);
+      } else if (wna.requiresVehicleSelection && Array.isArray(wna.availableVehicleOptions)) {
+        for (const opt of wna.availableVehicleOptions) {
+          if (opt.pricePerPersonIDR > 0) minWNA = Math.min(minWNA, opt.pricePerPersonIDR);
+        }
       }
     }
   }

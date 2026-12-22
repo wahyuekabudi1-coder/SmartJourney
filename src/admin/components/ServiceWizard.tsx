@@ -22,7 +22,8 @@ import {
   Clock,
   SlidersHorizontal,
   Car,
-  Calendar
+  Calendar,
+  Info
 } from 'lucide-react';
 import type { Tour } from '../../types';
 import type { Trip as ShareTourTrip } from '../../sharetour/types';
@@ -302,11 +303,13 @@ export default function ServiceWizard({
   const [expandedCompIds, setExpandedCompIds] = useState<Record<string, boolean>>({});
   const [quickCheckPax, setQuickCheckPax] = useState<number>(4);
   const [quickCheckNat, setQuickCheckNat] = useState<'WNI' | 'WNA'>('WNI');
+  const [quickCheckVehicleId, setQuickCheckVehicleId] = useState<string>('');
 
   // --- TAHAP 4: PREVIEW & SIMULASI ---
   const [previewNat, setPreviewNat] = useState<'WNI' | 'WNA'>('WNI');
   const [customSimPax, setCustomSimPax] = useState<string>('');
   const [simDepartureDate, setSimDepartureDate] = useState<string>('');
+  const [simSelectedVehicles, setSimSelectedVehicles] = useState<Record<string, string>>({});
 
   // Styling tokens
   const surface = isDark ? 'bg-neutral-900 border-neutral-800 text-neutral-100' : 'bg-white border-neutral-200/90 text-neutral-900';
@@ -327,8 +330,8 @@ export default function ServiceWizard({
     [pricingConfig.vehicleCapacityRules]
   );
   const quickCheckResult = useMemo(
-    () => calculateServicePricing(pricingConfig, quickCheckPax, quickCheckNat, 1.0, simDepartureDate || null),
-    [pricingConfig, quickCheckPax, quickCheckNat, simDepartureDate]
+    () => calculateServicePricing(pricingConfig, quickCheckPax, quickCheckNat, 1.0, simDepartureDate || null, quickCheckVehicleId || null),
+    [pricingConfig, quickCheckPax, quickCheckNat, simDepartureDate, quickCheckVehicleId]
   );
   const costSample2Wni = useMemo(
     () => calculateServicePricing(pricingConfig, 2, 'WNI', 1.0, simDepartureDate || null),
@@ -347,14 +350,21 @@ export default function ServiceWizard({
     const maxP = Number(pricingConfig.maxPax) || 100;
     const basePts = maxP <= 25
       ? Array.from({ length: maxP }, (_, idx) => idx + 1)
-      : SIMULATION_PAX_POINTS;
+      : Array.from(new Set([...SIMULATION_PAX_POINTS, 5, 6, 12, 13, 14, 15, 19, 22].filter(p => p <= maxP))).sort((a, b) => a - b);
     const customPaxNum = Math.floor(Number(customSimPax));
     const paxList =
       customPaxNum >= 1 && customPaxNum <= 200 && !basePts.includes(customPaxNum)
         ? [...basePts, customPaxNum].sort((a, b) => a - b)
         : basePts;
-    return generatePricingSimulation(pricingConfig, previewNat, paxList, 1.0, simDepartureDate || null);
-  }, [pricingConfig, previewNat, customSimPax, simDepartureDate]);
+    const selectedForNat: Record<number, string> = {};
+    for (const [k, val] of Object.entries(simSelectedVehicles)) {
+      if (k.startsWith(`${previewNat}-`) && typeof val === 'string' && val) {
+        const paxNum = Number(k.slice(previewNat.length + 1));
+        if (Number.isFinite(paxNum)) selectedForNat[paxNum] = val;
+      }
+    }
+    return generatePricingSimulation(pricingConfig, previewNat, paxList, 1.0, simDepartureDate || null, selectedForNat);
+  }, [pricingConfig, previewNat, customSimPax, simDepartureDate, simSelectedVehicles]);
 
   const startingWni = useMemo(() => calculateServicePricing(pricingConfig, 1, 'WNI', 1.0), [pricingConfig]);
   const startingWna = useMemo(() => calculateServicePricing(pricingConfig, 1, 'WNA', 1.0), [pricingConfig]);
@@ -709,7 +719,10 @@ export default function ServiceWizard({
       });
       if (!strictValidation.valid) {
         setErrorBanner(strictValidation.errors[0]);
-        setStep(publishStatus === 'published' && (vehicleConflictReport.hasConflicts || vehicleConflictReport.hasUnconfirmed) ? 2 : 3);
+        const isVehicleIssue =
+          vehicleConflictReport.invalidRules.length > 0 ||
+          (publishStatus === 'published' && (vehicleConflictReport.hasConflicts || vehicleConflictReport.hasUnconfirmed));
+        setStep(isVehicleIssue ? 2 : 3);
         return;
       }
     }
@@ -1758,7 +1771,7 @@ export default function ServiceWizard({
                   Rentang Kapasitas Kendaraan (Opsional / Khusus Multi-Armada)
                 </h3>
                 <p className={`text-xs mt-0.5 ${mutedText}`}>
-                  Atur jenis &amp; biaya kendaraan berdasarkan jumlah peserta dan kategori WNI/WNA. Rentang yang tumpang tindih atau belum dikonfirmasi akan memblokir publikasi agar tidak terjadi salah hitung.
+                  Atur jenis &amp; biaya kendaraan berdasarkan jumlah peserta dan kategori WNI/WNA. Validasi dipisahkan per kategori (WNI tidak dibandingkan dengan WNA). Rentang tumpang tindih yang sudah dikonfirmasi otomatis menjadi pilihan kendaraan alternatif yang valid.
                 </p>
               </div>
               <button
@@ -1770,7 +1783,20 @@ export default function ServiceWizard({
               </button>
             </div>
 
-            {(vehicleConflictReport.hasConflicts || vehicleConflictReport.hasUnconfirmed) &&
+            {vehicleConflictReport.invalidRules.length > 0 &&
+              (pricingConfig.vehicleCapacityRules || []).length > 0 && (
+                <div className={`p-4 rounded-xl border text-xs space-y-2 ${isDark ? 'border-rose-500/40 bg-rose-950/30 text-rose-200' : 'border-rose-300 bg-rose-50 text-rose-900'}`}>
+                  <p className="font-bold flex items-center gap-1.5">
+                    <AlertCircle className="h-4 w-4 shrink-0 text-rose-600" />
+                    Kesalahan Konfigurasi Rentang Kendaraan (Wajib Diperbaiki)
+                  </p>
+                  {vehicleConflictReport.invalidRules.map((msg, idx) => (
+                    <p key={`vi-${idx}`} className="leading-relaxed">• {msg}</p>
+                  ))}
+                </div>
+              )}
+
+            {(vehicleConflictReport.conflicts.length > 0 || vehicleConflictReport.hasUnconfirmed) &&
               (pricingConfig.vehicleCapacityRules || []).length > 0 && (
                 <div className={`p-4 rounded-xl border text-xs space-y-2 ${isDark ? 'border-amber-500/40 bg-amber-950/30 text-amber-200' : 'border-amber-300 bg-amber-50 text-amber-900'}`}>
                   <p className="font-bold flex items-center gap-1.5">
@@ -1780,14 +1806,27 @@ export default function ServiceWizard({
                   {vehicleConflictReport.conflicts.map((c, idx) => (
                     <p key={`vc-${idx}`} className="leading-relaxed">• {c.message}</p>
                   ))}
-                  {vehicleConflictReport.invalidRules.map((msg, idx) => (
-                    <p key={`vi-${idx}`} className="leading-relaxed">• {msg}</p>
-                  ))}
                   {vehicleConflictReport.unconfirmedRules.length > 0 && (
                     <p className="font-medium">
-                      • {vehicleConflictReport.unconfirmedRules.length} aturan belum dicentang <strong>Terkonfirmasi</strong>. Produk tetap dapat disimpan sebagai Draft, namun publikasi &amp; penjualan diblokir sampai semua rentang tidak tumpang tindih dan terkonfirmasi.
+                      • {vehicleConflictReport.unconfirmedRules.length} aturan belum dicentang <strong>Terkonfirmasi</strong>. Produk tetap dapat disimpan sebagai Draft; centang <strong>Terkonfirmasi</strong> agar aturan tersebut aktif saat publikasi (termasuk jika rentang alternatif memang disengaja).
                     </p>
                   )}
+                </div>
+              )}
+
+            {vehicleConflictReport.hasAlternatives &&
+              (pricingConfig.vehicleCapacityRules || []).length > 0 && (
+                <div className={`p-4 rounded-xl border text-xs space-y-2 ${isDark ? 'border-slate-700 bg-slate-900/60 text-slate-200' : 'border-slate-200 bg-slate-50 text-slate-700'}`}>
+                  <p className="font-bold flex items-center gap-1.5 text-slate-800 dark:text-slate-100">
+                    <Info className="h-4 w-4 shrink-0 text-[#315B4F] dark:text-[#D6B16D]" />
+                    Informasi Pilihan Kendaraan Alternatif (Valid &amp; Terkonfirmasi)
+                  </p>
+                  {vehicleConflictReport.alternativeRanges.map((alt, idx) => (
+                    <p key={`va-${idx}`} className="leading-relaxed">• {alt.message}</p>
+                  ))}
+                  <p className={`text-[11px] leading-relaxed ${mutedText}`}>
+                    Konfigurasi ini valid dan tidak memblokir simpan, publikasi, maupun booking. Saat jumlah peserta masuk rentang alternatif, sistem menampilkan pilihan kendaraan agar Admin atau pelanggan memilih armada secara eksplisit.
+                  </p>
                 </div>
               )}
 
@@ -2362,7 +2401,10 @@ export default function ServiceWizard({
                     <button
                       key={nat}
                       type="button"
-                      onClick={() => setQuickCheckNat(nat)}
+                      onClick={() => {
+                        setQuickCheckNat(nat);
+                        setQuickCheckVehicleId('');
+                      }}
                       className={`px-3 py-1 rounded-md text-xs font-semibold cursor-pointer ${
                         quickCheckNat === nat ? 'bg-[#315B4F] text-white' : mutedText
                       }`}
@@ -2378,38 +2420,70 @@ export default function ServiceWizard({
                     min={1}
                     max={100}
                     value={quickCheckPax}
-                    onChange={(e) => setQuickCheckPax(Math.max(1, Math.min(100, Number(e.target.value) || 1)))}
+                    onChange={(e) => {
+                      setQuickCheckPax(Math.max(1, Math.min(100, Number(e.target.value) || 1)));
+                      setQuickCheckVehicleId('');
+                    }}
                     className={`w-16 px-2.5 py-1 rounded-lg border text-xs font-semibold text-center tabular-nums ${inputCls}`}
                   />
                 </div>
               </div>
             </div>
 
+            {quickCheckResult.availableVehicleOptions && quickCheckResult.availableVehicleOptions.length > 1 && (
+              <div className={`p-3.5 rounded-xl border flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 ${isDark ? 'border-slate-700 bg-slate-900/60' : 'border-slate-200 bg-slate-50'}`}>
+                <div className="flex items-center gap-2 text-xs">
+                  <Info className="h-4 w-4 shrink-0 text-[#315B4F] dark:text-[#D6B16D]" />
+                  <span>
+                    Tersedia <strong>{quickCheckResult.availableVehicleOptions.length} pilihan kendaraan alternatif</strong> untuk {quickCheckNat} {quickCheckPax} peserta. Pilih kendaraan untuk melihat harga:
+                  </span>
+                </div>
+                <select
+                  value={quickCheckResult.selectedVehicleRuleId || ''}
+                  onChange={(e) => setQuickCheckVehicleId(e.target.value)}
+                  className={`px-3 py-1.5 rounded-lg border text-xs font-semibold ${inputCls}`}
+                >
+                  <option value="">-- Pilih Kendaraan --</option>
+                  {quickCheckResult.availableVehicleOptions.map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.name} ({opt.minPax}–{opt.maxPax} pax · Biaya {formatIDR(opt.costPerVehicleIDR)})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
             <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
               <div className={`p-3.5 rounded-xl border ${subtleSurface}`}>
                 <p className={`text-[11px] ${mutedText}`}>Total Modal</p>
-                <p className="text-base font-bold tabular-nums mt-0.5">{formatIDR(quickCheckResult.totalModalIDR)}</p>
+                <p className="text-base font-bold tabular-nums mt-0.5">
+                  {quickCheckResult.requiresVehicleSelection ? 'Pilih kendaraan' : formatIDR(quickCheckResult.totalModalIDR)}
+                </p>
                 <p className={`text-[11px] ${mutedText} mt-0.5`}>{quickCheckResult.vehicleUnitsSummary}</p>
               </div>
               <div className={`p-3.5 rounded-xl border ${subtleSurface}`}>
                 <p className={`text-[11px] ${mutedText}`}>Estimasi Keuntungan</p>
                 <p className="text-base font-bold tabular-nums text-emerald-700 dark:text-emerald-400 mt-0.5">
-                  {formatIDR(quickCheckResult.profitIDR)}
+                  {quickCheckResult.requiresVehicleSelection ? '—' : formatIDR(quickCheckResult.profitIDR)}
                 </p>
                 <p className={`text-[11px] ${mutedText} mt-0.5`}>
-                  Markup {quickCheckResult.totalModalIDR > 0 ? Math.round((quickCheckResult.profitIDR / quickCheckResult.totalModalIDR) * 1000) / 10 : 0}% · Margin {quickCheckResult.profitPercentageActual}%
+                  {quickCheckResult.requiresVehicleSelection
+                    ? 'Menunggu pilihan kendaraan'
+                    : `Markup ${quickCheckResult.totalModalIDR > 0 ? Math.round((quickCheckResult.profitIDR / quickCheckResult.totalModalIDR) * 1000) / 10 : 0}% · Margin ${quickCheckResult.profitPercentageActual}%`}
                 </p>
               </div>
               <div className={`p-3.5 rounded-xl border ${subtleSurface}`}>
                 <p className={`text-[11px] ${mutedText}`}>Harga Jual / Orang</p>
                 <p className="text-base font-bold tabular-nums text-[#315B4F] dark:text-[#D6B16D] mt-0.5">
-                  {formatIDR(quickCheckResult.pricePerPersonIDR)}
+                  {quickCheckResult.requiresVehicleSelection ? '—' : formatIDR(quickCheckResult.pricePerPersonIDR)}
                 </p>
                 <p className={`text-[11px] ${mutedText} mt-0.5`}>{quickCheckNat} · {quickCheckPax} pax</p>
               </div>
               <div className={`p-3.5 rounded-xl border ${subtleSurface}`}>
                 <p className={`text-[11px] ${mutedText}`}>Total Rombongan</p>
-                <p className="text-base font-bold tabular-nums mt-0.5">{formatIDR(quickCheckResult.totalSellingIDR)}</p>
+                <p className="text-base font-bold tabular-nums mt-0.5">
+                  {quickCheckResult.requiresVehicleSelection ? '—' : formatIDR(quickCheckResult.totalSellingIDR)}
+                </p>
                 <p className={`text-[11px] ${mutedText} mt-0.5`}>Nominal dibayar tamu</p>
               </div>
             </div>
@@ -2685,56 +2759,99 @@ export default function ServiceWizard({
                   </tr>
                 </thead>
                 <tbody className={`divide-y text-xs ${isDark ? 'divide-neutral-800' : 'divide-neutral-100'}`}>
-                  {simulationRows.map((row) => (
-                    <tr
-                      key={row.pax}
-                      className={
-                        row.vehicleConflict
-                          ? isDark
-                            ? 'bg-amber-950/20'
-                            : 'bg-amber-50/70'
-                          : isDark
-                            ? 'hover:bg-neutral-800/40'
-                            : 'hover:bg-neutral-50/80'
-                      }
-                    >
-                      <td className="py-2.5 px-4 font-semibold tabular-nums">{row.pax} Orang</td>
-                      {row.vehicleConflict ? (
-                        <td colSpan={7} className="py-2.5 px-4 text-amber-700 dark:text-amber-300 font-medium">
-                          {row.vehicleConflict}
-                        </td>
-                      ) : (
-                        <>
-                          <td className={`py-2.5 px-4 ${mutedText}`}>
-                            {row.vehicleUnitsSummary}
-                            {row.isVehicleRangeConfirmed === false && (
-                              <span className="ml-1.5 text-[10px] font-semibold text-amber-600">(Belum Konfirmasi)</span>
-                            )}
+                  {simulationRows.map((row) => {
+                    const rowSelectionKey = `${previewNat}-${row.pax}`;
+                    const hasMultipleOptions = Boolean(row.availableVehicleOptions && row.availableVehicleOptions.length > 1);
+                    return (
+                      <tr
+                        key={row.pax}
+                        className={
+                          row.vehicleConflict
+                            ? isDark
+                              ? 'bg-amber-950/20'
+                              : 'bg-amber-50/70'
+                            : row.requiresVehicleSelection
+                              ? isDark
+                                ? 'bg-slate-900/40'
+                                : 'bg-slate-50/70'
+                              : isDark
+                                ? 'hover:bg-neutral-800/40'
+                                : 'hover:bg-neutral-50/80'
+                        }
+                      >
+                        <td className="py-2.5 px-4 font-semibold tabular-nums">{row.pax} Orang</td>
+                        {row.vehicleConflict ? (
+                          <td colSpan={7} className="py-2.5 px-4 text-amber-700 dark:text-amber-300 font-medium">
+                            {row.vehicleConflict}
                           </td>
-                          <td className="py-2.5 px-4 text-right tabular-nums">{formatIDR(row.totalModalIDR)}</td>
-                          <td className="py-2.5 px-4 text-right tabular-nums">{formatIDR(row.markupAmountIDR || 0)}</td>
-                          <td className="py-2.5 px-4 text-right tabular-nums">
-                            {row.highSeasonApplied ? (
-                              <span className="text-amber-700 dark:text-amber-300 font-semibold">
-                                +{formatIDR(row.highSeasonSurchargeTotalIDR || 0)}
-                              </span>
+                        ) : (
+                          <>
+                            <td className={`py-2.5 px-4 ${mutedText}`}>
+                              {hasMultipleOptions ? (
+                                <div className="space-y-1">
+                                  <select
+                                    value={row.selectedVehicleRuleId || simSelectedVehicles[rowSelectionKey] || ''}
+                                    onChange={(e) =>
+                                      setSimSelectedVehicles((prev) => ({
+                                        ...prev,
+                                        [rowSelectionKey]: e.target.value
+                                      }))
+                                    }
+                                    className={`w-full max-w-[220px] px-2 py-1 rounded-lg border text-[11px] font-semibold ${inputCls}`}
+                                  >
+                                    <option value="">Pilih kendaraan alternatif...</option>
+                                    {row.availableVehicleOptions!.map((opt) => (
+                                      <option key={opt.id} value={opt.id}>
+                                        {opt.name} ({opt.minPax}–{opt.maxPax} pax)
+                                      </option>
+                                    ))}
+                                  </select>
+                                  {!row.requiresVehicleSelection && (
+                                    <p className={`text-[10px] ${mutedText}`}>{row.vehicleUnitsSummary}</p>
+                                  )}
+                                </div>
+                              ) : (
+                                <>
+                                  {row.vehicleUnitsSummary}
+                                  {row.isVehicleRangeConfirmed === false && (
+                                    <span className="ml-1.5 text-[10px] font-semibold text-amber-600">(Belum Konfirmasi)</span>
+                                  )}
+                                </>
+                              )}
+                            </td>
+                            {row.requiresVehicleSelection ? (
+                              <td colSpan={6} className={`py-2.5 px-4 text-[11px] ${mutedText}`}>
+                                Pilihan kendaraan alternatif ({row.availableVehicleOptions!.map((o) => o.name).join(' / ')}) — pilih kendaraan pada dropdown untuk menghitung harga &amp; keuntungan.
+                              </td>
                             ) : (
-                              <span className={mutedText}>Normal</span>
+                              <>
+                                <td className="py-2.5 px-4 text-right tabular-nums">{formatIDR(row.totalModalIDR)}</td>
+                                <td className="py-2.5 px-4 text-right tabular-nums">{formatIDR(row.markupAmountIDR || 0)}</td>
+                                <td className="py-2.5 px-4 text-right tabular-nums">
+                                  {row.highSeasonApplied ? (
+                                    <span className="text-amber-700 dark:text-amber-300 font-semibold">
+                                      +{formatIDR(row.highSeasonSurchargeTotalIDR || 0)}
+                                    </span>
+                                  ) : (
+                                    <span className={mutedText}>Normal</span>
+                                  )}
+                                </td>
+                                <td className="py-2.5 px-4 text-right tabular-nums font-bold text-[#315B4F] dark:text-[#D6B16D]">
+                                  {formatIDR(row.pricePerPersonIDR)}
+                                </td>
+                                <td className="py-2.5 px-4 text-right tabular-nums font-semibold">
+                                  {formatIDR(row.totalSellingIDR)}
+                                </td>
+                                <td className="py-2.5 px-4 text-right tabular-nums text-emerald-700 dark:text-emerald-400 font-medium">
+                                  {formatIDR(row.profitIDR)} ({row.profitPercentageActual}%)
+                                </td>
+                              </>
                             )}
-                          </td>
-                          <td className="py-2.5 px-4 text-right tabular-nums font-bold text-[#315B4F] dark:text-[#D6B16D]">
-                            {formatIDR(row.pricePerPersonIDR)}
-                          </td>
-                          <td className="py-2.5 px-4 text-right tabular-nums font-semibold">
-                            {formatIDR(row.totalSellingIDR)}
-                          </td>
-                          <td className="py-2.5 px-4 text-right tabular-nums text-emerald-700 dark:text-emerald-400 font-medium">
-                            {formatIDR(row.profitIDR)} ({row.profitPercentageActual}%)
-                          </td>
-                        </>
-                      )}
-                    </tr>
-                  ))}
+                          </>
+                        )}
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>

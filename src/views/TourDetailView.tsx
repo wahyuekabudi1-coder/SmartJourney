@@ -103,6 +103,7 @@ export default function TourDetailView({
   const [wniCount, setWniCount] = useState<number>(0);
   const [wnaCount, setWnaCount] = useState<number>(0);
   const [wnaRegion, setWnaRegion] = useState<'WNA_CHINA' | 'WNA_EUROPE'>('WNA_EUROPE');
+  const [selectedVehicleRuleId, setSelectedVehicleRuleId] = useState<string | null>(null);
   const [selectedDayTab, setSelectedDayTab] = useState<number>(1);
   const [expandedFaq, setExpandedFaq] = useState<number | null>(0);
   const [isLightboxOpen, setIsLightboxOpen] = useState(false);
@@ -129,6 +130,7 @@ export default function TourDetailView({
     setWniCount(0);
     setWnaCount(0);
     setWnaRegion('WNA_EUROPE');
+    setSelectedVehicleRuleId(null);
     setSelectedDayTab(1);
     setExpandedFaq(0);
     setIsBookingOpen(false);
@@ -142,6 +144,11 @@ export default function TourDetailView({
       window.scrollTo({ top: 0, behavior: 'smooth' });
     }
   }, [tourId, isAdminPreview]);
+
+  // Reset manual vehicle selection whenever participant count/category changes so stale choices never carry over
+  useEffect(() => {
+    setSelectedVehicleRuleId(null);
+  }, [wniCount, wnaCount]);
 
   const isDateBlackedOut = useMemo(() => {
     return (isoDate: string): boolean => {
@@ -310,7 +317,8 @@ export default function TourDetailView({
         serviceId: sanitizedTour.id,
         date: selectedDate,
         wniCount,
-        wnaCount
+        wnaCount,
+        selectedVehicleRuleId: selectedVehicleRuleId || undefined
       },
       controller.signal
     )
@@ -330,7 +338,7 @@ export default function TourDetailView({
       active = false;
       controller.abort();
     };
-  }, [isAdminPreview, sanitizedTour?.id, selectedDate, wniCount, wnaCount]);
+  }, [isAdminPreview, sanitizedTour?.id, selectedDate, wniCount, wnaCount, selectedVehicleRuleId]);
 
   // Starting price preview (1 pax reference, base weekday multiplier 1.0)
   const baseStartingPricing = useMemo(() => {
@@ -365,7 +373,8 @@ export default function TourDetailView({
         wniCount,
         wnaCount,
         effectiveMult,
-        selectedDate
+        selectedDate,
+        selectedVehicleRuleId
       );
     }
     if (selectedDate && (wniCount > 0 || wnaCount > 0)) {
@@ -420,6 +429,7 @@ export default function TourDetailView({
     selectedDate,
     wniCount,
     wnaCount,
+    selectedVehicleRuleId,
     serverQuote,
     selectedDateSurcharge.multiplier,
     baseStartingPricing
@@ -589,6 +599,7 @@ export default function TourDetailView({
     !isSelectedDateUnavailable &&
     !isPricingLoading &&
     !pricingError &&
+    !mixedPricing.requiresVehicleSelection &&
     mixedPricing.totalPax > 0 &&
     mixedPricing.totalPriceIDR > 0 &&
     !(wniCount > 0 && wnaCount > 0) &&
@@ -615,9 +626,15 @@ export default function TourDetailView({
           serviceId: sanitizedTour.id,
           date: selectedDate,
           wniCount,
-          wnaCount
+          wnaCount,
+          selectedVehicleRuleId: selectedVehicleRuleId || undefined
         });
         setServerQuote(freshQuote);
+        if (freshQuote.requiresVehicleSelection) {
+          setPricingError('Silakan pilih kendaraan terlebih dahulu untuk jumlah peserta ini.');
+          setIsPricingLoading(false);
+          return;
+        }
         if (freshQuote.dateAvailability) {
           const da = freshQuote.dateAvailability;
           setAvailabilityMap((prev) => ({
@@ -753,6 +770,8 @@ export default function TourDetailView({
             expectedTotalPriceIDR={mixedPricing.totalPriceIDR}
             surchargeMultiplier={selectedDateSurcharge.multiplier}
             nationalityType={resolvedNationality}
+            selectedVehicleRuleId={mixedPricing.selectedVehicleRuleId || selectedVehicleRuleId || undefined}
+            selectedVehicleName={mixedPricing.selectedVehicleName || undefined}
             onBack={() => setIsBookingOpen(false)}
             onSuccess={(b) => setCreatedBooking(b)}
           />
@@ -903,6 +922,8 @@ export default function TourDetailView({
           wnaRegion={wnaRegion}
           onChangeWnaRegion={setWnaRegion}
           pricing={mixedPricing}
+          selectedVehicleRuleId={selectedVehicleRuleId}
+          onSelectVehicleRuleId={setSelectedVehicleRuleId}
           formatIDR={formatIDR}
           isPricingLoading={isPricingLoading}
           pricingError={effectivePricingError}
