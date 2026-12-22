@@ -4,6 +4,7 @@ import { formatTourDuration } from '../../../utils/tourFilterUtils';
 import { AutoSaveStatusBadge, DraftRecoveryBanner } from '../../../components/admin/AutoSaveDraftComponents';
 import { createBatch, updateBatch, deleteBatch } from '../../api';
 import { OptimizedGalleryManager } from '../../../components/OptimizedGalleryManager';
+import { MAX_TOUR_GALLERY_IMAGES, normalizeGalleryWithCover } from '../../../utils/imageOptimizer';
 import {
   Compass,
   Sparkles,
@@ -1186,7 +1187,7 @@ export default function ShareTourWorkspaceForm({
                 </h4>
 
                 <p className={`text-xs ${t.textSecondary}`}>
-                  Unggah hingga 20 foto sekaligus untuk dijadikan galeri paket open trip. Semua foto otomatis dikompres ke WebP berkualitas tinggi sebelum dikirim ke server. Foto pertama otomatis menjadi Cover utama katalog.
+                  Unggah 1–{MAX_TOUR_GALLERY_IMAGES} foto sekaligus (termasuk Cover). Semua foto otomatis dioptimalkan ke WebP berkualitas tinggi sebelum disimpan ke server. Foto #1 otomatis menjadi Cover utama katalog.
                 </p>
 
                 <OptimizedGalleryManager
@@ -1201,7 +1202,9 @@ export default function ShareTourWorkspaceForm({
                   uploadPrefix="sharetour-gallery"
                   inputId="sharetour-gallery-file"
                   isDark={isDark}
+                  minPhotos={1}
                   onNotify={notify}
+                  onUploadStateChange={(state) => setIsUploading(state.isUploading)}
                 />
 
                 {/* Presets Quick Picker matching Private Tours */}
@@ -1215,7 +1218,15 @@ export default function ShareTourWorkspaceForm({
                         key={pIdx}
                         type="button"
                         onClick={() => {
-                          const current = tripForm.gallery || [];
+                          const current = normalizeGalleryWithCover(tripForm.gallery || [], tripForm.coverImage);
+                          if (current.includes(preset.url)) {
+                            notify(`Preset foto "${preset.name}" sudah ada di galeri.`);
+                            return;
+                          }
+                          if (current.length >= MAX_TOUR_GALLERY_IMAGES) {
+                            notify(`Batas maksimal ${MAX_TOUR_GALLERY_IMAGES} foto tercapai. Hapus satu foto terlebih dahulu.`);
+                            return;
+                          }
                           const updated = [...current, preset.url];
                           setTripForm({
                             ...tripForm,
@@ -1670,7 +1681,7 @@ export default function ShareTourWorkspaceForm({
               </button>
               <button
                 type="button"
-                disabled={isSaving}
+                disabled={isSaving || isUploading}
                 onClick={() => onSave('draft')}
                 className={`px-3 py-3 rounded-xl border text-xs font-bold transition-all cursor-pointer flex items-center justify-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed shadow-xs ${
                   isDark
@@ -1679,15 +1690,15 @@ export default function ShareTourWorkspaceForm({
                 }`}
               >
                 <Clock className="h-4 w-4 shrink-0" />
-                <span>{isSaving ? 'Menyimpan...' : 'Simpan Draft'}</span>
+                <span>{isUploading ? 'Mengunggah foto...' : isSaving ? 'Menyimpan...' : 'Simpan Draft'}</span>
               </button>
               <button
                 type="submit"
-                disabled={isSaving}
+                disabled={isSaving || isUploading}
                 className="px-3 py-3 rounded-xl bg-amber-500 hover:bg-amber-600 text-neutral-950 font-black text-xs transition-all shadow-md flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 <CheckCircle2 className="h-4 w-4 shrink-0" />
-                <span>{isSaving ? 'Memproses...' : (editingTripId ? 'Perbarui Paket' : 'Publikasikan')}</span>
+                <span>{isUploading ? 'Mengunggah foto...' : isSaving ? 'Memproses...' : (editingTripId ? 'Perbarui Paket' : 'Publikasikan')}</span>
               </button>
             </div>
           </div>

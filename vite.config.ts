@@ -11,6 +11,9 @@ export default defineConfig(() => {
         '@': path.resolve(__dirname, '.'),
       },
     },
+    optimizeDeps: {
+      exclude: ['heic-to'],
+    },
     build: {
       target: 'esnext',
       cssCodeSplit: true,

@@ -38,9 +38,12 @@ import BookingDetailModal, { UnifiedBookingDetail } from '../components/admin/Bo
 import { getActiveRole, checkModulePermission, getRequiredPermissionLabel } from '../utils/rbac';
 import { OptimizedGalleryManager } from '../components/OptimizedGalleryManager';
 import {
+  MAX_TOUR_GALLERY_IMAGES,
   SERVER_MAX_PAYLOAD_BYTES,
   estimateJsonPayloadBytes,
-  formatBytes
+  formatBytes,
+  hasTemporaryBlobUrls,
+  normalizeGalleryWithCover
 } from '../utils/imageOptimizer';
 
 // Lazy-load heavy Admin module workspaces on demand so /admin login never triggers a massive burst of module requests
@@ -1528,8 +1531,22 @@ export default function AdminView() {
               {(() => {
                 const handleSaveTourWithStatus = async (targetStatus: 'published' | 'draft') => {
                   if (isPublishingTour) return;
+                  if (isUploading) {
+                    triggerToast('Masih ada foto yang sedang diunggah. Tunggu hingga selesai sebelum menyimpan paket.');
+                    return;
+                  }
                   if (!tourForm.name || !tourForm.name.trim()) {
                     triggerToast('Nama paket tour wajib diisi!');
+                    return;
+                  }
+
+                  const normalizedGallery = normalizeGalleryWithCover(tourForm.gallery || [], tourForm.image);
+                  if (normalizedGallery.length > MAX_TOUR_GALLERY_IMAGES) {
+                    triggerToast(`Jumlah foto galeri melebihi batas maksimal ${MAX_TOUR_GALLERY_IMAGES} foto (termasuk cover).`);
+                    return;
+                  }
+                  if (hasTemporaryBlobUrls(normalizedGallery)) {
+                    triggerToast('Terdapat URL foto sementara (blob) yang belum tersimpan ke server. Unggah ulang foto tersebut terlebih dahulu.');
                     return;
                   }
                   
@@ -1558,7 +1575,8 @@ export default function AdminView() {
 
                   const finalTour = {
                     ...tourForm,
-                    image: (tourForm.gallery && tourForm.gallery.length > 0) ? tourForm.gallery[0] : (tourForm.image || ''),
+                    image: normalizedGallery[0] || '',
+                    gallery: normalizedGallery,
                     status: targetStatus,
                     days: tourDays,
                     nights: tourNights,
@@ -2100,7 +2118,7 @@ export default function AdminView() {
                         </h4>
 
                         <p className={`text-xs ${theme.textSecondary}`}>
-                          Unggah hingga 20 foto sekaligus untuk dijadikan galeri paket wisata. Semua foto otomatis dikompres ke WebP berkualitas tinggi di browser sebelum dikirim ke server.
+                          Unggah 1–{MAX_TOUR_GALLERY_IMAGES} foto sekaligus (termasuk foto Cover). Semua foto otomatis dioptimalkan ke WebP berkualitas tinggi di browser sebelum disimpan ke server.
                         </p>
 
                         <OptimizedGalleryManager
@@ -2115,7 +2133,9 @@ export default function AdminView() {
                           uploadPrefix="tour-gallery"
                           inputId="tour-gallery-file"
                           isDark={isDark}
+                          minPhotos={1}
                           onNotify={triggerToast}
+                          onUploadStateChange={(state) => setIsUploading(state.isUploading)}
                         />
 
                         {/* Presets Quick Picker */}
@@ -2133,8 +2153,18 @@ export default function AdminView() {
                                 key={idx}
                                 type="button"
                                 onClick={() => {
-                                  const currentGallery = tourForm.gallery || [];
-                                  const updatedGallery = currentGallery.includes(preset.url) ? currentGallery : [...currentGallery, preset.url];
+                                  const currentGallery = normalizeGalleryWithCover(tourForm.gallery || [], tourForm.image);
+                                  if (currentGallery.includes(preset.url)) {
+                                    const promoted = [preset.url, ...currentGallery.filter((u) => u !== preset.url)];
+                                    setTourForm({ ...tourForm, image: preset.url, gallery: promoted });
+                                    triggerToast(`Foto preset "${preset.name}" dijadikan Cover utama.`);
+                                    return;
+                                  }
+                                  if (currentGallery.length >= MAX_TOUR_GALLERY_IMAGES) {
+                                    triggerToast(`Batas maksimal ${MAX_TOUR_GALLERY_IMAGES} foto tercapai. Hapus satu foto terlebih dahulu.`);
+                                    return;
+                                  }
+                                  const updatedGallery = [preset.url, ...currentGallery];
                                   setTourForm({ ...tourForm, image: preset.url, gallery: updatedGallery });
                                   triggerToast(`Menggunakan foto preset: ${preset.name}`);
                                 }}
@@ -2563,21 +2593,21 @@ export default function AdminView() {
                       </button>
                       <button 
                         type="button"
-                        disabled={isPublishingTour}
+                        disabled={isPublishingTour || isUploading}
                         onClick={() => handleSaveTourWithStatus('draft')}
                         className="px-4 py-3 rounded-xl border border-amber-500/40 bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 text-xs font-bold transition-all cursor-pointer flex items-center justify-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed"
                       >
                         <Clock className="h-4 w-4 shrink-0" />
-                        <span>{isPublishingTour ? 'Menyimpan...' : 'Simpan Draft'}</span>
+                        <span>{isUploading ? 'Mengunggah foto...' : isPublishingTour ? 'Menyimpan...' : 'Simpan Draft'}</span>
                       </button>
                       <button 
                         type="button"
-                        disabled={isPublishingTour}
+                        disabled={isPublishingTour || isUploading}
                         onClick={() => handleSaveTourWithStatus('published')}
                         className="px-4 py-3 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-neutral-950 text-xs font-black transition-all shadow-md cursor-pointer flex items-center justify-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed"
                       >
                         <CheckCircle2 className="h-4 w-4 shrink-0" />
-                        <span>{isPublishingTour ? 'Memproses...' : 'Publikasikan'}</span>
+                        <span>{isUploading ? 'Mengunggah foto...' : isPublishingTour ? 'Memproses...' : 'Publikasikan'}</span>
                       </button>
                     </div>
                   </div>
@@ -2817,6 +2847,7 @@ export default function AdminView() {
                                 setEditingTour(tour);
                                 const tourD = tour.days || parseTourDays(tour);
                                 const tourN = typeof tour.nights === 'number' ? tour.nights : parseTourNights(tour);
+                                const normalizedEditGallery = normalizeGalleryWithCover(tour.gallery || [], tour.image);
                                 setTourForm({
                                   id: tour.id,
                                   name: tour.name,
@@ -2829,7 +2860,7 @@ export default function AdminView() {
                                   wniPrice: tour.startingPriceIDR || tour.wniPrice || 750000,
                                   wnaPrice: tour.wnaPriceIDR ? Math.round(Number(tour.wnaPriceIDR) / 16000) : (tour.startingPrice || tour.wnaPrice || 50),
                                   wnaPriceIDR: tour.wnaPriceIDR || 0,
-                                  image: tour.image,
+                                  image: normalizedEditGallery[0] || tour.image || '',
                                   category: tour.category || 'Adventure',
                                   highlights: tour.highlights?.join(', ') || '',
                                   itinerary: tour.itinerary?.join('\n') || '',
@@ -2837,7 +2868,7 @@ export default function AdminView() {
                                   reviewCount: tour.reviewCount || 0,
                                   includes: tour.includes?.join('\n') || '',
                                   excludes: tour.excludes?.join('\n') || '',
-                                  gallery: tour.gallery || [],
+                                  gallery: normalizedEditGallery,
                                   whatToBring: tour.whatToBring?.join('\n') || '',
                                   faq: Array.isArray(tour.faq) ? tour.faq.map(f => ({ question: f.question || (f as any).q || '', answer: f.answer || (f as any).a || '' })) : []
                                 });

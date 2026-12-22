@@ -14,12 +14,13 @@
 
 import { getAdminHeaders, handleAdminResponse } from './adminAuth';
 
-export const MAX_TOUR_GALLERY_IMAGES = 20;
-export const MAX_ORIGINAL_FILE_BYTES = 25 * 1024 * 1024; // 25 MB per raw input file
-export const MAX_OPTIMIZED_IMAGE_BYTES = 1.5 * 1024 * 1024; // 1.5 MB binary hard target
-export const TARGET_OPTIMIZED_IMAGE_BYTES = 1.0 * 1024 * 1024; // 1.0 MB soft target
-export const SKIP_COMPRESS_MAX_BYTES = 350 * 1024; // Skip re-encode if <= 350 KB & optimal
-export const MAX_IMAGE_DIMENSION = 1920; // Longest side max (1600-1920 px range)
+export const MAX_TOUR_GALLERY_IMAGES = 10; // Total foto maksimal per paket (1 cover + 9 foto galeri)
+export const MAX_ORIGINAL_FILE_BYTES = 20 * 1024 * 1024; // 20 MB batas file sumber asli (kamera HP)
+export const SERVER_MAX_SINGLE_UPLOAD_BYTES = 5 * 1024 * 1024; // 5 MB batas keras hasil akhir upload ke server
+export const MAX_OPTIMIZED_IMAGE_BYTES = 1.5 * 1024 * 1024; // 1.5 MB target optimasi ideal
+export const TARGET_OPTIMIZED_IMAGE_BYTES = 1.0 * 1024 * 1024; // 1.0 MB target lunak
+export const SKIP_COMPRESS_MAX_BYTES = 350 * 1024; // Lewati kompresi ulang bila <= 350 KB & optimal
+export const MAX_IMAGE_DIMENSION = 1920; // Sisi terpanjang maksimal (tanpa upscale)
 export const FALLBACK_IMAGE_DIMENSION = 1600;
 export const WEBP_QUALITY = 0.82;
 export const WEBP_FALLBACK_QUALITY = 0.78;
@@ -35,6 +36,17 @@ export const ALLOWED_IMAGE_MIME_TYPES = new Set([
   'image/webp',
   'image/avif',
   'image/gif',
+  'image/heic',
+  'image/heif',
+  'image/heic-sequence',
+  'image/heif-sequence',
+]);
+
+export const HEIC_MIME_TYPES = new Set([
+  'image/heic',
+  'image/heif',
+  'image/heic-sequence',
+  'image/heif-sequence',
 ]);
 
 export const ALLOWED_IMAGE_EXTENSIONS = new Set([
@@ -44,7 +56,11 @@ export const ALLOWED_IMAGE_EXTENSIONS = new Set([
   '.webp',
   '.avif',
   '.gif',
+  '.heic',
+  '.heif',
 ]);
+
+export type OptimizeStage = 'converting-heic' | 'optimizing';
 
 export interface ImageValidationResult {
   valid: boolean;
@@ -83,8 +99,81 @@ export interface GalleryPhotoMeta {
 export interface UploadedImageResult {
   url: string;
   originalBytes: number;
-  storageMode?: string;
+  optimizedBytes?: number;
+  format?: string;
+  fileName?: string;
+  storageMode?: 'vercel-blob' | 'local-disk' | 'unconfigured-serverless' | string;
   permanent?: boolean;
+}
+
+export interface MediaStorageStatusInfo {
+  mode: 'vercel-blob' | 'local-disk' | 'unconfigured-serverless';
+  permanent: boolean;
+  tokenConfigured: boolean;
+  maxGalleryItems: number;
+  maxSingleUploadBytes: number;
+  allowedFormats: string[];
+  localWritable: boolean;
+}
+
+export function isTemporaryOrUnsafeUrl(rawUrl: string): boolean {
+  const lower = (rawUrl || '').trim().toLowerCase();
+  if (!lower) return false;
+  return (
+    lower.startsWith('blob:') ||
+    lower.startsWith('javascript:') ||
+    lower.startsWith('vbscript:') ||
+    lower.startsWith('file:') ||
+    lower.startsWith('data:text/') ||
+    lower.startsWith('data:image/svg')
+  );
+}
+
+export function isPermanentImageUrl(rawUrl: string): boolean {
+  const trimmed = (rawUrl || '').trim();
+  if (!trimmed || isTemporaryOrUnsafeUrl(trimmed)) return false;
+  if (trimmed.startsWith('data:')) return false;
+  if (trimmed.startsWith('/uploads/') || trimmed.startsWith('/')) return true;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+export function hasTemporaryBlobUrls(urls: (string | null | undefined)[]): boolean {
+  return urls.some((u) => typeof u === 'string' && isTemporaryOrUnsafeUrl(u));
+}
+
+/**
+ * Normalizes cover + gallery into a single deduplicated list where index 0 is the cover.
+ * Never double-counts cover against gallery.
+ */
+export function normalizeGalleryWithCover(
+  gallery?: (string | null | undefined)[] | null,
+  cover?: string | null
+): string[] {
+  const result: string[] = [];
+  const seen = new Set<string>();
+  const add = (val?: string | null) => {
+    const trimmed = typeof val === 'string' ? val.trim() : '';
+    if (!trimmed || seen.has(trimmed)) return;
+    seen.add(trimmed);
+    result.push(trimmed);
+  };
+
+  if (Array.isArray(gallery)) {
+    for (const item of gallery) {
+      add(item);
+    }
+  }
+
+  const cleanCover = typeof cover === 'string' ? cover.trim() : '';
+  if (cleanCover && !seen.has(cleanCover)) {
+    result.unshift(cleanCover);
+  }
+  return result;
 }
 
 export function formatBytes(bytes: number): string {
@@ -123,6 +212,60 @@ export function getFileExtension(fileName: string): string {
   return clean.slice(dotIdx);
 }
 
+export function isHeicFileNameOrMime(file: File): boolean {
+  const mime = (file?.type || '').toLowerCase().trim();
+  const ext = getFileExtension(file?.name || '');
+  return HEIC_MIME_TYPES.has(mime) || ext === '.heic' || ext === '.heif';
+}
+
+/**
+ * Detects HEIC/HEIF reliably via MIME, extension, and ISO BMFF ftyp brand header.
+ * Explicitly excludes AVIF/AVIS so AVIF files sharing the mif1 container are never misclassified.
+ */
+export async function detectHeicFile(file: File): Promise<boolean> {
+  const mime = (file?.type || '').toLowerCase().trim();
+  const ext = getFileExtension(file?.name || '');
+  if (mime === 'image/avif' || ext === '.avif') return false;
+  if (HEIC_MIME_TYPES.has(mime) || ext === '.heic' || ext === '.heif') return true;
+
+  if (file.size >= 16) {
+    try {
+      const header = new Uint8Array(await file.slice(0, 16).arrayBuffer());
+      const boxType = String.fromCharCode(header[4], header[5], header[6], header[7]);
+      if (boxType === 'ftyp') {
+        const majorBrand = String.fromCharCode(header[8], header[9], header[10], header[11])
+          .replace(/\0/g, ' ')
+          .trim()
+          .toLowerCase();
+        if (majorBrand === 'avif' || majorBrand === 'avis') return false;
+        if (
+          majorBrand === 'heic' ||
+          majorBrand === 'heix' ||
+          majorBrand === 'hevc' ||
+          majorBrand === 'hevx' ||
+          majorBrand === 'heis' ||
+          majorBrand === 'heim' ||
+          majorBrand === 'hevm' ||
+          majorBrand === 'hevs'
+        ) {
+          return true;
+        }
+        // mif1/msf1 are shared between HEIF and AVIF; treat as HEIF only if MIME/ext isn't another supported image
+        if (
+          (majorBrand === 'mif1' || majorBrand === 'msf1') &&
+          !ALLOWED_IMAGE_EXTENSIONS.has(ext) &&
+          !ALLOWED_IMAGE_MIME_TYPES.has(mime)
+        ) {
+          return true;
+        }
+      }
+    } catch {
+      // Ignore header read error and fall back to extension/MIME result
+    }
+  }
+  return false;
+}
+
 export function validateImageFile(file: File): ImageValidationResult {
   if (!file) {
     return { valid: false, error: 'File tidak ditemukan.' };
@@ -137,13 +280,15 @@ export function validateImageFile(file: File): ImageValidationResult {
     };
   }
 
-  const mime = (file.type || '').toLowerCase().trim();
+  const rawMime = (file.type || '').toLowerCase().trim();
+  // Some mobile browsers send application/octet-stream or empty MIME for .heic/.heif
+  const mime = rawMime === 'application/octet-stream' ? '' : rawMime;
   const ext = getFileExtension(file.name);
 
   if (mime === 'image/svg+xml' || ext === '.svg') {
     return {
       valid: false,
-      error: `"${file.name}" berformat SVG tidak didukung untuk galeri foto paket tour. Gunakan JPG, PNG, WebP, atau AVIF.`,
+      error: `"${file.name}" berformat SVG tidak didukung untuk galeri foto paket tour. Gunakan JPG, PNG, WebP, AVIF, GIF, atau HEIC/HEIF.`,
     };
   }
 
@@ -153,19 +298,19 @@ export function validateImageFile(file: File): ImageValidationResult {
   if (!mimeValid && !extValid) {
     return {
       valid: false,
-      error: `"${file.name}" bukan format gambar yang didukung. Gunakan JPG, PNG, WebP, AVIF, atau GIF.`,
+      error: `"${file.name}" bukan format gambar yang didukung. Gunakan JPG, PNG, WebP, AVIF, GIF, atau HEIC/HEIF.`,
     };
   }
   if (mime && !mimeValid) {
     return {
       valid: false,
-      error: `"${file.name}" memiliki tipe MIME tidak valid (${mime}). Gunakan JPG, PNG, WebP, AVIF, atau GIF.`,
+      error: `"${file.name}" memiliki tipe MIME tidak valid (${mime}). Gunakan JPG, PNG, WebP, AVIF, GIF, atau HEIC/HEIF.`,
     };
   }
   if (ext && !extValid) {
     return {
       valid: false,
-      error: `"${file.name}" memiliki ekstensi tidak didukung (${ext}). Gunakan .jpg, .jpeg, .png, .webp, .avif, atau .gif.`,
+      error: `"${file.name}" memiliki ekstensi tidak didukung (${ext}). Gunakan .jpg, .jpeg, .png, .webp, .avif, .gif, .heic, atau .heif.`,
     };
   }
 
@@ -204,8 +349,85 @@ interface DecodedImageSource {
   cleanup: () => void;
 }
 
-async function decodeImageFile(file: File): Promise<DecodedImageSource> {
-  // Prefer createImageBitmap with EXIF orientation honored automatically
+async function decodeHeicWithLibrary(file: File): Promise<DecodedImageSource> {
+  try {
+    const { heicTo } = await import('heic-to');
+    if (typeof createImageBitmap === 'function') {
+      try {
+        const bitmap = await heicTo({ blob: file, type: 'bitmap' });
+        if (bitmap.width > 0 && bitmap.height > 0) {
+          return {
+            source: bitmap,
+            width: bitmap.width,
+            height: bitmap.height,
+            cleanup: () => {
+              try {
+                bitmap.close();
+              } catch {}
+            },
+          };
+        }
+        bitmap.close();
+      } catch {
+        // Fall through to JPEG Blob output if bitmap transfer is unsupported
+      }
+    }
+
+    const jpegBlob = await heicTo({ blob: file, type: 'image/jpeg', quality: 0.92 });
+    if (!jpegBlob || jpegBlob.size <= 0) {
+      throw new Error('Hasil konversi HEIC kosong.');
+    }
+    const convertedFile = new File([jpegBlob], file.name.replace(/\.(heic|heif)$/i, '.jpg'), {
+      type: 'image/jpeg',
+    });
+    return await decodeViaHtmlImage(convertedFile);
+  } catch (err: any) {
+    const reason = err?.message ? ` (${err.message})` : '';
+    throw new Error(
+      `Gagal mengonversi foto HEIC/HEIF "${file.name}" di browser${reason}. Pastikan file tidak rusak atau simpan ulang sebagai JPG/WebP.`
+    );
+  }
+}
+
+async function decodeViaHtmlImage(file: File | Blob): Promise<DecodedImageSource> {
+  const objectUrl = URL.createObjectURL(file);
+  const name = file instanceof File ? file.name : 'gambar';
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error(`File "${name}" rusak atau tidak dapat dibaca sebagai gambar.`));
+      el.src = objectUrl;
+    });
+    const w = img.naturalWidth || img.width;
+    const h = img.naturalHeight || img.height;
+    if (w <= 0 || h <= 0) {
+      URL.revokeObjectURL(objectUrl);
+      throw new Error(`Dimensi gambar "${name}" tidak valid.`);
+    }
+    return {
+      source: img,
+      width: w,
+      height: h,
+      cleanup: () => {
+        try {
+          URL.revokeObjectURL(objectUrl);
+        } catch {}
+      },
+    };
+  } catch (err) {
+    URL.revokeObjectURL(objectUrl);
+    throw err;
+  }
+}
+
+async function decodeImageFile(
+  file: File,
+  isHeic: boolean,
+  onStage?: (stage: OptimizeStage) => void
+): Promise<DecodedImageSource> {
+  // Prefer native createImageBitmap with EXIF orientation honored automatically
+  // (Handles JPG/PNG/WebP/AVIF/GIF everywhere, and native HEIC on iOS/macOS Safari without WASM overhead!)
   if (typeof createImageBitmap === 'function') {
     try {
       const bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' });
@@ -224,38 +446,16 @@ async function decodeImageFile(file: File): Promise<DecodedImageSource> {
         },
       };
     } catch {
-      // Fall through to HTMLImageElement loader for older browsers / edge codecs
+      // Fall through: HEIC decoder on non-Safari browsers, or HTMLImageElement fallback
     }
   }
 
-  const objectUrl = URL.createObjectURL(file);
-  try {
-    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-      const el = new Image();
-      el.onload = () => resolve(el);
-      el.onerror = () => reject(new Error(`File "${file.name}" rusak atau tidak dapat dibaca sebagai gambar.`));
-      el.src = objectUrl;
-    });
-    const w = img.naturalWidth || img.width;
-    const h = img.naturalHeight || img.height;
-    if (w <= 0 || h <= 0) {
-      URL.revokeObjectURL(objectUrl);
-      throw new Error(`Dimensi gambar "${file.name}" tidak valid.`);
-    }
-    return {
-      source: img,
-      width: w,
-      height: h,
-      cleanup: () => {
-        try {
-          URL.revokeObjectURL(objectUrl);
-        } catch {}
-      },
-    };
-  } catch (err) {
-    URL.revokeObjectURL(objectUrl);
-    throw err;
+  if (isHeic) {
+    onStage?.('converting-heic');
+    return await decodeHeicWithLibrary(file);
   }
+
+  return await decodeViaHtmlImage(file);
 }
 
 function computeTargetDimensions(width: number, height: number, maxDim: number): { width: number; height: number } {
@@ -332,22 +532,33 @@ function buildOptimizedFileName(originalName: string, extension: string): string
   return `${base}.${extension}`;
 }
 
-export async function optimizeImageFile(file: File): Promise<OptimizedImageResult> {
+export async function optimizeImageFile(
+  file: File,
+  onStage?: (stage: OptimizeStage) => void
+): Promise<OptimizedImageResult> {
   const validation = validateImageFile(file);
   if (!validation.valid) {
     throw new Error(validation.error || 'File gambar tidak valid.');
   }
 
+  const isHeic = await detectHeicFile(file);
+  if (isHeic) {
+    onStage?.('converting-heic');
+  } else {
+    onStage?.('optimizing');
+  }
+
   const normalizedMime = (file.type || '').toLowerCase() === 'image/jpg' ? 'image/jpeg' : (file.type || '').toLowerCase();
-  const decoded = await decodeImageFile(file);
+  const decoded = await decodeImageFile(file, isHeic, onStage);
 
   try {
+    onStage?.('optimizing');
     const origW = decoded.width;
     const origH = decoded.height;
     const longest = Math.max(origW, origH);
-    const isAlreadyWebpOrJpeg = normalizedMime === 'image/webp' || normalizedMime === 'image/jpeg';
+    const isAlreadyWebpOrJpeg = !isHeic && (normalizedMime === 'image/webp' || normalizedMime === 'image/jpeg');
 
-    // Smart skip: do not re-compress already small & optimal WebP/JPEG files
+    // Smart skip: do not re-compress already small & optimal WebP/JPEG files (always convert HEIC!)
     if (isAlreadyWebpOrJpeg && longest <= MAX_IMAGE_DIMENSION && file.size <= SKIP_COMPRESS_MAX_BYTES) {
       const dataUrl = await readBlobAsDataUrl(file);
       const ext = normalizedMime === 'image/webp' ? 'webp' : 'jpg';
@@ -367,32 +578,39 @@ export async function optimizeImageFile(file: File): Promise<OptimizedImageResul
       };
     }
 
-    // Pass 1: Max 1920px, WebP q82 (or JPEG q84 fallback)
+    // Progressive compression ladder (never upscales small images)
+    const passes: Array<{ maxDim: number; webpQ: number; jpegQ: number; triggerAbove: number }> = [
+      { maxDim: MAX_IMAGE_DIMENSION, webpQ: WEBP_QUALITY, jpegQ: JPEG_QUALITY, triggerAbove: 0 },
+      { maxDim: FALLBACK_IMAGE_DIMENSION, webpQ: WEBP_FALLBACK_QUALITY, jpegQ: JPEG_FALLBACK_QUALITY, triggerAbove: 1.2 * 1024 * 1024 },
+      { maxDim: 1440, webpQ: 0.72, jpegQ: 0.74, triggerAbove: 3.0 * 1024 * 1024 },
+      { maxDim: 1280, webpQ: 0.65, jpegQ: 0.66, triggerAbove: 4.5 * 1024 * 1024 },
+    ];
+
     let encoded = await encodeWithFallback(
       decoded.source,
       origW,
       origH,
-      MAX_IMAGE_DIMENSION,
-      WEBP_QUALITY,
-      JPEG_QUALITY
+      passes[0].maxDim,
+      passes[0].webpQ,
+      passes[0].jpegQ
     );
 
-    // Pass 2: If still larger than 1.2 MB, gently step down to max 1600px, q78
-    if (encoded.blob.size > 1.2 * 1024 * 1024) {
-      const secondPass = await encodeWithFallback(
+    for (let i = 1; i < passes.length; i++) {
+      if (encoded.blob.size <= passes[i].triggerAbove) break;
+      const candidate = await encodeWithFallback(
         decoded.source,
         origW,
         origH,
-        FALLBACK_IMAGE_DIMENSION,
-        WEBP_FALLBACK_QUALITY,
-        JPEG_FALLBACK_QUALITY
+        passes[i].maxDim,
+        passes[i].webpQ,
+        passes[i].jpegQ
       );
-      if (secondPass.blob.size < encoded.blob.size) {
-        encoded = secondPass;
+      if (candidate.blob.size < encoded.blob.size) {
+        encoded = candidate;
       }
     }
 
-    // Avoid keeping a re-encoded result that bloated beyond the original optimal file
+    // Avoid keeping a re-encoded result that bloated beyond an already-optimal WebP/JPEG under 1.5 MB
     if (
       isAlreadyWebpOrJpeg &&
       longest <= MAX_IMAGE_DIMENSION &&
@@ -415,6 +633,17 @@ export async function optimizeImageFile(file: File): Promise<OptimizedImageResul
         savingsPercent: 0,
         fileName: file.name,
       };
+    }
+
+    // Hard final guard before upload: never send > 5 MB final image to server
+    if (encoded.blob.size > SERVER_MAX_SINGLE_UPLOAD_BYTES) {
+      throw new Error(
+        `Foto "${file.name}" tetap melebihi batas upload server ${formatBytes(SERVER_MAX_SINGLE_UPLOAD_BYTES)} setelah kompresi (${formatBytes(encoded.blob.size)}). Gunakan foto dengan resolusi lebih kecil.`
+      );
+    }
+
+    if (encoded.mimeType !== 'image/webp' && encoded.mimeType !== 'image/jpeg') {
+      throw new Error(`Hasil konversi "${file.name}" tidak valid (${encoded.mimeType}).`);
     }
 
     const dataUrl = await readBlobAsDataUrl(encoded.blob);
@@ -444,6 +673,12 @@ export async function uploadOptimizedImageToServer(
   optimized: OptimizedImageResult,
   prefix: string = 'tour-gallery'
 ): Promise<UploadedImageResult> {
+  if (optimized.optimizedBytes > SERVER_MAX_SINGLE_UPLOAD_BYTES) {
+    throw new Error(
+      `Foto "${optimized.fileName}" (${formatBytes(optimized.optimizedBytes)}) melebihi batas upload server ${formatBytes(SERVER_MAX_SINGLE_UPLOAD_BYTES)}.`
+    );
+  }
+
   const res = await fetch('/api/admin/media/upload', {
     method: 'POST',
     headers: getAdminHeaders(),
@@ -460,8 +695,24 @@ export async function uploadOptimizedImageToServer(
     `Gagal mengunggah foto "${optimized.fileName}" ke penyimpanan server.`
   );
 
-  if (!data || !data.url) {
-    throw new Error(`Server tidak mengembalikan URL untuk foto "${optimized.fileName}".`);
+  if (!data || !data.url || !isPermanentImageUrl(data.url)) {
+    throw new Error(`Server tidak mengembalikan URL permanen yang valid untuk foto "${optimized.fileName}".`);
   }
   return data;
+}
+
+export async function fetchMediaStorageStatus(): Promise<MediaStorageStatusInfo | null> {
+  try {
+    const res = await fetch('/api/admin/media/status', {
+      method: 'GET',
+      headers: getAdminHeaders(),
+      credentials: 'same-origin',
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as MediaStorageStatusInfo;
+    if (!data || !data.mode) return null;
+    return data;
+  } catch {
+    return null;
+  }
 }

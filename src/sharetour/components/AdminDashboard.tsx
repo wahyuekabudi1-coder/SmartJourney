@@ -15,6 +15,11 @@ import { useAutoSaveDraft } from '../../components/admin/AutoSaveDraftComponents
 import { clearDraft } from '../../utils/adminDraftStorage';
 import ShareTourWorkspaceForm from './admin/ShareTourWorkspaceForm';
 import {
+  MAX_TOUR_GALLERY_IMAGES,
+  hasTemporaryBlobUrls,
+  normalizeGalleryWithCover
+} from '../../utils/imageOptimizer';
+import {
   Users,
   Calendar,
   Compass,
@@ -335,9 +340,7 @@ export default function AdminDashboard({
     setEditingTripId(trip.id);
     const days = trip.days || 2;
     const nights = trip.nights !== undefined ? trip.nights : Math.max(0, days - 1);
-    const gallery = (trip.gallery && trip.gallery.length > 0)
-      ? trip.gallery
-      : (trip.coverImage ? [trip.coverImage] : []);
+    const gallery = normalizeGalleryWithCover(trip.gallery || [], trip.coverImage || (trip as any).image || '');
     const coverImage = gallery[0] || trip.coverImage || '';
 
     setTripForm({
@@ -377,15 +380,24 @@ export default function AdminDashboard({
       notify('Judul, Slug URL, dan Deskripsi Paket wajib diisi.');
       return;
     }
+
+    const normalizedGallery = normalizeGalleryWithCover(tripForm.gallery || [], tripForm.coverImage || '');
+    if (normalizedGallery.length > MAX_TOUR_GALLERY_IMAGES) {
+      notify(`Jumlah foto galeri melebihi batas maksimal ${MAX_TOUR_GALLERY_IMAGES} foto (termasuk cover).`);
+      return;
+    }
+    if (hasTemporaryBlobUrls(normalizedGallery)) {
+      notify('Terdapat URL foto sementara (blob) yang belum tersimpan ke server. Unggah ulang foto tersebut terlebih dahulu.');
+      return;
+    }
+
     setIsSavingTrip(true);
     try {
       const days = Number(tripForm.days) || 1;
       const nights = typeof tripForm.nights !== 'undefined' ? Number(tripForm.nights) : Math.max(0, days - 1);
       const computedDuration = formatTourDuration(days, nights);
       const category = tripForm.category || tripForm.experienceCategory || 'Adventure';
-      const coverImage = (tripForm.gallery && tripForm.gallery.length > 0)
-        ? tripForm.gallery[0]
-        : (tripForm.coverImage || 'https://images.unsplash.com/photo-1507525428034-b723cf961d3e?auto=format');
+      const coverImage = normalizedGallery[0] || 'https://images.unsplash.com/photo-1507525428034-b723cf961d3e?auto=format';
 
       const wnaIDR = Number(tripForm.wnaPriceIDR) || 0;
       const wniIDR = Number(tripForm.startingPriceIDR ?? tripForm.wniPrice) || 0;
@@ -396,6 +408,7 @@ export default function AdminDashboard({
       const payload: Omit<Trip, 'id'> = {
         ...tripForm,
         coverImage,
+        gallery: normalizedGallery,
         days,
         nights,
         duration: computedDuration,

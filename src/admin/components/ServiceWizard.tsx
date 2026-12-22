@@ -24,11 +24,11 @@ import {
 import type { Tour } from '../../types';
 import type { Trip as ShareTourTrip } from '../../sharetour/types';
 import {
-  optimizeImageFile,
-  uploadOptimizedImageToServer,
-  validateImageFile,
-  formatBytes
+  MAX_TOUR_GALLERY_IMAGES,
+  hasTemporaryBlobUrls,
+  normalizeGalleryWithCover
 } from '../../utils/imageOptimizer';
+import { OptimizedGalleryManager, type GalleryUploadState } from '../../components/OptimizedGalleryManager';
 import {
   type ServicePricingConfig,
   type CostComponent,
@@ -234,11 +234,18 @@ export default function ServiceWizard({
   const [durationNights, setDurationNights] = useState<number>(() =>
     entity?.durationNights !== undefined ? Number(entity.durationNights) : parseTourNights(entity?.duration || '1 Hari')
   );
-  const [image, setImage] = useState<string>(initialTour?.image || initialTrip?.coverImage || (initialTrip as any)?.image || '/bromo.png');
-  const [gallery, setGallery] = useState<string[]>(() =>
-    Array.isArray(entity?.gallery) ? entity.gallery : []
+  const initialCoverRaw = initialTour?.image || initialTrip?.coverImage || (initialTrip as any)?.image || '';
+  const initialNormalizedGallery = normalizeGalleryWithCover(
+    Array.isArray(entity?.gallery) ? entity.gallery : [],
+    initialCoverRaw || (isEdit ? '' : '/bromo.png')
   );
-  const [galleryInput, setGalleryInput] = useState('');
+  const [image, setImage] = useState<string>(initialNormalizedGallery[0] || '');
+  const [gallery, setGallery] = useState<string[]>(initialNormalizedGallery);
+  const [galleryUploadState, setGalleryUploadState] = useState<GalleryUploadState>({
+    isUploading: false,
+    failedCount: 0,
+    activeCount: 0
+  });
   const [description, setDescription] = useState<string>(entity?.description || '');
   const [highlights, setHighlights] = useState<string[]>(() =>
     Array.isArray(entity?.highlights) && entity.highlights.length > 0
@@ -315,27 +322,6 @@ export default function ServiceWizard({
 
   const startingWni = useMemo(() => calculateServicePricing(pricingConfig, 1, 'WNI', 1.0), [pricingConfig]);
   const startingWna = useMemo(() => calculateServicePricing(pricingConfig, 1, 'WNA', 1.0), [pricingConfig]);
-
-  // Image optimizer & uploader helper (EXIF-safe WebP <= 1920px -> permanent URL)
-  const handleFileUpload = async (file: File, onLoaded: (urlOrDataUrl: string) => void) => {
-    const validation = validateImageFile(file);
-    if (!validation.valid) {
-      triggerToast(validation.error || 'Format file harus berupa gambar (JPG, PNG, WEBP, AVIF, GIF).');
-      return;
-    }
-    try {
-      const optimized = await optimizeImageFile(file);
-      try {
-        const uploaded = await uploadOptimizedImageToServer(optimized, 'tour-gallery');
-        onLoaded(uploaded.url);
-        triggerToast(`Foto dioptimalkan (${formatBytes(optimized.originalBytes)} → ${formatBytes(optimized.optimizedBytes)}) & diunggah.`);
-      } catch (uploadErr: any) {
-        triggerToast(uploadErr?.message || 'Gagal mengunggah foto ke penyimpanan server.');
-      }
-    } catch (err: any) {
-      triggerToast(err?.message || 'Gagal memproses file gambar.');
-    }
-  };
 
   // Cost Component helpers
   const addCostComponent = () => {
@@ -466,6 +452,30 @@ export default function ServiceWizard({
       return;
     }
 
+    if (galleryUploadState.isUploading) {
+      setErrorBanner('Masih ada foto yang sedang diunggah. Tunggu hingga selesai sebelum menyimpan paket.');
+      setStep(1);
+      return;
+    }
+
+    const normalizedSaveGallery = normalizeGalleryWithCover(gallery, image);
+    if (normalizedSaveGallery.length === 0) {
+      setErrorBanner('Minimal 1 foto utama (cover) wajib diunggah sebelum menyimpan paket.');
+      setStep(1);
+      return;
+    }
+    if (normalizedSaveGallery.length > MAX_TOUR_GALLERY_IMAGES) {
+      setErrorBanner(`Jumlah foto galeri melebihi batas maksimal ${MAX_TOUR_GALLERY_IMAGES} foto (termasuk cover).`);
+      setStep(1);
+      return;
+    }
+    if (hasTemporaryBlobUrls(normalizedSaveGallery)) {
+      setErrorBanner('Terdapat URL foto sementara (blob) yang belum tersimpan ke server. Unggah ulang foto tersebut terlebih dahulu.');
+      setStep(1);
+      return;
+    }
+    const finalCoverUrl = normalizedSaveGallery[0];
+
     const shouldApplyDynamicPricing = !isLegacyProduct || convertLegacyToDynamic;
     if (shouldApplyDynamicPricing && !pricingValidation.valid) {
       setErrorBanner(pricingValidation.errors[0]);
@@ -533,8 +543,8 @@ export default function ServiceWizard({
           wniPrice: refWni,
           wnaPriceIDR: refWna,
           wnaPrice: refWna > 0 ? Math.round(refWna / 16000) : refUsd,
-          image: image.trim() || '/bromo.png',
-          gallery,
+          image: finalCoverUrl,
+          gallery: normalizedSaveGallery,
           description: description.trim() || `Paket wisata privat ${name.trim()} bersama Smart Journey.`,
           highlights: cleanHighlights,
           itinerary: structuredItinerary as any,
@@ -582,8 +592,8 @@ export default function ServiceWizard({
           days: durationDays,
           nights: durationNights,
           description: description.trim() || `Open Trip ${name.trim()} bersama Smart Journey.`,
-          coverImage: image.trim() || '/bromo.png',
-          gallery,
+          coverImage: finalCoverUrl,
+          gallery: normalizedSaveGallery,
           highlight: cleanHighlights.join(' • ') || initialTrip?.highlight || '',
           included: cleanIncludes,
           excluded: cleanExcludes,
@@ -868,105 +878,31 @@ export default function ServiceWizard({
             </div>
           </div>
 
-          {/* Media: Foto Utama & Galeri */}
-          <div className={`p-5 sm:p-6 rounded-2xl border ${surface} space-y-5`}>
+          {/* Media: Foto Utama & Galeri (Unified 1–10 Foto) */}
+          <div className={`p-5 sm:p-6 rounded-2xl border ${surface} space-y-4`}>
             <div>
-              <h3 className="text-sm font-bold">Foto Utama & Galeri</h3>
-              <p className={`text-xs mt-0.5 ${mutedText}`}>Unggah gambar langsung atau masukkan URL gambar.</p>
+              <h3 className="text-sm font-bold flex items-center gap-2">
+                <ImageIcon className="h-4 w-4 text-amber-500" />
+                Foto Utama & Galeri (1–{MAX_TOUR_GALLERY_IMAGES} Foto)
+              </h3>
+              <p className={`text-xs mt-0.5 ${mutedText}`}>
+                Unggah 1–{MAX_TOUR_GALLERY_IMAGES} foto sekaligus. Foto #1 otomatis menjadi foto Cover utama.
+              </p>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-4 items-start">
-              <div className="aspect-[16/10] rounded-xl overflow-hidden border border-neutral-200 bg-neutral-100 relative">
-                {image ? (
-                  <img src={image} alt="Foto utama" className="w-full h-full object-cover" />
-                ) : (
-                  <div className="w-full h-full flex items-center justify-center text-neutral-400">
-                    <ImageIcon className="h-8 w-8" />
-                  </div>
-                )}
-              </div>
-
-              <div className="md:col-span-2 space-y-3">
-                <div>
-                  <label className={labelCls}>URL Foto Utama</label>
-                  <div className="flex gap-2">
-                    <input
-                      type="text"
-                      value={image}
-                      onChange={(e) => setImage(e.target.value)}
-                      placeholder="/bromo.png atau https://..."
-                      className={`flex-grow px-3.5 py-2 rounded-xl border text-xs focus:outline-none ${inputCls}`}
-                    />
-                    <label className="px-3.5 py-2 rounded-xl border border-neutral-200 hover:bg-neutral-50 text-xs font-semibold flex items-center gap-1.5 cursor-pointer shrink-0">
-                      <Upload className="h-3.5 w-3.5" />
-                      <span>Upload</span>
-                      <input
-                        type="file"
-                        accept="image/*"
-                        className="hidden"
-                        onChange={(e) => {
-                          const f = e.target.files?.[0];
-                          if (f) handleFileUpload(f, setImage);
-                        }}
-                      />
-                    </label>
-                  </div>
-                </div>
-
-                <div>
-                  <label className={labelCls}>Galeri Foto Tambahan ({gallery.length})</label>
-                  <div className="flex gap-2">
-                    <input
-                      type="text"
-                      value={galleryInput}
-                      onChange={(e) => setGalleryInput(e.target.value)}
-                      placeholder="Tempel URL foto tambahan..."
-                      className={`flex-grow px-3.5 py-2 rounded-xl border text-xs focus:outline-none ${inputCls}`}
-                    />
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (!galleryInput.trim()) return;
-                        setGallery((prev) => [...prev, galleryInput.trim()]);
-                        setGalleryInput('');
-                      }}
-                      className="px-3 py-2 rounded-xl bg-neutral-900 text-white text-xs font-semibold cursor-pointer shrink-0"
-                    >
-                      Tambah
-                    </button>
-                    <label className="px-3 py-2 rounded-xl border border-neutral-200 hover:bg-neutral-50 text-xs font-semibold flex items-center gap-1 cursor-pointer shrink-0">
-                      <Upload className="h-3.5 w-3.5" />
-                      <input
-                        type="file"
-                        accept="image/*"
-                        className="hidden"
-                        onChange={(e) => {
-                          const f = e.target.files?.[0];
-                          if (f) handleFileUpload(f, (url) => setGallery((prev) => [...prev, url]));
-                        }}
-                      />
-                    </label>
-                  </div>
-
-                  {gallery.length > 0 && (
-                    <div className="flex flex-wrap gap-2 mt-2.5">
-                      {gallery.map((url, idx) => (
-                        <div key={idx} className="relative h-14 w-20 rounded-lg overflow-hidden border border-neutral-200 group">
-                          <img src={url} alt={`Galeri ${idx + 1}`} className="w-full h-full object-cover" />
-                          <button
-                            type="button"
-                            onClick={() => setGallery((prev) => prev.filter((_, i) => i !== idx))}
-                            className="absolute top-1 right-1 p-0.5 rounded bg-neutral-900/80 text-white opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer"
-                          >
-                            <Trash2 className="h-3 w-3" />
-                          </button>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              </div>
-            </div>
+            <OptimizedGalleryManager
+              gallery={gallery}
+              onChange={(nextGallery, nextCover) => {
+                setGallery(nextGallery);
+                setImage(nextCover);
+              }}
+              uploadPrefix={serviceKind === 'open-trip' ? 'sharetour-gallery' : 'tour-gallery'}
+              inputId={`wizard-gallery-upload-${serviceKind}`}
+              isDark={isDark}
+              minPhotos={1}
+              onNotify={triggerToast}
+              onUploadStateChange={setGalleryUploadState}
+            />
           </div>
 
           {/* Highlights & Itinerary */}

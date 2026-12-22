@@ -34,9 +34,12 @@ import { assignmentsRepo } from './server/db/repositories/assignments.repository
 import { credentialsRepo } from './server/db/repositories/credentials.repository';
 import {
   sanitizeAndPersistImage,
+  sanitizeAndPersistImageWithMeta,
   sanitizeAndPersistImages,
   getMediaStorageStatus,
   validateImageBuffer,
+  isValidPermanentImageUrl,
+  normalizeAndValidateGalleryUrls,
   MAX_SINGLE_UPLOAD_BYTES,
   MAX_GALLERY_ITEMS,
   ALLOWED_UPLOAD_FORMATS
@@ -1795,8 +1798,13 @@ function deriveReferencePricesFromConfig(pricingConfig: ServicePricingConfig): {
   };
 }
 
+// Admin media storage capability status (never leaks secret tokens)
+app.get('/api/admin/media/status', requireAdminAuth, requirePermission('manageTours'), (_req, res) => {
+  return res.json(getMediaStorageStatus());
+});
+
 // Dedicated single-image upload endpoint for compressed tour/gallery photos
-// Avoids sending 10+ Base64 photos inside one JSON body and stays well under serverless limits
+// Avoids sending 10 Base64 photos inside one JSON body and stays well under serverless limits
 app.post('/api/admin/media/upload', requireAdminAuth, requirePermission('manageTours'), async (req, res) => {
   try {
     const rawDataUrl = typeof req.body?.dataUrl === 'string' ? req.body.dataUrl.trim() : '';
@@ -1837,17 +1845,23 @@ app.post('/api/admin/media/upload', requireAdminAuth, requirePermission('manageT
       .replace(/[^a-zA-Z0-9_-]/g, '')
       .slice(0, 32) || 'tour-gallery';
 
-    const url = await sanitizeAndPersistImage(`data:image/${declaredFormat};base64,${base64Payload}`, safePrefix);
-    if (!url || url.startsWith('data:image/')) {
+    const saved = await sanitizeAndPersistImageWithMeta(
+      `data:image/${declaredFormat};base64,${base64Payload}`,
+      safePrefix
+    );
+    if (!saved.url || !isValidPermanentImageUrl(saved.url)) {
       return res.status(500).json({ error: 'Gagal menyimpan foto ke penyimpanan permanen server.' });
     }
 
     const storageStatus = getMediaStorageStatus();
     return res.status(201).json({
-      url,
+      url: saved.url,
       originalBytes: buffer.length,
-      storageMode: storageStatus.mode,
-      permanent: storageStatus.permanent
+      optimizedBytes: saved.optimizedBytes,
+      format: saved.format,
+      fileName: saved.fileName,
+      storageMode: saved.storageMode === 'external' ? storageStatus.mode : saved.storageMode,
+      permanent: saved.permanent
     });
   } catch (err: any) {
     console.error('[Media Upload Error]:', err);
@@ -1865,10 +1879,13 @@ app.post('/api/main-tours', requireAdminAuth, requirePermission('manageTours'), 
       return res.status(400).json({ error: 'Nama paket tour wajib diisi.' });
     }
 
-    if (Array.isArray(payload.gallery) && payload.gallery.length > MAX_GALLERY_ITEMS) {
-      return res.status(400).json({
-        error: `Jumlah foto galeri melebihi batas maksimal ${MAX_GALLERY_ITEMS} foto per paket tour.`
-      });
+    // Validate, deduplicate & normalize cover + gallery (cover linked to gallery[0], max 10 unique photos)
+    const galleryCheck = normalizeAndValidateGalleryUrls(
+      Array.isArray(payload.gallery) ? payload.gallery : [],
+      payload.image
+    );
+    if (!galleryCheck.valid) {
+      return res.status(400).json({ error: galleryCheck.error });
     }
 
     // Validate dynamic pricing configuration if provided
@@ -1889,21 +1906,12 @@ app.post('/api/main-tours', requireAdminAuth, requirePermission('manageTours'), 
       }
     }
 
-    // Sanitize image & gallery: persist Base64 once and deduplicate if cover matches gallery[0]
-    const rawGallery = Array.isArray(payload.gallery) ? payload.gallery : [];
-    const coverMatchesFirstGallery =
-      typeof payload.image === 'string' &&
-      payload.image.trim().length > 0 &&
-      rawGallery.length > 0 &&
-      typeof rawGallery[0] === 'string' &&
-      payload.image.trim() === rawGallery[0].trim();
-
-    const sanitizedGallery = rawGallery.length > 0
-      ? await sanitizeAndPersistImages(rawGallery, 'tour-gallery')
+    const sanitizedGallery = galleryCheck.gallery.length > 0
+      ? await sanitizeAndPersistImages(galleryCheck.gallery, 'tour-gallery')
       : [];
-    const sanitizedImage = coverMatchesFirstGallery
-      ? (sanitizedGallery[0] || '')
-      : await sanitizeAndPersistImage(payload.image, 'tour');
+    const sanitizedImage = sanitizedGallery[0] || (galleryCheck.cover
+      ? await sanitizeAndPersistImage(galleryCheck.cover, 'tour')
+      : '');
     const sanitizedHighlights = Array.isArray(payload.highlights) ? payload.highlights : [];
     const sanitizedItinerary = Array.isArray(payload.itinerary) ? payload.itinerary : [];
     const sanitizedIncludes = Array.isArray(payload.includes) ? payload.includes : [];
@@ -1967,29 +1975,16 @@ app.put('/api/main-tours/:id', requireAdminAuth, requirePermission('manageTours'
       }
     }
 
-    if (Array.isArray(payload.gallery) && payload.gallery.length > MAX_GALLERY_ITEMS) {
-      return res.status(400).json({
-        error: `Jumlah foto galeri melebihi batas maksimal ${MAX_GALLERY_ITEMS} foto per paket tour.`
-      });
+    const updateGalleryCheck = normalizeAndValidateGalleryUrls(payload.gallery, payload.image);
+    if (!updateGalleryCheck.valid) {
+      return res.status(400).json({ error: updateGalleryCheck.error });
     }
 
-    // Sanitize image & gallery if updated with base64 (deduplicate if cover matches gallery[0])
-    const rawUpdateGallery = Array.isArray(payload.gallery) ? payload.gallery : null;
-    const updateCoverMatchesFirst =
-      rawUpdateGallery !== null &&
-      typeof payload.image === 'string' &&
-      payload.image.trim().length > 0 &&
-      rawUpdateGallery.length > 0 &&
-      typeof rawUpdateGallery[0] === 'string' &&
-      payload.image.trim() === rawUpdateGallery[0].trim();
-
-    if (rawUpdateGallery !== null) {
-      payload.gallery = await sanitizeAndPersistImages(rawUpdateGallery, 'tour-gallery');
-    }
-    if (updateCoverMatchesFirst) {
+    if (updateGalleryCheck.galleryProvided) {
+      payload.gallery = await sanitizeAndPersistImages(updateGalleryCheck.gallery, 'tour-gallery');
       payload.image = payload.gallery[0] || '';
-    } else if (payload.image) {
-      payload.image = await sanitizeAndPersistImage(payload.image, 'tour');
+    } else if (updateGalleryCheck.cover) {
+      payload.image = await sanitizeAndPersistImage(updateGalleryCheck.cover, 'tour');
     }
 
     const explicitWna = payload.wnaPriceIDR !== undefined ? Number(payload.wnaPriceIDR) : undefined;
@@ -3174,29 +3169,21 @@ app.post('/api/trips', requireAdminAuth, requirePermission('manageTours'), async
       }
     }
 
-    if (Array.isArray(payload.gallery) && payload.gallery.length > MAX_GALLERY_ITEMS) {
-      return res.status(400).json({
-        error: `Jumlah foto galeri melebihi batas maksimal ${MAX_GALLERY_ITEMS} foto per paket trip.`
-      });
+    const tripCoverInput = payload.coverImage || payload.image;
+    const tripGalleryCheck = normalizeAndValidateGalleryUrls(payload.gallery, tripCoverInput);
+    if (!tripGalleryCheck.valid) {
+      return res.status(400).json({ error: tripGalleryCheck.error });
     }
 
-    const rawTripGallery = Array.isArray(payload.gallery) ? payload.gallery : null;
-    const firstRawTripImg = rawTripGallery && rawTripGallery.length > 0 && typeof rawTripGallery[0] === 'string' ? rawTripGallery[0].trim() : '';
-    const tripImageMatchesFirst = firstRawTripImg && typeof payload.image === 'string' && payload.image.trim() === firstRawTripImg;
-    const tripCoverMatchesFirst = firstRawTripImg && typeof payload.coverImage === 'string' && payload.coverImage.trim() === firstRawTripImg;
-
-    if (rawTripGallery !== null) {
-      payload.gallery = await sanitizeAndPersistImages(rawTripGallery, 'sharetour-gallery');
-    }
-    if (tripImageMatchesFirst) {
-      payload.image = payload.gallery[0] || '';
-    } else if (payload.image) {
-      payload.image = await sanitizeAndPersistImage(payload.image, 'sharetour');
-    }
-    if (tripCoverMatchesFirst) {
-      payload.coverImage = payload.gallery[0] || '';
-    } else if (payload.coverImage) {
-      payload.coverImage = await sanitizeAndPersistImage(payload.coverImage, 'sharetour');
+    if (tripGalleryCheck.galleryProvided) {
+      payload.gallery = await sanitizeAndPersistImages(tripGalleryCheck.gallery, 'sharetour-gallery');
+      const unifiedCover = payload.gallery[0] || '';
+      payload.image = unifiedCover;
+      payload.coverImage = unifiedCover;
+    } else if (tripGalleryCheck.cover) {
+      const persistedCover = await sanitizeAndPersistImage(tripGalleryCheck.cover, 'sharetour');
+      payload.image = persistedCover;
+      payload.coverImage = persistedCover;
     }
     const explicitWna = payload.wnaPriceIDR !== undefined && Number(payload.wnaPriceIDR) > 0 ? Number(payload.wnaPriceIDR) : undefined;
     const rawWni = payload.startingPriceIDR !== undefined
@@ -3240,29 +3227,21 @@ app.put('/api/trips/:id', requireAdminAuth, requirePermission('manageTours'), as
       }
     }
 
-    if (Array.isArray(payload.gallery) && payload.gallery.length > MAX_GALLERY_ITEMS) {
-      return res.status(400).json({
-        error: `Jumlah foto galeri melebihi batas maksimal ${MAX_GALLERY_ITEMS} foto per paket trip.`
-      });
+    const tripUpdateCoverInput = payload.coverImage || payload.image;
+    const tripUpdateGalleryCheck = normalizeAndValidateGalleryUrls(payload.gallery, tripUpdateCoverInput);
+    if (!tripUpdateGalleryCheck.valid) {
+      return res.status(400).json({ error: tripUpdateGalleryCheck.error });
     }
 
-    const rawTripUpdateGallery = Array.isArray(payload.gallery) ? payload.gallery : null;
-    const firstRawTripUpdateImg = rawTripUpdateGallery && rawTripUpdateGallery.length > 0 && typeof rawTripUpdateGallery[0] === 'string' ? rawTripUpdateGallery[0].trim() : '';
-    const tripUpdateImageMatchesFirst = firstRawTripUpdateImg && typeof payload.image === 'string' && payload.image.trim() === firstRawTripUpdateImg;
-    const tripUpdateCoverMatchesFirst = firstRawTripUpdateImg && typeof payload.coverImage === 'string' && payload.coverImage.trim() === firstRawTripUpdateImg;
-
-    if (rawTripUpdateGallery !== null) {
-      payload.gallery = await sanitizeAndPersistImages(rawTripUpdateGallery, 'sharetour-gallery');
-    }
-    if (tripUpdateImageMatchesFirst) {
-      payload.image = payload.gallery[0] || '';
-    } else if (payload.image) {
-      payload.image = await sanitizeAndPersistImage(payload.image, 'sharetour');
-    }
-    if (tripUpdateCoverMatchesFirst) {
-      payload.coverImage = payload.gallery[0] || '';
-    } else if (payload.coverImage) {
-      payload.coverImage = await sanitizeAndPersistImage(payload.coverImage, 'sharetour');
+    if (tripUpdateGalleryCheck.galleryProvided) {
+      payload.gallery = await sanitizeAndPersistImages(tripUpdateGalleryCheck.gallery, 'sharetour-gallery');
+      const unifiedCover = payload.gallery[0] || '';
+      payload.image = unifiedCover;
+      payload.coverImage = unifiedCover;
+    } else if (tripUpdateGalleryCheck.cover) {
+      const persistedCover = await sanitizeAndPersistImage(tripUpdateGalleryCheck.cover, 'sharetour');
+      payload.image = persistedCover;
+      payload.coverImage = persistedCover;
     }
     const explicitWna = payload.wnaPriceIDR !== undefined ? Number(payload.wnaPriceIDR) : undefined;
     const rawWni = payload.startingPriceIDR !== undefined
