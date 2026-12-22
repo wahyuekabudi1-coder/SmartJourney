@@ -46,7 +46,6 @@ import { gatheringRepo } from './server/db/gatheringRepo';
 import { getGoogleReviews } from './server/googleReviews';
 import { createAdminServicesRouter } from './server/routes/adminServices.routes';
 import { executeRestoreBromoTour } from './server/db/migrations/restoreBromoTour';
-import { executeBootstrapSuperAdmin } from './server/db/migrations/bootstrapSuperAdmin';
 
 // Ensure any Google AI Studio container settings are loaded
 if (fs.existsSync('/app/.dev.env.json')) {
@@ -384,7 +383,7 @@ function signAdminSessionToken(): string {
   const secret = getSessionSecret();
   const nonce = crypto.randomBytes(24).toString('hex');
   if (!secret) {
-    // Only reachable if Vercel production lacks both SESSION_SECRET and ADMIN_SECRET_KEY
+    // Only reachable if Vercel production lacks SESSION_SECRET
     throw new Error('SESSION_SECRET is required in production environment.');
   }
   const sig = crypto.createHmac('sha256', secret).update(nonce).digest('hex').slice(0, 32);
@@ -424,24 +423,19 @@ function buildAdminCookieHeader(token: string, req: express.Request, maxAgeSec: 
 
 function extractAdminCredential(req: express.Request): {
   token: string;
-  secret: string;
-  source: 'bearer' | 'secret-header' | 'cookie' | 'none';
+  source: 'bearer' | 'cookie' | 'none';
 } {
   const authHeader = req.headers.authorization;
   if (authHeader && authHeader.startsWith('Bearer ')) {
     const bearer = authHeader.substring(7).trim();
-    if (bearer) return { token: bearer, secret: '', source: 'bearer' };
-  }
-  const secretHeader = req.headers['x-secret-key'] ? String(req.headers['x-secret-key']).trim() : '';
-  if (secretHeader) {
-    return { token: '', secret: secretHeader, source: 'secret-header' };
+    if (bearer) return { token: bearer, source: 'bearer' };
   }
   const cookies = parseCookieHeader(req.headers.cookie);
   const cookieToken = (cookies[ADMIN_SESSION_COOKIE_NAME] || '').trim();
   if (cookieToken) {
-    return { token: cookieToken, secret: '', source: 'cookie' };
+    return { token: cookieToken, source: 'cookie' };
   }
-  return { token: '', secret: '', source: 'none' };
+  return { token: '', source: 'none' };
 }
 
 async function syncAdminSessionsFromDB(): Promise<void> {
@@ -625,16 +619,6 @@ app.use(async (req, _res, next) => {
     }
   }
 
-  const configuredKey = getAdminConfiguredSecret();
-  if (
-    configuredKey.length > 0 &&
-    ((cred.token && safeSecretEquals(cred.token, configuredKey)) ||
-      (cred.secret && safeSecretEquals(cred.secret, configuredKey)))
-  ) {
-    (req as any)._verifiedAdminSession = { valid: true, role: 'Super Administrator', email: 'admin', source: cred.source };
-    return next();
-  }
-
   if (cred.token) {
     const verified = await verifySessionAuthoritative(cred.token);
     if (verified.valid) {
@@ -663,33 +647,19 @@ app.use((err: any, req: express.Request, res: express.Response, next: express.Ne
 
 const isProdEnv = isProductionRuntime();
 const loginLimiter = createServerlessRateLimiter('admin-login', isProdEnv ? 15 : 200, 15 * 60 * 1000); // Strict 15/15m in production, separate dev/preview bucket
-const bootstrapLimiter = createServerlessRateLimiter('admin-bootstrap', 5, 15 * 60 * 1000); // Strict 5 attempts / 15m in isolated bucket
 const reviewsLimiter = createServerlessRateLimiter('public-reviews', isProdEnv ? 15 : 60, 15 * 60 * 1000); // Isolated bucket from admin login
 const paymentLimiter = createServerlessRateLimiter('payment-intent', 25, 15 * 60 * 1000); // Strict 25 attempts per 15 min in isolated bucket
 
 // -------------------------------------------------------------
-// Security: Admin Authentication Middleware (Strict Environment / Session Auth)
-// Authoritative Admin Session Storage in Relational Database (sessionsRepo)
+// Security: Admin Authentication Middleware (Strict Session Auth)
+// Authoritative Admin Session Storage in MongoDB (sessionsRepo)
 // -------------------------------------------------------------
-
-function getAdminConfiguredSecret(): string {
-  return (process.env.ADMIN_SECRET_KEY || '').trim();
-}
 
 function checkIsAdmin(req: express.Request): boolean {
   if ((req as any)._verifiedAdminSession?.valid) {
     return true;
   }
   const cred = extractAdminCredential(req);
-  const configuredKey = getAdminConfiguredSecret();
-
-  if (
-    configuredKey.length > 0 &&
-    ((cred.token && safeSecretEquals(cred.token, configuredKey)) ||
-      (cred.secret && safeSecretEquals(cred.secret, configuredKey)))
-  ) {
-    return true;
-  }
   if (cred.token && isSessionValid(cred.token)) {
     return true;
   }
@@ -755,15 +725,41 @@ function normalizeRoleName(rawRole?: string | null): string {
 }
 
 async function resolveAdminRole(req: express.Request): Promise<{ role: string; permissions: RolePermissions['permissions']; isValid: boolean }> {
-  // 1. Explicit Header X-Admin-Role or X-Role (supports dynamic staff role switching in admin portal)
-  const headerRole = (req.headers['x-admin-role'] || req.headers['x-role']) as string | undefined;
-  if (headerRole && typeof headerRole === 'string' && headerRole.trim().length > 0) {
-    const normalized = normalizeRoleName(headerRole);
-    const matched = CANONICAL_ROLES.find(r => r.role.toLowerCase() === normalized.toLowerCase());
-    if (matched) {
-      return { role: matched.role, permissions: matched.permissions, isValid: true };
+  // 1. Always determine authoritative role strictly from the server-side verified session first
+  let sessionRole = (req as any)._verifiedAdminSession?.role as string | undefined;
+  if (!sessionRole) {
+    const cred = extractAdminCredential(req);
+    if (cred.token) {
+      try {
+        const session = await sessionsRepo.getSession(cred.token);
+        if (session && session.role) {
+          sessionRole = session.role;
+        }
+      } catch (e: any) {
+        console.error('[Auth] Error fetching session role:', sanitizeMongoError(e).message);
+      }
     }
-    // Explicit role provided but unrecognized in CANONICAL_ROLES -> block access
+  }
+
+  const normalizedSessionRole = normalizeRoleName(sessionRole || 'Super Administrator');
+  const sessionMatched =
+    CANONICAL_ROLES.find(r => r.role.toLowerCase() === normalizedSessionRole.toLowerCase()) ||
+    CANONICAL_ROLES[0];
+
+  // 2. Allow X-Admin-Role / X-Role header ONLY for Super Administrator staff-view simulation
+  //    (a non-Super Administrator session can NEVER escalate privileges via request headers)
+  const headerRole = (req.headers['x-admin-role'] || req.headers['x-role']) as string | undefined;
+  if (
+    sessionMatched.role === 'Super Administrator' &&
+    headerRole &&
+    typeof headerRole === 'string' &&
+    headerRole.trim().length > 0
+  ) {
+    const normalizedHeader = normalizeRoleName(headerRole);
+    const matchedHeader = CANONICAL_ROLES.find(r => r.role.toLowerCase() === normalizedHeader.toLowerCase());
+    if (matchedHeader) {
+      return { role: matchedHeader.role, permissions: matchedHeader.permissions, isValid: true };
+    }
     return {
       role: headerRole.trim(),
       permissions: {
@@ -778,36 +774,9 @@ async function resolveAdminRole(req: express.Request): Promise<{ role: string; p
     };
   }
 
-  // 2. Hydrated or Persistent database session role
-  const hydratedRole = (req as any)._verifiedAdminSession?.role;
-  if (hydratedRole) {
-    const normalized = normalizeRoleName(hydratedRole);
-    const matched = CANONICAL_ROLES.find(r => r.role.toLowerCase() === normalized.toLowerCase());
-    if (matched) {
-      return { role: matched.role, permissions: matched.permissions, isValid: true };
-    }
-  }
-
-  const cred = extractAdminCredential(req);
-  if (cred.token) {
-    try {
-      const session = await sessionsRepo.getSession(cred.token);
-      if (session && session.role) {
-        const normalized = normalizeRoleName(session.role);
-        const matched = CANONICAL_ROLES.find(r => r.role.toLowerCase() === normalized.toLowerCase());
-        if (matched) {
-          return { role: matched.role, permissions: matched.permissions, isValid: true };
-        }
-      }
-    } catch (e) {
-      console.error('Error fetching session role from SQL:', e);
-    }
-  }
-
-  // 3. Fallback to Super Administrator for valid administrative access (e.g. Master Secret Key or superadmin session)
   return {
-    role: CANONICAL_ROLES[0].role,
-    permissions: CANONICAL_ROLES[0].permissions,
+    role: sessionMatched.role,
+    permissions: sessionMatched.permissions,
     isValid: true
   };
 }
@@ -2013,24 +1982,14 @@ app.post('/api/admin/migrations/restore-bromo-tour', requireAdminAuth, async (re
   try {
     // 1. Authoritative server-side superadmin check (never trust X-Admin-Role to escalate)
     const cred = extractAdminCredential(req);
-    const configuredKey = getAdminConfiguredSecret();
-    const isMasterSecret =
-      configuredKey.length > 0 &&
-      ((cred.token && safeSecretEquals(cred.token, configuredKey)) ||
-        (cred.secret && safeSecretEquals(cred.secret, configuredKey)));
-
     let authoritativeRole = '';
-    if (isMasterSecret) {
-      authoritativeRole = 'Super Administrator';
-    } else {
-      const hydratedRole = (req as any)._verifiedAdminSession?.role;
-      if (typeof hydratedRole === 'string' && hydratedRole.trim().length > 0) {
-        authoritativeRole = normalizeRoleName(hydratedRole);
-      } else if (cred.token) {
-        const session = await sessionsRepo.getSession(cred.token);
-        if (session?.role) {
-          authoritativeRole = normalizeRoleName(session.role);
-        }
+    const hydratedRole = (req as any)._verifiedAdminSession?.role;
+    if (typeof hydratedRole === 'string' && hydratedRole.trim().length > 0) {
+      authoritativeRole = normalizeRoleName(hydratedRole);
+    } else if (cred.token) {
+      const session = await sessionsRepo.getSession(cred.token);
+      if (session?.role) {
+        authoritativeRole = normalizeRoleName(session.role);
       }
     }
 
@@ -6319,76 +6278,52 @@ function safeSecretEquals(input: string, expected: string): boolean {
 }
 
 const handleAdminLogin = async (req: express.Request, res: express.Response) => {
-  const { email, password, secretKey } = req.body || {};
-  const configuredEmail = (process.env.ADMIN_EMAIL || '').trim().toLowerCase();
-  const storedAdminEmail = await credentialsRepo.getStoredAdminEmail().catch(() => null);
-  const expectedEmail = configuredEmail || storedAdminEmail || '';
-  const configuredSecret = (process.env.ADMIN_SECRET_KEY || '').trim();
-  const configuredEnvPassword = (process.env.ADMIN_PASSWORD || '').trim();
+  const { email, password } = req.body || {};
+  const cleanEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+  const cleanPassword = typeof password === 'string' ? password.trim() : '';
 
-  const inputPassword = String(password || '').trim();
-  const inputSecret = String(secretKey || '').trim();
-  const secretCandidate = inputSecret || inputPassword;
-  const cleanInputEmail = email ? String(email).trim().toLowerCase() : '';
-
-  // If email is explicitly provided and expected email (ADMIN_EMAIL or bootstrapped admin_account_email) exists, it must match
-  if (expectedEmail.length > 0 && cleanInputEmail && cleanInputEmail !== expectedEmail) {
-    return res.status(401).json({ error: 'Kredensial login tidak valid. Silakan coba lagi.' });
+  if (!cleanEmail || !cleanPassword) {
+    return res.status(401).json({ error: 'Email atau kata sandi tidak valid. Silakan coba lagi.' });
   }
 
-  // 1. Direct Secret Key validation (constant-time, supports both secretKey and password fields)
-  const isSecretValid = Boolean(
-    configuredSecret.length > 0 &&
-    secretCandidate.length > 0 &&
-    safeSecretEquals(secretCandidate, configuredSecret)
-  );
-
-  // 2. Preview/Development environment ADMIN_PASSWORD override (strictly non-production;
-  //    never modifies system_meta hash and never overrides production stored hash)
-  let isPreviewEnvPasswordValid = false;
-  if (getAppEnvironment() !== 'production' && configuredEnvPassword.length > 0 && inputPassword.length > 0) {
-    isPreviewEnvPasswordValid = safeSecretEquals(inputPassword, configuredEnvPassword);
+  let verifyResult: { valid: boolean; email: string | null; role: string };
+  try {
+    verifyResult = await credentialsRepo.verifyCredentials(cleanEmail, cleanPassword);
+  } catch (err: any) {
+    console.error('[Auth] Credential verification error:', sanitizeMongoError(err).message);
+    return res.status(503).json({
+      error: 'Layanan autentikasi sedang tidak tersedia. Silakan coba lagi sebentar.',
+    });
   }
 
-  // 3. Authoritative Password validation via credentialsRepo (checks MongoDB system_meta first, env fallback)
-  const isPasswordMatch = isPreviewEnvPasswordValid || (await credentialsRepo.verifyPassword(inputPassword));
-
-  // Email validation: if ADMIN_EMAIL or bootstrapped admin_account_email is set, match strictly against it
-  // (or password-only unlock when no email is typed). Otherwise require empty or admin-prefixed email.
-  const isEmailMatch = expectedEmail.length > 0
-    ? (cleanInputEmail === expectedEmail || !cleanInputEmail)
-    : Boolean(!cleanInputEmail || cleanInputEmail.includes('admin'));
-
-  const isCredentialValid = isSecretValid || (isPasswordMatch && isEmailMatch);
-
-  if (isCredentialValid) {
-    // Generate HMAC-signed session token bound to deterministic SESSION_SECRET (survives cold starts)
-    let sessionToken: string;
-    try {
-      sessionToken = signAdminSessionToken();
-    } catch (secretErr: any) {
-      console.error('[Auth Fatal]', secretErr?.message || secretErr);
-      return res.status(503).json({
-        error: 'Konfigurasi SESSION_SECRET server belum lengkap. Hubungi administrator sistem.',
-        code: 'SESSION_SECRET_MISSING'
-      });
-    }
-
-    // Never trust an arbitrary role string supplied in the unauthenticated login body
-    const assignedRole = 'Super Administrator';
-    try {
-      await saveAdminSession(sessionToken, assignedRole, cleanInputEmail || expectedEmail || 'admin');
-    } catch (sessionErr: any) {
-      console.error('[Auth] Failed persisting admin session to database:', sessionErr?.message || 'unknown');
-      return res.status(500).json({ error: 'Gagal menyimpan sesi admin ke database.' });
-    }
-
-    res.setHeader('Set-Cookie', buildAdminCookieHeader(sessionToken, req, 24 * 60 * 60));
-    console.log(`[Auth] Admin logged in successfully with role "${assignedRole}", session saved to persistent storage.`);
-    return res.json({ token: sessionToken, success: true, role: assignedRole });
+  if (!verifyResult.valid || !verifyResult.email) {
+    return res.status(401).json({ error: 'Email atau kata sandi tidak valid. Silakan coba lagi.' });
   }
 
-  return res.status(401).json({ error: 'Kredensial login tidak valid. Silakan coba lagi.' });
+  // Generate HMAC-signed session token bound to deterministic SESSION_SECRET (survives cold starts)
+  let sessionToken: string;
+  try {
+    sessionToken = signAdminSessionToken();
+  } catch (secretErr: any) {
+    console.error('[Auth Fatal]', sanitizeMongoError(secretErr).message);
+    return res.status(503).json({
+      error: 'Konfigurasi SESSION_SECRET server belum lengkap. Hubungi administrator sistem.',
+      code: 'SESSION_SECRET_MISSING',
+    });
+  }
+
+  // Role is always assigned strictly on the server
+  const assignedRole = 'Super Administrator';
+  try {
+    await saveAdminSession(sessionToken, assignedRole, verifyResult.email);
+  } catch (sessionErr: any) {
+    console.error('[Auth] Failed persisting admin session to database:', sanitizeMongoError(sessionErr).message);
+    return res.status(500).json({ error: 'Gagal menyimpan sesi admin ke database.' });
+  }
+
+  res.setHeader('Set-Cookie', buildAdminCookieHeader(sessionToken, req, 24 * 60 * 60));
+  console.log(`[Auth] Super Administrator session created.`);
+  return res.json({ token: sessionToken, success: true, role: assignedRole });
 };
 
 const handleAdminChangePassword = async (req: express.Request, res: express.Response) => {
@@ -6444,34 +6379,6 @@ app.post('/api/admin/login', loginLimiter, handleAdminLogin);
 app.post('/api/auth/logout', handleAdminLogout);
 app.post('/api/admin/logout', handleAdminLogout);
 app.post(['/api/auth/change-password', '/api/admin/change-password'], requireAdminAuth, handleAdminChangePassword);
-
-// One-time guarded Super Administrator bootstrap (Vercel Production + smartjourney_production ONLY)
-app.post('/api/admin/auth/bootstrap-superadmin', bootstrapLimiter, async (req, res) => {
-  try {
-    const headerToken = String(req.headers['x-bootstrap-token'] || '').trim();
-    const authHeader = req.headers.authorization;
-    const bearerToken =
-      authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-    const outcome = await executeBootstrapSuperAdmin({
-      providedToken: headerToken || bearerToken,
-    });
-    return res.status(outcome.httpStatus).json(outcome.body);
-  } catch (err) {
-    return res.status(500).json({
-      result: 'FAILED',
-      message: err instanceof Error ? err.message : 'Gagal menjalankan bootstrap Super Administrator.',
-    });
-  }
-});
-
-app.all('/api/admin/auth/bootstrap-superadmin', (_req, res) => {
-  res.setHeader('Allow', 'POST');
-  return res.status(405).json({
-    result: 'FAILED',
-    error: 'Method Not Allowed. Endpoint ini hanya menerima POST.',
-    message: 'Method Not Allowed. Endpoint ini hanya menerima POST.',
-  });
-});
 
 // -------------------------------------------------------------
 // First-Party Analytics Engine & Secure Endpoints
@@ -8151,7 +8058,16 @@ export async function ensureAppReady(): Promise<void> {
     // Ensure idempotent indexes across all 21 collections
     await ensureMongoIndexes();
 
-    // On Vercel Production, DO NOT run automatic seeders unless DB_AUTO_SEED=true
+    // Automatically provision or sync Super Administrator credentials from ADMIN_EMAIL/ADMIN_PASSWORD
+    // strictly inside the active environment's own database (isolated Production vs Preview).
+    try {
+      const adminSync = await credentialsRepo.syncAdminAccountFromEnv();
+      console.log(`[Startup] ✅ Super Administrator account sync: ${adminSync.action}${adminSync.reason ? ` (${adminSync.reason})` : ''}`);
+    } catch (syncErr: any) {
+      console.error('[Startup] Super Administrator sync warning:', sanitizeMongoError(syncErr).message);
+    }
+
+    // On Vercel Production, DO NOT run automatic sample data seeders unless DB_AUTO_SEED=true
     if (vercel && isProd && process.env.DB_AUTO_SEED !== 'true') {
       console.log('[Startup] Vercel Production mode: skipping automatic initial seeding (DB_AUTO_SEED is disabled).');
       await logPersistenceDiagnostics();

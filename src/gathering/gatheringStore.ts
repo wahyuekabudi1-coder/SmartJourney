@@ -31,14 +31,10 @@ function getAuthHeaders(): HeadersInit {
         localStorage.getItem('smartjourney_admin_token') ||
         localStorage.getItem('sj_admin_token') ||
         '';
-      const secret = localStorage.getItem('smart_journey_admin_secret') || '';
       const role = localStorage.getItem('smart_journey_admin_role') || localStorage.getItem('smartjourney_active_role') || '';
 
       if (token) {
         headers['Authorization'] = `Bearer ${token}`;
-      }
-      if (secret) {
-        headers['x-secret-key'] = secret;
       }
       if (role) {
         headers['x-admin-role'] = role;

@@ -175,12 +175,8 @@ export function getSessionSecret(): string {
   }
   // Never silently fabricate a random per-request secret in Vercel production
   if (isVercelRuntime() && isProductionRuntime()) {
-    const adminSecret = (process.env.ADMIN_SECRET_KEY || '').trim();
-    if (adminSecret.length >= 16) {
-      return adminSecret;
-    }
     return '';
   }
   // Deterministic non-production fallback derived from configured env or dev constant (never changes per request)
-  return (process.env.ADMIN_SECRET_KEY || process.env.ADMIN_PASSWORD || 'smartjourney-dev-session-secret-key').trim();
+  return (process.env.ADMIN_PASSWORD || 'smartjourney-dev-session-secret-key').trim();
 }

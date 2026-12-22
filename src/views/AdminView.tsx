@@ -1031,22 +1031,26 @@ export default function AdminView() {
 
   const handleAdminPasswordSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!rolePasswordInput.trim()) return;
+    const cleanEmail = roleEmailInput.trim();
+    const cleanPassword = rolePasswordInput.trim();
+    if (!cleanEmail || !cleanPassword) {
+      setPasswordError(true);
+      setPasswordErrorMessage('Masukkan email dan kata sandi admin.');
+      return;
+    }
     setIsLoggingIn(true);
     setPasswordError(false);
     setPasswordErrorMessage('');
 
     try {
-      const payload: Record<string, string> = {
-        password: rolePasswordInput.trim(),
-        secretKey: rolePasswordInput.trim()
+      const payload = {
+        email: cleanEmail,
+        password: cleanPassword
       };
-      if (roleEmailInput.trim()) {
-        payload.email = roleEmailInput.trim();
-      }
 
       const res = await fetch('/api/auth/login', {
         method: 'POST',
+        credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
       });
@@ -1078,7 +1082,7 @@ export default function AdminView() {
 
       const errData = await res.json().catch(() => null);
       setPasswordError(true);
-      setPasswordErrorMessage(errData?.error || 'Sandi atau kredensial admin tidak valid.');
+      setPasswordErrorMessage(errData?.error || 'Email atau kata sandi tidak valid. Silakan coba lagi.');
     } catch {
       setPasswordError(true);
       setPasswordErrorMessage('Gagal menghubungi server autentikasi.');
@@ -1089,18 +1093,20 @@ export default function AdminView() {
 
   const handleLogout = async () => {
     const token = getAdminToken();
-    if (token) {
-      try {
-        await fetch('/api/auth/logout', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'Authorization': `Bearer ${token}`
-          }
-        });
-      } catch (err) {
-        console.error('Logout error:', err);
+    try {
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+      };
+      if (token) {
+        headers['Authorization'] = `Bearer ${token}`;
       }
+      await fetch('/api/auth/logout', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers,
+      });
+    } catch (err) {
+      console.error('Logout error:', err);
     }
     clearAdminSession();
     setIsAdminUnlocked(false);
@@ -1229,7 +1235,9 @@ export default function AdminView() {
                 </label>
                 <input
                   type="email"
+                  required
                   autoComplete="email"
+                  autoFocus
                   value={roleEmailInput}
                   onChange={(e) => {
                     setRoleEmailInput(e.target.value);
@@ -1253,7 +1261,6 @@ export default function AdminView() {
                     type={showPassword ? 'text' : 'password'}
                     required
                     autoComplete="current-password"
-                    autoFocus
                     value={rolePasswordInput}
                     onChange={(e) => {
                       setRolePasswordInput(e.target.value);
@@ -1279,7 +1286,7 @@ export default function AdminView() {
 
                 {passwordError && (
                   <p className="text-xs font-medium text-rose-600 pt-1">
-                    {passwordErrorMessage || 'Email atau kata sandi admin tidak valid.'}
+                    {passwordErrorMessage || 'Email atau kata sandi tidak valid. Silakan coba lagi.'}
                   </p>
                 )}
               </div>

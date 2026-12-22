@@ -94,17 +94,17 @@ export function getAdminHeaders(): Record<string, string> {
  */
 export async function verifyAdminSession(): Promise<boolean> {
   const token = getAdminToken();
-  if (!token) {
-    clearAdminSession();
-    return false;
-  }
 
   try {
+    const headers: Record<string, string> = {};
+    if (token) {
+      headers['Authorization'] = `Bearer ${token}`;
+    }
+
     const res = await fetchWithBackoff('/api/auth/verify', {
       method: 'GET',
-      headers: {
-        'Authorization': `Bearer ${token}`
-      },
+      credentials: 'same-origin',
+      headers,
       timeoutMs: 8000,
       maxRetries: 2,
       baseDelayMs: 1200,
