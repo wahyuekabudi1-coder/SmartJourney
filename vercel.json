@@ -8,7 +8,7 @@
     "api/index.js": {
       "maxDuration": 30,
       "memory": 1024,
-      "includeFiles": "{api/_server.cjs,dist/index.html,public/logo.png,public/smart_journey_booking_flow_guide.pdf,node_modules/pdfkit/package.json,node_modules/pdfkit/js/standard-fonts/**,node_modules/pdfkit/js/data/**}"
+      "includeFiles": "{api/_server.cjs,dist/index.html,public/logo.png,public/fonts/NotoSansSC-Regular.otf,public/fonts/NotoSansSC-Bold.otf,public/smart_journey_booking_flow_guide.pdf,node_modules/pdfkit/package.json,node_modules/pdfkit/js/standard-fonts/**,node_modules/pdfkit/js/data/**}"
     }
   },
   "redirects": [
