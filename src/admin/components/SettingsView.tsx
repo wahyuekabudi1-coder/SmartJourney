@@ -325,6 +325,9 @@ export default function SettingsView({
   const [isCreatingBackup, setIsCreatingBackup] = useState(false);
   const [cleanConfirmInput, setCleanConfirmInput] = useState('');
   const [isExecutingClean, setIsExecutingClean] = useState(false);
+  const [showNoBackupPanel, setShowNoBackupPanel] = useState(false);
+  const [noBackupConfirmInput, setNoBackupConfirmInput] = useState('');
+  const [isExecutingNoBackup, setIsExecutingNoBackup] = useState(false);
   const [cleanResult, setCleanResult] = useState<any | null>(null);
   const [cleanError, setCleanError] = useState<string | null>(null);
 
@@ -333,6 +336,8 @@ export default function SettingsView({
     setIsAuditingCatalog(true);
     setCleanError(null);
     setCleanResult(null);
+    setShowNoBackupPanel(false);
+    setNoBackupConfirmInput('');
     try {
       const res = await fetch('/api/admin/migrations/clean-tour-catalog/audit', {
         method: 'GET',
@@ -419,11 +424,53 @@ export default function SettingsView({
       setCleanResult(data);
       setCleanConfirmInput('');
       setCleanBackupReceipt(null);
+      setShowNoBackupPanel(false);
       triggerToast('Katalog tour berhasil dikosongkan. Seluruh booking, invoice, & pembayaran tetap utuh.');
     } catch (err: any) {
       setCleanError(err?.message || 'Gagal menjalankan pembersihan katalog tour.');
     } finally {
       setIsExecutingClean(false);
+    }
+  };
+
+  const handleExecuteCleanCatalogNoBackup = async () => {
+    if (!isSuperAdmin || !cleanAudit) return;
+    if (cleanAudit.databaseName !== 'smartjourney_production' || !cleanAudit.isProductionTarget) {
+      setCleanError(
+        `Opsi Hapus Tanpa Backup hanya diizinkan pada database smartjourney_production (aktif: ${cleanAudit.databaseName}).`
+      );
+      return;
+    }
+    if (noBackupConfirmInput.trim() !== 'DELETE-TOUR-CATALOG-NO-BACKUP') {
+      setCleanError('Ketik tepat "DELETE-TOUR-CATALOG-NO-BACKUP" untuk mengonfirmasi penghapusan tanpa backup.');
+      return;
+    }
+    setIsExecutingNoBackup(true);
+    setCleanError(null);
+    try {
+      const res = await fetch('/api/admin/migrations/clean-tour-catalog/execute-no-backup', {
+        method: 'POST',
+        headers: getAdminHeaders(),
+        body: JSON.stringify({
+          confirmationPhrase: noBackupConfirmInput.trim(),
+          auditToken: cleanAudit.auditToken,
+          expectedTotalTargetedDocuments: cleanAudit.totalDocumentsTargetedForDeletion,
+        }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.ok) {
+        throw new Error(data?.error || data?.message || 'Gagal menghapus katalog tour tanpa backup.');
+      }
+      setCleanResult(data);
+      setNoBackupConfirmInput('');
+      setShowNoBackupPanel(false);
+      setCleanBackupReceipt(null);
+      setCleanAudit(null);
+      triggerToast('Katalog tour pada smartjourney_production berhasil dihapus tanpa backup. Data transaksi & layanan non-tour tetap utuh.');
+    } catch (err: any) {
+      setCleanError(err?.message || 'Gagal menghapus katalog tour tanpa backup.');
+    } finally {
+      setIsExecutingNoBackup(false);
     }
   };
 
@@ -831,7 +878,7 @@ export default function SettingsView({
                 </div>
               )}
 
-              {/* Super Administrator Backup-First Clean Tour Catalog Control */}
+              {/* Super Administrator Clean Tour Catalog Control (Backup-First & Production No-Backup) */}
               {isSuperAdmin && (
                 <div className={`${theme.card} border border-rose-500/30 rounded-2xl p-6 space-y-4`}>
                   <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
@@ -841,12 +888,13 @@ export default function SettingsView({
                         <span>Catalog Maintenance • Super Administrator Only</span>
                       </span>
                       <h4 className={`text-sm font-black ${isDark ? 'text-white' : 'text-slate-900'}`}>
-                        Clean Tour Catalog (Backup-First)
+                        Clean Tour Catalog (Backup-First / Hapus Tanpa Backup)
                       </h4>
                       <p className={`text-xs ${theme.textSecondary} max-w-2xl`}>
-                        Mengaudit, mengunduh backup JSON terverifikasi SHA-256, lalu mengosongkan seluruh katalog tour lama
-                        (<span className="font-mono">tours</span>, <span className="font-mono">share_tours</span>, <span className="font-mono">batches</span>, dan konfigurasi tour yatim) pada database aktif.
-                        <strong> Tidak menyentuh</strong> booking, invoice, pembayaran ArtoPay, akun admin, media, maupun layanan non-tour.
+                        Mengaudit dan mengosongkan seluruh katalog tour lama
+                        (<span className="font-mono">tours</span>, <span className="font-mono">share_tours</span>, <span className="font-mono">batches</span>, dan konfigurasi katalog tour yang aman dihapus).
+                        Tersedia jalur <strong>Backup-First</strong> (unduh JSON SHA-256) maupun opsi khusus <strong>Hapus Tanpa Backup</strong> khusus <span className="font-mono font-bold">smartjourney_production</span>.
+                        <strong> Tidak menyentuh</strong> booking, snapshot tour pada booking lama, invoice, pembayaran ArtoPay, akun admin, file media, Airport Transfer, Taxi, Rental, maupun Event Gathering.
                       </p>
                     </div>
 
@@ -854,7 +902,7 @@ export default function SettingsView({
                       <button
                         type="button"
                         onClick={handleAuditTourCatalog}
-                        disabled={isAuditingCatalog || isExecutingClean}
+                        disabled={isAuditingCatalog || isExecutingClean || isExecutingNoBackup}
                         className={`text-xs font-bold px-3.5 py-2 rounded-xl border cursor-pointer disabled:opacity-50 ${
                           isDark
                             ? 'border-neutral-700 text-neutral-200 hover:bg-neutral-800'
@@ -866,10 +914,32 @@ export default function SettingsView({
                       <button
                         type="button"
                         onClick={handleDownloadCatalogBackup}
-                        disabled={isCreatingBackup || isExecutingClean}
+                        disabled={isCreatingBackup || isExecutingClean || isExecutingNoBackup}
                         className="bg-amber-500 hover:bg-amber-400 text-neutral-950 font-black text-xs px-4 py-2 rounded-xl cursor-pointer disabled:opacity-50"
                       >
                         {isCreatingBackup ? 'Membuat Backup...' : '2. Unduh Backup JSON'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCleanError(null);
+                          if (!cleanAudit) {
+                            setCleanError('Jalankan "1. Audit Katalog" terlebih dahulu sebelum membuka opsi Hapus Tanpa Backup.');
+                            return;
+                          }
+                          if (cleanAudit.databaseName !== 'smartjourney_production' || !cleanAudit.isProductionTarget) {
+                            setCleanError(
+                              `Opsi Hapus Tanpa Backup hanya diizinkan pada target smartjourney_production (saat ini: ${cleanAudit.databaseName}).`
+                            );
+                            return;
+                          }
+                          setShowNoBackupPanel((prev) => !prev);
+                          setNoBackupConfirmInput('');
+                        }}
+                        disabled={isAuditingCatalog || isCreatingBackup || isExecutingClean || isExecutingNoBackup}
+                        className="bg-rose-600 hover:bg-rose-500 text-white font-black text-xs px-4 py-2 rounded-xl cursor-pointer disabled:opacity-50 border border-rose-400/30"
+                      >
+                        Hapus Tanpa Backup
                       </button>
                     </div>
                   </div>
@@ -881,16 +951,161 @@ export default function SettingsView({
                   )}
 
                   {cleanAudit && (
-                    <div className={`p-4 rounded-xl border text-xs space-y-2 ${isDark ? 'border-neutral-800 bg-neutral-950/60' : 'border-slate-200 bg-slate-50'}`}>
-                      <div className="flex flex-wrap justify-between gap-2 font-mono">
-                        <span>Database Aktif: <strong className="text-amber-500">{cleanAudit.databaseName}</strong> ({cleanAudit.environment})</span>
-                        <span>Total Target Hapus: <strong>{cleanAudit.totalDocumentsTargetedForDeletion}</strong> dokumen</span>
+                    <div className={`p-4 rounded-xl border text-xs space-y-3 ${isDark ? 'border-neutral-800 bg-neutral-950/60' : 'border-slate-200 bg-slate-50'}`}>
+                      <div className="flex flex-wrap items-center justify-between gap-2 font-mono">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span>
+                            Target Database:{' '}
+                            <strong className={cleanAudit.isProductionTarget ? 'text-amber-500' : 'text-rose-400'}>
+                              {cleanAudit.databaseName}
+                            </strong>{' '}
+                            ({cleanAudit.environment})
+                          </span>
+                          <span
+                            className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
+                              cleanAudit.isProductionTarget
+                                ? 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/30'
+                                : 'bg-rose-500/15 text-rose-400 border border-rose-500/30'
+                            }`}
+                          >
+                            {cleanAudit.isProductionTarget
+                              ? 'Production Verified'
+                              : 'Bukan Production (No-Backup Dikunci)'}
+                          </span>
+                        </div>
+                        <span>
+                          Total Akan Dihapus: <strong className="text-rose-400">{cleanAudit.totalDocumentsTargetedForDeletion}</strong> dokumen
+                        </span>
                       </div>
+
                       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono text-[11px]">
-                        <div>Private/Main Tours: <strong>{cleanAudit.primaryCatalog?.tours?.total ?? 0}</strong></div>
-                        <div>Open Trip/ShareTour: <strong>{cleanAudit.primaryCatalog?.share_tours?.total ?? 0}</strong></div>
-                        <div>Batches: <strong>{cleanAudit.primaryCatalog?.batches?.total ?? 0}</strong></div>
-                        <div>Protected Bookings: <strong className="text-emerald-500">{cleanAudit.protectedCollections?.find((c: any) => c.collection === 'bookings')?.countBefore ?? 0}</strong></div>
+                        <div className={`p-2 rounded-lg border ${isDark ? 'border-neutral-800 bg-neutral-900/60' : 'border-slate-200 bg-white'}`}>
+                          <span className="block text-[10px] opacity-70">tours</span>
+                          <strong className="text-sm">{cleanAudit.primaryCatalog?.tours?.total ?? 0}</strong>
+                        </div>
+                        <div className={`p-2 rounded-lg border ${isDark ? 'border-neutral-800 bg-neutral-900/60' : 'border-slate-200 bg-white'}`}>
+                          <span className="block text-[10px] opacity-70">share_tours</span>
+                          <strong className="text-sm">{cleanAudit.primaryCatalog?.share_tours?.total ?? 0}</strong>
+                        </div>
+                        <div className={`p-2 rounded-lg border ${isDark ? 'border-neutral-800 bg-neutral-900/60' : 'border-slate-200 bg-white'}`}>
+                          <span className="block text-[10px] opacity-70">batches</span>
+                          <strong className="text-sm">{cleanAudit.primaryCatalog?.batches?.total ?? 0}</strong>
+                        </div>
+                        <div className={`p-2 rounded-lg border ${isDark ? 'border-neutral-800 bg-neutral-900/60' : 'border-slate-200 bg-white'}`}>
+                          <span className="block text-[10px] opacity-70">Konfigurasi Tour Aman</span>
+                          <strong className="text-sm">
+                            {(cleanAudit.relatedCatalogConfigs || []).reduce(
+                              (sum: number, c: any) => sum + Number(c?.targetedForDeletion || 0),
+                              0
+                            )}
+                          </strong>
+                        </div>
+                      </div>
+
+                      {Array.isArray(cleanAudit.relatedCatalogConfigs) && cleanAudit.relatedCatalogConfigs.length > 0 && (
+                        <div className="space-y-1">
+                          <p className="text-[10px] font-mono uppercase tracking-wider opacity-70 font-bold">
+                            Rincian Konfigurasi Katalog Tour (Aman Dihapus vs Dipertahankan)
+                          </p>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-1.5 font-mono text-[11px]">
+                            {cleanAudit.relatedCatalogConfigs.map((cfg: any) => (
+                              <div
+                                key={cfg.collection}
+                                className={`px-2.5 py-1.5 rounded-lg border flex items-center justify-between gap-2 ${
+                                  isDark ? 'border-neutral-800 bg-neutral-900/40' : 'border-slate-200 bg-white'
+                                }`}
+                              >
+                                <span className="truncate">{cfg.collection}</span>
+                                <span className="shrink-0">
+                                  <strong className="text-rose-400">{cfg.targetedForDeletion}</strong> hapus /{' '}
+                                  <strong className="text-emerald-400">{cfg.preservedCount}</strong> aman
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      <div className="pt-1 border-t border-neutral-800/60 flex flex-wrap gap-x-4 gap-y-1 font-mono text-[11px]">
+                        <span className="text-emerald-400 font-bold">Dilindungi (Tidak Disentuh):</span>
+                        <span>bookings: <strong>{cleanAudit.protectedCollections?.find((c: any) => c.collection === 'bookings')?.countBefore ?? 0}</strong></span>
+                        <span>invoices: <strong>{cleanAudit.protectedCollections?.find((c: any) => c.collection === 'invoices')?.countBefore ?? 0}</strong></span>
+                        <span>payments: <strong>{cleanAudit.protectedCollections?.find((c: any) => c.collection === 'payments')?.countBefore ?? 0}</strong></span>
+                        <span>transport_data: <strong>{cleanAudit.protectedCollections?.find((c: any) => c.collection === 'transport_data')?.countBefore ?? 0}</strong></span>
+                        <span>event_gathering: <strong>{cleanAudit.protectedCollections?.find((c: any) => c.collection === 'event_gathering_packages')?.countBefore ?? 0}</strong></span>
+                      </div>
+                    </div>
+                  )}
+
+                  {showNoBackupPanel && cleanAudit && cleanAudit.isProductionTarget && (
+                    <div className="p-4 rounded-xl border-2 border-rose-500/60 bg-rose-950/30 space-y-3 text-xs">
+                      <div className="space-y-1.5">
+                        <div className="flex items-center gap-2 text-rose-400 font-black uppercase tracking-wider font-mono text-[11px]">
+                          <ShieldAlert className="h-4 w-4 shrink-0" />
+                          <span>PERINGATAN KERAS — HAPUS KATALOG TANPA BACKUP ({cleanAudit.databaseName})</span>
+                        </div>
+                        <p className={`font-semibold ${isDark ? 'text-rose-200' : 'text-rose-900'}`}>
+                          Data katalog tour yang dihapus melalui jalur ini <strong>TIDAK DAPAT DIPULIHKAN</strong> melalui fitur ini.
+                          Sistem tidak akan membuat atau mengunduh file backup JSON.
+                        </p>
+                        <p className={isDark ? 'text-neutral-300' : 'text-slate-700'}>
+                          Server akan menjalankan <strong>pemeriksaan ulang target database (<span className="font-mono">smartjourney_production</span>) dan jumlah dokumen</strong> tepat sebelum eksekusi.
+                          Dokumen yang akan dihapus: <span className="font-mono font-bold">tours ({cleanAudit.primaryCatalog?.tours?.total ?? 0})</span>,{' '}
+                          <span className="font-mono font-bold">share_tours ({cleanAudit.primaryCatalog?.share_tours?.total ?? 0})</span>,{' '}
+                          <span className="font-mono font-bold">batches ({cleanAudit.primaryCatalog?.batches?.total ?? 0})</span>, dan{' '}
+                          <span className="font-mono font-bold">
+                            konfigurasi tour aman (
+                            {(cleanAudit.relatedCatalogConfigs || []).reduce(
+                              (sum: number, c: any) => sum + Number(c?.targetedForDeletion || 0),
+                              0
+                            )}
+                            )
+                          </span>{' '}
+                          — total <strong className="text-rose-400">{cleanAudit.totalDocumentsTargetedForDeletion} dokumen</strong>.
+                        </p>
+                        <p className="text-[11px] text-emerald-400 font-medium">
+                          Tetap 100% aman &amp; tidak tersentuh: bookings (beserta snapshot tour lama), invoices, payments, riwayat ArtoPay, customer records, akun admin, file media, Airport Transfer, Taxi, Rental, dan Event Gathering.
+                        </p>
+                      </div>
+
+                      <div className="flex flex-col sm:flex-row gap-2 pt-1">
+                        <input
+                          type="text"
+                          value={noBackupConfirmInput}
+                          onChange={(e) => setNoBackupConfirmInput(e.target.value)}
+                          placeholder="Ketik DELETE-TOUR-CATALOG-NO-BACKUP untuk konfirmasi"
+                          className={`flex-1 px-3 py-2 rounded-lg border text-xs font-mono ${
+                            isDark
+                              ? 'bg-neutral-900 border-rose-500/50 text-white'
+                              : 'bg-white border-rose-400 text-slate-900'
+                          }`}
+                        />
+                        <button
+                          type="button"
+                          onClick={handleExecuteCleanCatalogNoBackup}
+                          disabled={
+                            isExecutingNoBackup ||
+                            noBackupConfirmInput.trim() !== 'DELETE-TOUR-CATALOG-NO-BACKUP'
+                          }
+                          className="bg-rose-600 hover:bg-rose-500 text-white font-black text-xs px-4 py-2 rounded-lg cursor-pointer disabled:opacity-40"
+                        >
+                          {isExecutingNoBackup ? 'Memeriksa & Menghapus...' : 'Konfirmasi Hapus Tanpa Backup'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowNoBackupPanel(false);
+                            setNoBackupConfirmInput('');
+                          }}
+                          disabled={isExecutingNoBackup}
+                          className={`text-xs font-bold px-3.5 py-2 rounded-lg border cursor-pointer disabled:opacity-50 ${
+                            isDark
+                              ? 'border-neutral-700 text-neutral-300 hover:bg-neutral-800'
+                              : 'border-slate-300 text-slate-700 hover:bg-slate-100'
+                          }`}
+                        >
+                          Batal
+                        </button>
                       </div>
                     </div>
                   )}
@@ -930,13 +1145,65 @@ export default function SettingsView({
                   )}
 
                   {cleanResult && (
-                    <div className="p-4 rounded-xl border border-emerald-500/40 bg-emerald-500/10 text-xs space-y-2">
-                      <p className="font-bold text-emerald-400">{cleanResult.message}</p>
-                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono text-[11px]">
-                        <div>Tours tersisa: <strong>{cleanResult.after?.tours ?? 0}</strong></div>
-                        <div>Share Tours tersisa: <strong>{cleanResult.after?.share_tours ?? 0}</strong></div>
-                        <div>Batches tersisa: <strong>{cleanResult.after?.batches ?? 0}</strong></div>
-                        <div>Data dilindungi utuh: <strong>{cleanResult.protectedIntegrity?.allIntact ? '100% UTUH' : 'CEK'}</strong></div>
+                    <div className="p-4 rounded-xl border border-emerald-500/40 bg-emerald-500/10 text-xs space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <p className="font-bold text-emerald-400">{cleanResult.message}</p>
+                        <span className="font-mono text-[10px] uppercase font-bold px-2 py-0.5 rounded bg-neutral-900/70 border border-emerald-500/30 text-emerald-300">
+                          {cleanResult.skippedBackup ? 'MODE: TANPA BACKUP' : 'MODE: BACKUP-FIRST'} • {cleanResult.databaseName}
+                        </span>
+                      </div>
+
+                      <div className={`overflow-x-auto rounded-lg border ${isDark ? 'border-neutral-800 bg-neutral-950/70' : 'border-slate-200 bg-white'}`}>
+                        <table className="w-full text-left font-mono text-[11px]">
+                          <thead className={isDark ? 'bg-neutral-900/80 text-neutral-400' : 'bg-slate-100 text-slate-600'}>
+                            <tr>
+                              <th className="px-3 py-2">Collection</th>
+                              <th className="px-3 py-2 text-right">Sebelum</th>
+                              <th className="px-3 py-2 text-right">Dihapus</th>
+                              <th className="px-3 py-2 text-right">Sesudah</th>
+                            </tr>
+                          </thead>
+                          <tbody className={`divide-y ${isDark ? 'divide-neutral-800/80' : 'divide-slate-200'}`}>
+                            <tr>
+                              <td className="px-3 py-1.5 font-bold">tours</td>
+                              <td className="px-3 py-1.5 text-right">{cleanResult.before?.tours ?? 0}</td>
+                              <td className="px-3 py-1.5 text-right text-rose-400">{cleanResult.deleted?.tours ?? 0}</td>
+                              <td className="px-3 py-1.5 text-right text-emerald-400 font-bold">{cleanResult.after?.tours ?? 0}</td>
+                            </tr>
+                            <tr>
+                              <td className="px-3 py-1.5 font-bold">share_tours</td>
+                              <td className="px-3 py-1.5 text-right">{cleanResult.before?.share_tours ?? 0}</td>
+                              <td className="px-3 py-1.5 text-right text-rose-400">{cleanResult.deleted?.share_tours ?? 0}</td>
+                              <td className="px-3 py-1.5 text-right text-emerald-400 font-bold">{cleanResult.after?.share_tours ?? 0}</td>
+                            </tr>
+                            <tr>
+                              <td className="px-3 py-1.5 font-bold">batches</td>
+                              <td className="px-3 py-1.5 text-right">{cleanResult.before?.batches ?? 0}</td>
+                              <td className="px-3 py-1.5 text-right text-rose-400">{cleanResult.deleted?.batches ?? 0}</td>
+                              <td className="px-3 py-1.5 text-right text-emerald-400 font-bold">{cleanResult.after?.batches ?? 0}</td>
+                            </tr>
+                            {Object.keys(cleanResult.before?.relatedConfigsTargeted || {}).map((col) => (
+                              <tr key={col}>
+                                <td className="px-3 py-1.5 opacity-80">{col} (target aman)</td>
+                                <td className="px-3 py-1.5 text-right">{cleanResult.before?.relatedConfigsTargeted?.[col] ?? 0}</td>
+                                <td className="px-3 py-1.5 text-right text-rose-400">{cleanResult.deleted?.relatedConfigs?.[col] ?? 0}</td>
+                                <td className="px-3 py-1.5 text-right text-emerald-400">{cleanResult.after?.relatedConfigsRemaining?.[col] ?? 0}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]">
+                        <span>
+                          Total Dihapus: <strong className="text-rose-400">{cleanResult.deleted?.totalDeletedDocuments ?? 0}</strong> dokumen
+                        </span>
+                        <span>
+                          Data Dilindungi (bookings/invoices/payments/non-tour):{' '}
+                          <strong className="text-emerald-400">
+                            {cleanResult.protectedIntegrity?.allIntact ? '100% UTUH' : 'PERLU CEK'}
+                          </strong>
+                        </span>
                       </div>
                     </div>
                   )}

@@ -1,5 +1,5 @@
 import './server/env';
-import { getAppEnvironment, getMongoEnv, getSessionSecret, isProductionRuntime, isVercelRuntime } from './server/env';
+import { getAppEnvironment, getExpectedMongoDbName, getMongoEnv, getSessionSecret, isProductionRuntime, isVercelRuntime } from './server/env';
 import express from 'express';
 import path from 'path';
 import fs from 'fs';
@@ -76,9 +76,12 @@ import {
 import { executeRestoreBromoTour } from './server/db/migrations/restoreBromoTour';
 import {
   CLEAN_CONFIRMATION_PHRASE,
+  CLEAN_NO_BACKUP_CONFIRMATION_PHRASE,
+  PRODUCTION_TARGET_DB,
   auditTourCatalog,
   createTourCatalogBackup,
   executeCleanTourCatalog,
+  executeCleanTourCatalogNoBackup,
 } from './server/db/migrations/cleanTourCatalog';
 
 // Ensure any Google AI Studio container settings are loaded
@@ -2314,6 +2317,69 @@ app.post('/api/admin/migrations/clean-tour-catalog/execute', requireAdminAuth, a
     return res.status(500).json({
       ok: false,
       error: err?.message || 'Gagal menjalankan pembersihan katalog tour.',
+    });
+  }
+});
+
+app.post('/api/admin/migrations/clean-tour-catalog/execute-no-backup', requireAdminAuth, async (req, res) => {
+  try {
+    const authCheck = await verifyStrictSuperAdmin(req);
+    if (!authCheck.ok) {
+      return res.status(403).json({ ok: false, error: authCheck.error });
+    }
+
+    const activeEnv = getAppEnvironment();
+    const expectedDb = getExpectedMongoDbName(activeEnv);
+    if (activeEnv !== 'production' || expectedDb !== PRODUCTION_TARGET_DB) {
+      return res.status(403).json({
+        ok: false,
+        error: `Hapus Katalog Tanpa Backup hanya diizinkan pada target "${PRODUCTION_TARGET_DB}" (production). Database aktif saat ini: "${expectedDb}" (${activeEnv}).`,
+      });
+    }
+
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, any>;
+    const confirmationPhrase = String(body.confirmationPhrase || '').trim();
+    const auditToken = String(body.auditToken || '').trim();
+    const rawExpectedTotal = body.expectedTotalTargetedDocuments;
+    const expectedTotalTargetedDocuments =
+      typeof rawExpectedTotal === 'number' && Number.isInteger(rawExpectedTotal) && rawExpectedTotal >= 0
+        ? rawExpectedTotal
+        : undefined;
+
+    if (!auditToken) {
+      return res.status(400).json({
+        ok: false,
+        error: 'Audit database wajib dijalankan terlebih dahulu sebelum menghapus katalog tanpa backup.',
+      });
+    }
+    if (confirmationPhrase !== CLEAN_NO_BACKUP_CONFIRMATION_PHRASE) {
+      return res.status(400).json({
+        ok: false,
+        error: `Frasa konfirmasi wajib "${CLEAN_NO_BACKUP_CONFIRMATION_PHRASE}".`,
+      });
+    }
+
+    const result = await executeCleanTourCatalogNoBackup({
+      targetEnvironment: 'production',
+      confirmationPhrase,
+      auditToken,
+      expectedTotalTargetedDocuments,
+    });
+    res.setHeader('Cache-Control', 'no-store');
+    return res.json(result);
+  } catch (err: any) {
+    const message = err?.message || 'Gagal menjalankan penghapusan katalog tour tanpa backup.';
+    const statusCode =
+      message.includes('[Production Lock]')
+        ? 403
+        : message.includes('Konfirmasi wajib') ||
+          message.includes('Verifikasi audit') ||
+          message.includes('Pemeriksaan ulang')
+        ? 400
+        : 500;
+    return res.status(statusCode).json({
+      ok: false,
+      error: message,
     });
   }
 });

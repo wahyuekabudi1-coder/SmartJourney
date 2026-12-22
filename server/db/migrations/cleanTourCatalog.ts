@@ -76,6 +76,8 @@ const TOUR_PRODUCT_TYPES = new Set(['private_tour', 'share_tour']);
 const NON_TOUR_SCHEDULE_KEYWORDS = ['airport', 'taxi', 'rental', 'car_rental', 'gathering', 'event'];
 
 export const CLEAN_CONFIRMATION_PHRASE = 'CLEAN-TOUR-CATALOG';
+export const CLEAN_NO_BACKUP_CONFIRMATION_PHRASE = 'DELETE-TOUR-CATALOG-NO-BACKUP';
+export const PRODUCTION_TARGET_DB = MONGODB_DATABASE_NAMES.production;
 
 // ==============================================================================
 // TYPES
@@ -116,6 +118,7 @@ export interface TourCatalogAuditReport {
   auditedAt: string;
   environment: AppEnvironment;
   databaseName: string;
+  isProductionTarget: boolean;
   collectionsInspected: string[];
   primaryCatalog: {
     tours: TourCatalogBreakdown;
@@ -127,6 +130,8 @@ export interface TourCatalogAuditReport {
   relatedCatalogConfigs: RelatedCleanupPlan[];
   protectedCollections: ProtectedCollectionIntegrity[];
   totalDocumentsTargetedForDeletion: number;
+  auditToken: string;
+  auditTokenExpiresAt: string;
 }
 
 export interface TourCatalogBackupPayload {
@@ -172,13 +177,29 @@ export interface VerifiedBackupResult {
   payload: TourCatalogBackupPayload;
 }
 
+export interface PreExecutionRecheckSummary {
+  verifiedAt: string;
+  environment: AppEnvironment;
+  databaseName: string;
+  isProductionTarget: boolean;
+  tours: number;
+  share_tours: number;
+  batches: number;
+  relatedConfigsTargeted: number;
+  totalTargetedDocuments: number;
+  matchesAuditSnapshot: boolean;
+}
+
 export interface CleanTourCatalogResult {
   ok: boolean;
   dryRun: boolean;
+  mode: 'backup_first' | 'no_backup';
+  skippedBackup: boolean;
   executedAt: string;
   environment: AppEnvironment;
   databaseName: string;
   collectionsInspected: string[];
+  preExecutionRecheck?: PreExecutionRecheckSummary;
   before: {
     tours: number;
     share_tours: number;
@@ -208,7 +229,7 @@ export interface CleanTourCatalogResult {
     byteSize: number;
     verifiedReadBack: boolean;
     totalBackedUpDocuments: number;
-  };
+  } | null;
   protectedIntegrity: {
     allIntact: boolean;
     collections: ProtectedCollectionIntegrity[];
@@ -363,6 +384,114 @@ export function verifySignedBackupToken(params: {
     return { valid: true };
   } catch {
     return { valid: false, reason: 'Format token backup rusak atau tidak terbaca.' };
+  }
+}
+
+export interface SignedAuditTokenPayload {
+  databaseName: string;
+  environment: AppEnvironment;
+  tours: number;
+  share_tours: number;
+  batches: number;
+  relatedConfigsTargeted: number;
+  totalTargetedDocuments: number;
+  expiresAt: string;
+}
+
+export function createSignedAuditToken(params: {
+  databaseName: string;
+  environment: AppEnvironment;
+  tours: number;
+  share_tours: number;
+  batches: number;
+  relatedConfigsTargeted: number;
+  totalTargetedDocuments: number;
+  ttlMs?: number;
+}): { token: string; expiresAt: string } {
+  const expiresAt = new Date(Date.now() + (params.ttlMs ?? 15 * 60 * 1000)).toISOString();
+  const payload = [
+    'audit',
+    params.databaseName,
+    params.environment,
+    params.tours,
+    params.share_tours,
+    params.batches,
+    params.relatedConfigsTargeted,
+    params.totalTargetedDocuments,
+    expiresAt,
+  ].join('|');
+  const sig = crypto.createHmac('sha256', resolveSigningSecret()).update(payload).digest('hex');
+  const encoded = Buffer.from(
+    JSON.stringify({
+      databaseName: params.databaseName,
+      environment: params.environment,
+      tours: params.tours,
+      share_tours: params.share_tours,
+      batches: params.batches,
+      relatedConfigsTargeted: params.relatedConfigsTargeted,
+      totalTargetedDocuments: params.totalTargetedDocuments,
+      expiresAt,
+      sig,
+    }),
+    'utf8'
+  ).toString('base64url');
+  return { token: encoded, expiresAt };
+}
+
+export function verifySignedAuditToken(params: {
+  token: string;
+  expectedDatabaseName: string;
+}): { valid: boolean; reason?: string; snapshot?: SignedAuditTokenPayload } {
+  try {
+    const raw = Buffer.from(String(params.token || ''), 'base64url').toString('utf8');
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') {
+      return { valid: false, reason: 'Token audit tidak valid.' };
+    }
+    if (parsed.databaseName !== params.expectedDatabaseName) {
+      return { valid: false, reason: 'Token audit tidak cocok dengan target database aktif.' };
+    }
+    if (!parsed.expiresAt || Date.parse(parsed.expiresAt) < Date.now()) {
+      return {
+        valid: false,
+        reason: 'Hasil audit sudah kedaluwarsa (>15 menit). Jalankan Audit Katalog ulang terlebih dahulu.',
+      };
+    }
+    const payload = [
+      'audit',
+      parsed.databaseName,
+      parsed.environment,
+      parsed.tours,
+      parsed.share_tours,
+      parsed.batches,
+      parsed.relatedConfigsTargeted,
+      parsed.totalTargetedDocuments,
+      parsed.expiresAt,
+    ].join('|');
+    const expectedSig = crypto
+      .createHmac('sha256', resolveSigningSecret())
+      .update(payload)
+      .digest('hex');
+    const a = Buffer.from(String(parsed.sig || ''), 'utf8');
+    const b = Buffer.from(expectedSig, 'utf8');
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      return { valid: false, reason: 'Tanda tangan verifikasi audit tidak valid.' };
+    }
+    return {
+      valid: true,
+      snapshot: {
+        databaseName: String(parsed.databaseName),
+        environment: parsed.environment as AppEnvironment,
+        tours: Number(parsed.tours || 0),
+        share_tours: Number(parsed.share_tours || 0),
+        batches: Number(parsed.batches || 0),
+        relatedConfigsTargeted: Number(parsed.relatedConfigsTargeted || 0),
+        totalTargetedDocuments: Number(parsed.totalTargetedDocuments || 0),
+        expiresAt: String(parsed.expiresAt),
+      },
+    };
+  } catch {
+    return { valid: false, reason: 'Format token audit rusak atau tidak terbaca.' };
   }
 }
 
@@ -699,10 +828,22 @@ export async function auditTourCatalog(
     0
   );
 
+  const totalDocumentsTargetedForDeletion = totalPrimaryDocuments + totalRelatedTargeted;
+  const { token: auditToken, expiresAt: auditTokenExpiresAt } = createSignedAuditToken({
+    databaseName: dbName,
+    environment,
+    tours: targets.tours.length,
+    share_tours: targets.share_tours.length,
+    batches: targets.batches.length,
+    relatedConfigsTargeted: totalRelatedTargeted,
+    totalTargetedDocuments: totalDocumentsTargetedForDeletion,
+  });
+
   return {
     auditedAt: new Date().toISOString(),
     environment,
     databaseName: dbName,
+    isProductionTarget: environment === 'production' && dbName === PRODUCTION_TARGET_DB,
     collectionsInspected: [
       ...PRIMARY_TOUR_COLLECTIONS,
       ...RELATED_TOUR_COLLECTIONS,
@@ -720,7 +861,9 @@ export async function auditTourCatalog(
     },
     relatedCatalogConfigs,
     protectedCollections: targets.protectedSnapshots,
-    totalDocumentsTargetedForDeletion: totalPrimaryDocuments + totalRelatedTargeted,
+    totalDocumentsTargetedForDeletion,
+    auditToken,
+    auditTokenExpiresAt,
   };
 }
 
@@ -845,138 +988,35 @@ async function deleteDocsByIds(
   return Number(res.deletedCount || 0);
 }
 
-export interface ExecuteCleanTourCatalogOptions extends CleanCatalogDependencies {
-  dryRun?: boolean;
-  confirmationPhrase?: string;
-  /** Optional pre-verified backup token when executed from Super Admin HTTPS portal */
-  requireSignedBackupToken?: {
-    backupToken: string;
-    backupSha256: string;
+function buildRelatedTargetedCounts(targets: CollectedCleanupTargets): Record<string, number> {
+  return {
+    service_pricing_configs: targets.service_pricing_configs.toDelete.length,
+    product_inventory_configs: targets.product_inventory_configs.toDelete.length,
+    seasonal_pricing_rules: targets.seasonal_pricing_rules.toDelete.length,
+    date_inventory: targets.date_inventory.toDelete.length,
+    inventory_holds: targets.inventory_holds.toDelete.length,
+    schedules: targets.schedules.toDelete.length,
+    admin_drafts: targets.admin_drafts.toDelete.length,
   };
 }
 
-export async function executeCleanTourCatalog(
-  options: ExecuteCleanTourCatalogOptions = {}
-): Promise<CleanTourCatalogResult> {
-  const dryRun = options.dryRun !== undefined ? Boolean(options.dryRun) : true;
-  const { db, dbName, environment } = await resolveValidatedDb(options);
+async function performTargetedCatalogDeletionAndVerify(params: {
+  db: Pick<Db, 'collection'>;
+  dbName: string;
+  environment: AppEnvironment;
+  beforeTargets: CollectedCleanupTargets;
+  mode: 'backup_first' | 'no_backup';
+  backup: CleanTourCatalogResult['backup'];
+  preExecutionRecheck?: PreExecutionRecheckSummary;
+}): Promise<CleanTourCatalogResult> {
+  const { db, dbName, environment, beforeTargets, mode, backup, preExecutionRecheck } = params;
 
-  // Confirm database strictly belongs to known isolated Smart Journey DBs
-  const allowedDbNames = new Set(Object.values(MONGODB_DATABASE_NAMES));
-  if (!allowedDbNames.has(dbName)) {
-    throw new Error(`Database "${dbName}" tidak termasuk database Smart Journey yang terdaftar.`);
-  }
-
-  // Always capture fresh targets & create/verify backup BEFORE any deletion
-  const beforeTargets = await collectCleanupTargets(db);
-
-  // Create & verify backup (if dryRun, still verify backup serialization & disk write if backupDir provided)
-  const backup = await createTourCatalogBackup({
-    ...options,
-    connectDb: async () => ({ db, dbName, environment }),
-  });
-
-  if (!backup.ok || !backup.verifiedReadBack) {
-    throw new Error('Backup gagal diverifikasi. Penghapusan katalog tour DIBATALKAN demi keamanan data.');
-  }
-
-  const relatedTargetedCounts: Record<string, number> = {
-    service_pricing_configs: beforeTargets.service_pricing_configs.toDelete.length,
-    product_inventory_configs: beforeTargets.product_inventory_configs.toDelete.length,
-    seasonal_pricing_rules: beforeTargets.seasonal_pricing_rules.toDelete.length,
-    date_inventory: beforeTargets.date_inventory.toDelete.length,
-    inventory_holds: beforeTargets.inventory_holds.toDelete.length,
-    schedules: beforeTargets.schedules.toDelete.length,
-    admin_drafts: beforeTargets.admin_drafts.toDelete.length,
-  };
-
+  const relatedTargetedCounts = buildRelatedTargetedCounts(beforeTargets);
   const totalTargetedDocuments =
     beforeTargets.tours.length +
     beforeTargets.share_tours.length +
     beforeTargets.batches.length +
     Object.values(relatedTargetedCounts).reduce((a, b) => a + b, 0);
-
-  if (dryRun) {
-    return {
-      ok: true,
-      dryRun: true,
-      executedAt: new Date().toISOString(),
-      environment,
-      databaseName: dbName,
-      collectionsInspected: [
-        ...PRIMARY_TOUR_COLLECTIONS,
-        ...RELATED_TOUR_COLLECTIONS,
-        ...PROTECTED_COLLECTIONS,
-      ],
-      before: {
-        tours: beforeTargets.tours.length,
-        share_tours: beforeTargets.share_tours.length,
-        batches: beforeTargets.batches.length,
-        totalTourProducts: beforeTargets.tours.length + beforeTargets.share_tours.length,
-        relatedConfigsTargeted: relatedTargetedCounts,
-        totalTargetedDocuments,
-      },
-      deleted: {
-        tours: 0,
-        share_tours: 0,
-        batches: 0,
-        relatedConfigs: Object.fromEntries(
-          Object.keys(relatedTargetedCounts).map((k) => [k, 0])
-        ),
-        totalDeletedDocuments: 0,
-      },
-      after: {
-        tours: beforeTargets.tours.length,
-        share_tours: beforeTargets.share_tours.length,
-        batches: beforeTargets.batches.length,
-        totalTourProductsRemaining: beforeTargets.tours.length + beforeTargets.share_tours.length,
-        relatedConfigsRemaining: relatedTargetedCounts,
-      },
-      backup: {
-        fileName: backup.fileName,
-        backupFilePath: backup.backupFilePath,
-        sha256: backup.sha256,
-        byteSize: backup.byteSize,
-        verifiedReadBack: backup.verifiedReadBack,
-        totalBackedUpDocuments: backup.totalBackedUpDocuments,
-      },
-      protectedIntegrity: {
-        allIntact: true,
-        collections: beforeTargets.protectedSnapshots.map((c) => ({
-          ...c,
-          countAfter: c.countBefore,
-          unchanged: true,
-          sampleFingerprintAfter: c.sampleFingerprintBefore,
-        })),
-        bookingsUnchanged: true,
-        invoicesUnchanged: true,
-        paymentsUnchanged: true,
-      },
-      publicCatalogStatus: 'DRY_RUN_ONLY',
-      message: `Dry-run selesai pada ${dbName}. Backup terverifikasi (${backup.totalBackedUpDocuments} dokumen), belum ada data yang dihapus.`,
-    };
-  }
-
-  // Enforce explicit confirmation phrase before live deletion
-  if (options.confirmationPhrase !== CLEAN_CONFIRMATION_PHRASE) {
-    throw new Error(
-      `Konfirmasi wajib tidak cocok. Kirim frasa "${CLEAN_CONFIRMATION_PHRASE}" untuk menjalankan pembersihan.`
-    );
-  }
-
-  // When invoked from HTTPS portal, verify Super Admin downloaded & acknowledged the backup token
-  if (options.requireSignedBackupToken) {
-    const tokenCheck = verifySignedBackupToken({
-      token: options.requireSignedBackupToken.backupToken,
-      expectedDatabaseName: dbName,
-      expectedSha256: options.requireSignedBackupToken.backupSha256,
-    });
-    if (!tokenCheck.valid) {
-      throw new Error(
-        `Verifikasi backup sebelum penghapusan gagal: ${tokenCheck.reason || 'Token backup tidak valid.'}`
-      );
-    }
-  }
 
   // ============================================================================
   // TARGETED DELETION — STRICT ALLOWLIST ONLY (ZERO WRITES ON PROTECTED DATA)
@@ -1083,10 +1123,17 @@ export async function executeCleanTourCatalog(
     Object.values(deletedRelated).reduce((a, b) => a + b, 0);
 
   const isCatalogCompletelyEmpty = remTours === 0 && remShareTours === 0 && remBatches === 0;
+  const skippedBackup = mode === 'no_backup';
+
+  const successMessage = skippedBackup
+    ? `Penghapusan katalog tour TANPA BACKUP pada ${dbName} selesai. ${totalDeletedDocuments} dokumen katalog & konfigurasi tour dihapus; 0 tour tersisa; seluruh booking, invoice, pembayaran, dan layanan non-tour tetap 100% utuh.`
+    : `Pembersihan katalog tour pada ${dbName} selesai. ${totalDeletedDocuments} dokumen katalog & konfigurasi tour dihapus setelah backup terverifikasi; 0 tour tersisa; seluruh booking, invoice, pembayaran, dan layanan non-tour tetap 100% utuh.`;
 
   return {
     ok: isCatalogCompletelyEmpty && allIntact,
     dryRun: false,
+    mode,
+    skippedBackup,
     executedAt: new Date().toISOString(),
     environment,
     databaseName: dbName,
@@ -1095,6 +1142,7 @@ export async function executeCleanTourCatalog(
       ...RELATED_TOUR_COLLECTIONS,
       ...PROTECTED_COLLECTIONS,
     ],
+    ...(preExecutionRecheck ? { preExecutionRecheck } : {}),
     before: {
       tours: beforeTargets.tours.length,
       share_tours: beforeTargets.share_tours.length,
@@ -1115,24 +1163,9 @@ export async function executeCleanTourCatalog(
       share_tours: remShareTours,
       batches: remBatches,
       totalTourProductsRemaining: remTours + remShareTours,
-      relatedConfigsRemaining: {
-        service_pricing_configs: afterTargets.service_pricing_configs.toDelete.length,
-        product_inventory_configs: afterTargets.product_inventory_configs.toDelete.length,
-        seasonal_pricing_rules: afterTargets.seasonal_pricing_rules.toDelete.length,
-        date_inventory: afterTargets.date_inventory.toDelete.length,
-        inventory_holds: afterTargets.inventory_holds.toDelete.length,
-        schedules: afterTargets.schedules.toDelete.length,
-        admin_drafts: afterTargets.admin_drafts.toDelete.length,
-      },
+      relatedConfigsRemaining: buildRelatedTargetedCounts(afterTargets),
     },
-    backup: {
-      fileName: backup.fileName,
-      backupFilePath: backup.backupFilePath,
-      sha256: backup.sha256,
-      byteSize: backup.byteSize,
-      verifiedReadBack: backup.verifiedReadBack,
-      totalBackedUpDocuments: backup.totalBackedUpDocuments,
-    },
+    backup,
     protectedIntegrity: {
       allIntact,
       collections: verifiedProtected,
@@ -1142,9 +1175,266 @@ export async function executeCleanTourCatalog(
     },
     publicCatalogStatus: isCatalogCompletelyEmpty ? 'EMPTY_READY_FOR_REAL_PRODUCTS' : 'NOT_EMPTY',
     message: isCatalogCompletelyEmpty
-      ? `Pembersihan katalog tour pada ${dbName} selesai. ${totalDeletedDocuments} dokumen katalog & konfigurasi tour dihapus setelah backup terverifikasi; 0 tour tersisa; seluruh booking, invoice, pembayaran, dan layanan non-tour tetap 100% utuh.`
+      ? successMessage
       : redactMongoSecrets(
           `Peringatan: masih tersisa dokumen katalog tour setelah pembersihan pada ${dbName}.`
         ),
   };
+}
+
+export interface ExecuteCleanTourCatalogOptions extends CleanCatalogDependencies {
+  dryRun?: boolean;
+  confirmationPhrase?: string;
+  /** Optional pre-verified backup token when executed from Super Admin HTTPS portal */
+  requireSignedBackupToken?: {
+    backupToken: string;
+    backupSha256: string;
+  };
+}
+
+export async function executeCleanTourCatalog(
+  options: ExecuteCleanTourCatalogOptions = {}
+): Promise<CleanTourCatalogResult> {
+  const dryRun = options.dryRun !== undefined ? Boolean(options.dryRun) : true;
+  const { db, dbName, environment } = await resolveValidatedDb(options);
+
+  // Confirm database strictly belongs to known isolated Smart Journey DBs
+  const allowedDbNames = new Set(Object.values(MONGODB_DATABASE_NAMES));
+  if (!allowedDbNames.has(dbName)) {
+    throw new Error(`Database "${dbName}" tidak termasuk database Smart Journey yang terdaftar.`);
+  }
+
+  // Always capture fresh targets & create/verify backup BEFORE any deletion
+  const beforeTargets = await collectCleanupTargets(db);
+
+  // Create & verify backup (if dryRun, still verify backup serialization & disk write if backupDir provided)
+  const backup = await createTourCatalogBackup({
+    ...options,
+    connectDb: async () => ({ db, dbName, environment }),
+  });
+
+  if (!backup.ok || !backup.verifiedReadBack) {
+    throw new Error('Backup gagal diverifikasi. Penghapusan katalog tour DIBATALKAN demi keamanan data.');
+  }
+
+  const relatedTargetedCounts = buildRelatedTargetedCounts(beforeTargets);
+  const totalTargetedDocuments =
+    beforeTargets.tours.length +
+    beforeTargets.share_tours.length +
+    beforeTargets.batches.length +
+    Object.values(relatedTargetedCounts).reduce((a, b) => a + b, 0);
+
+  if (dryRun) {
+    return {
+      ok: true,
+      dryRun: true,
+      mode: 'backup_first',
+      skippedBackup: false,
+      executedAt: new Date().toISOString(),
+      environment,
+      databaseName: dbName,
+      collectionsInspected: [
+        ...PRIMARY_TOUR_COLLECTIONS,
+        ...RELATED_TOUR_COLLECTIONS,
+        ...PROTECTED_COLLECTIONS,
+      ],
+      before: {
+        tours: beforeTargets.tours.length,
+        share_tours: beforeTargets.share_tours.length,
+        batches: beforeTargets.batches.length,
+        totalTourProducts: beforeTargets.tours.length + beforeTargets.share_tours.length,
+        relatedConfigsTargeted: relatedTargetedCounts,
+        totalTargetedDocuments,
+      },
+      deleted: {
+        tours: 0,
+        share_tours: 0,
+        batches: 0,
+        relatedConfigs: Object.fromEntries(
+          Object.keys(relatedTargetedCounts).map((k) => [k, 0])
+        ),
+        totalDeletedDocuments: 0,
+      },
+      after: {
+        tours: beforeTargets.tours.length,
+        share_tours: beforeTargets.share_tours.length,
+        batches: beforeTargets.batches.length,
+        totalTourProductsRemaining: beforeTargets.tours.length + beforeTargets.share_tours.length,
+        relatedConfigsRemaining: relatedTargetedCounts,
+      },
+      backup: {
+        fileName: backup.fileName,
+        backupFilePath: backup.backupFilePath,
+        sha256: backup.sha256,
+        byteSize: backup.byteSize,
+        verifiedReadBack: backup.verifiedReadBack,
+        totalBackedUpDocuments: backup.totalBackedUpDocuments,
+      },
+      protectedIntegrity: {
+        allIntact: true,
+        collections: beforeTargets.protectedSnapshots.map((c) => ({
+          ...c,
+          countAfter: c.countBefore,
+          unchanged: true,
+          sampleFingerprintAfter: c.sampleFingerprintBefore,
+        })),
+        bookingsUnchanged: true,
+        invoicesUnchanged: true,
+        paymentsUnchanged: true,
+      },
+      publicCatalogStatus: 'DRY_RUN_ONLY',
+      message: `Dry-run selesai pada ${dbName}. Backup terverifikasi (${backup.totalBackedUpDocuments} dokumen), belum ada data yang dihapus.`,
+    };
+  }
+
+  // Enforce explicit confirmation phrase before live deletion
+  if (options.confirmationPhrase !== CLEAN_CONFIRMATION_PHRASE) {
+    throw new Error(
+      `Konfirmasi wajib tidak cocok. Kirim frasa "${CLEAN_CONFIRMATION_PHRASE}" untuk menjalankan pembersihan.`
+    );
+  }
+
+  // When invoked from HTTPS portal, verify Super Admin downloaded & acknowledged the backup token
+  if (options.requireSignedBackupToken) {
+    const tokenCheck = verifySignedBackupToken({
+      token: options.requireSignedBackupToken.backupToken,
+      expectedDatabaseName: dbName,
+      expectedSha256: options.requireSignedBackupToken.backupSha256,
+    });
+    if (!tokenCheck.valid) {
+      throw new Error(
+        `Verifikasi backup sebelum penghapusan gagal: ${tokenCheck.reason || 'Token backup tidak valid.'}`
+      );
+    }
+  }
+
+  return performTargetedCatalogDeletionAndVerify({
+    db,
+    dbName,
+    environment,
+    beforeTargets,
+    mode: 'backup_first',
+    backup: {
+      fileName: backup.fileName,
+      backupFilePath: backup.backupFilePath,
+      sha256: backup.sha256,
+      byteSize: backup.byteSize,
+      verifiedReadBack: backup.verifiedReadBack,
+      totalBackedUpDocuments: backup.totalBackedUpDocuments,
+    },
+  });
+}
+
+// ==============================================================================
+// 4. EXECUTE PRODUCTION CLEANUP WITHOUT BACKUP (SUPER ADMIN EXPLICIT PATH)
+// Strictly requires:
+//   - Target database === smartjourney_production (production environment only)
+//   - Completed database audit (signed auditToken when called from HTTPS portal)
+//   - Exact confirmation phrase: DELETE-TOUR-CATALOG-NO-BACKUP
+//   - Live pre-execution re-check of target DB & document counts
+//   - NEVER creates or downloads any backup file
+//   - NEVER touches bookings, invoices, payments, auth, media, or non-tour services
+// ==============================================================================
+
+export interface ExecuteCleanTourCatalogNoBackupOptions extends CleanCatalogDependencies {
+  confirmationPhrase: string;
+  /** Signed audit token returned by auditTourCatalog() — required for portal calls */
+  auditToken?: string;
+  /** Expected total targeted count observed during audit (verified against live re-check) */
+  expectedTotalTargetedDocuments?: number;
+}
+
+export async function executeCleanTourCatalogNoBackup(
+  options: ExecuteCleanTourCatalogNoBackupOptions
+): Promise<CleanTourCatalogResult> {
+  // 1. Validate exact confirmation phrase before touching anything
+  if (String(options.confirmationPhrase || '').trim() !== CLEAN_NO_BACKUP_CONFIRMATION_PHRASE) {
+    throw new Error(
+      `Konfirmasi wajib tidak cocok. Super Administrator harus mengetik persis "${CLEAN_NO_BACKUP_CONFIRMATION_PHRASE}".`
+    );
+  }
+
+  // 2. Resolve & strictly lock target database to smartjourney_production ONLY
+  const { db, dbName, environment } = await resolveValidatedDb(options);
+  if (environment !== 'production' || dbName !== PRODUCTION_TARGET_DB) {
+    throw new Error(
+      `[Production Lock] Opsi Hapus Katalog Tanpa Backup hanya diizinkan pada database "${PRODUCTION_TARGET_DB}" (environment production). Target aktif saat ini: "${dbName}" (${environment}).`
+    );
+  }
+
+  // 3. Validate signed audit token if provided (always required by HTTPS endpoint)
+  let auditSnapshot: SignedAuditTokenPayload | undefined;
+  if (options.auditToken !== undefined) {
+    const auditCheck = verifySignedAuditToken({
+      token: options.auditToken,
+      expectedDatabaseName: PRODUCTION_TARGET_DB,
+    });
+    if (!auditCheck.valid || !auditCheck.snapshot) {
+      throw new Error(
+        `Verifikasi audit sebelum penghapusan gagal: ${auditCheck.reason || 'Audit katalog wajib dijalankan terlebih dahulu.'}`
+      );
+    }
+    auditSnapshot = auditCheck.snapshot;
+  }
+
+  // 4. Live pre-execution re-check of target database & exact targeted counts
+  const beforeTargets = await collectCleanupTargets(db);
+  const relatedTargetedCounts = buildRelatedTargetedCounts(beforeTargets);
+  const relatedTotal = Object.values(relatedTargetedCounts).reduce((a, b) => a + b, 0);
+  const liveTotalTargeted =
+    beforeTargets.tours.length +
+    beforeTargets.share_tours.length +
+    beforeTargets.batches.length +
+    relatedTotal;
+
+  let matchesAuditSnapshot = true;
+  if (auditSnapshot) {
+    matchesAuditSnapshot =
+      auditSnapshot.databaseName === dbName &&
+      auditSnapshot.tours === beforeTargets.tours.length &&
+      auditSnapshot.share_tours === beforeTargets.share_tours.length &&
+      auditSnapshot.batches === beforeTargets.batches.length &&
+      auditSnapshot.relatedConfigsTargeted === relatedTotal &&
+      auditSnapshot.totalTargetedDocuments === liveTotalTargeted;
+
+    if (!matchesAuditSnapshot) {
+      throw new Error(
+        `Pemeriksaan ulang sebelum eksekusi mendeteksi perubahan jumlah dokumen pada ${dbName} (Audit: ${auditSnapshot.totalTargetedDocuments} dokumen, Live saat ini: ${liveTotalTargeted} dokumen). Jalankan Audit Katalog ulang agar jumlah terbaru diverifikasi sebelum menghapus.`
+      );
+    }
+  }
+
+  if (
+    typeof options.expectedTotalTargetedDocuments === 'number' &&
+    Number.isFinite(options.expectedTotalTargetedDocuments) &&
+    options.expectedTotalTargetedDocuments !== liveTotalTargeted
+  ) {
+    throw new Error(
+      `Pemeriksaan ulang jumlah dokumen tidak cocok pada ${dbName} (tercatat ${options.expectedTotalTargetedDocuments}, live saat ini ${liveTotalTargeted}). Jalankan Audit Katalog ulang sebelum menghapus.`
+    );
+  }
+
+  const preExecutionRecheck: PreExecutionRecheckSummary = {
+    verifiedAt: new Date().toISOString(),
+    environment,
+    databaseName: dbName,
+    isProductionTarget: true,
+    tours: beforeTargets.tours.length,
+    share_tours: beforeTargets.share_tours.length,
+    batches: beforeTargets.batches.length,
+    relatedConfigsTargeted: relatedTotal,
+    totalTargetedDocuments: liveTotalTargeted,
+    matchesAuditSnapshot,
+  };
+
+  // 5. Execute strict allowlist deletion with ZERO backup creation & full protected-data proof
+  return performTargetedCatalogDeletionAndVerify({
+    db,
+    dbName,
+    environment,
+    beforeTargets,
+    mode: 'no_backup',
+    backup: null,
+    preExecutionRecheck,
+  });
 }

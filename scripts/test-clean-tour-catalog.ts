@@ -21,9 +21,11 @@ import type { Db } from 'mongodb';
 import { COLLECTIONS } from '../server/db/collections';
 import {
   CLEAN_CONFIRMATION_PHRASE,
+  CLEAN_NO_BACKUP_CONFIRMATION_PHRASE,
   auditTourCatalog,
   createTourCatalogBackup,
   executeCleanTourCatalog,
+  executeCleanTourCatalogNoBackup,
   type TourCatalogBackupPayload,
 } from '../server/db/migrations/cleanTourCatalog';
 
@@ -218,7 +220,7 @@ async function main() {
   assert.equal(audit.primaryCatalog.share_tours.total, 2);
   assert.equal(audit.primaryCatalog.batches.total, 2);
   assert.equal(audit.protectedCollections.find((c) => c.collection === 'bookings')?.countBefore, 1);
-  console.log('  [PASS 1/6] Audit mengidentifikasi 4 tours, 2 share_tours, 2 batches & seluruh relasi');
+  console.log('  [PASS 1/10] Audit mengidentifikasi 4 tours, 2 share_tours, 2 batches & seluruh relasi');
 
   // 2. Environment isolation rejects cross-environment DB mismatch
   await assert.rejects(
@@ -232,7 +234,7 @@ async function main() {
     /Isolation Guard/i
   );
   assert.equal(mock.dump(COLLECTIONS.TOURS).length, 4, 'Zero deletions on isolation rejection');
-  console.log('  [PASS 2/6] Isolation guard memblokir kesalahan target database Preview vs Production');
+  console.log('  [PASS 2/10] Isolation guard memblokir kesalahan target database Preview vs Production');
 
   // 3. Dry-run creates & read-back-verifies backup without deleting anything
   const dryRes = await executeCleanTourCatalog({
@@ -243,10 +245,11 @@ async function main() {
   });
   assert.equal(dryRes.dryRun, true);
   assert.equal(dryRes.deleted.totalDeletedDocuments, 0);
+  assert.ok(dryRes.backup);
   assert.equal(dryRes.backup.verifiedReadBack, true);
   assert.ok(dryRes.backup.backupFilePath && fs.existsSync(dryRes.backup.backupFilePath));
   assert.equal(mock.dump(COLLECTIONS.TOURS).length, 4);
-  console.log('  [PASS 3/6] Dry-run membuat backup terverifikasi SHA-256 tanpa menghapus dokumen');
+  console.log('  [PASS 3/10] Dry-run membuat backup terverifikasi SHA-256 tanpa menghapus dokumen');
 
   // 4. Execution rejects wrong confirmation phrase or invalid backup token (ZERO deletions)
   await assert.rejects(
@@ -261,7 +264,7 @@ async function main() {
     /Konfirmasi wajib/i
   );
   assert.equal(mock.dump(COLLECTIONS.TOURS).length, 4);
-  console.log('  [PASS 4/6] Eksekusi menolak konfirmasi tidak valid dengan 0 penghapusan');
+  console.log('  [PASS 4/10] Eksekusi menolak konfirmasi tidak valid dengan 0 penghapusan');
 
   // 5. Full Backup + Live Cleanup Execution with signed backup token verification
   const signedBackup = await createTourCatalogBackup({
@@ -294,7 +297,7 @@ async function main() {
   assert.equal(liveRes.after.batches, 0);
 
   // Verify backup file is readable and contains full tour fields (ID, name, price, itinerary, image, gallery)
-  assert.ok(liveRes.backup.backupFilePath && fs.existsSync(liveRes.backup.backupFilePath));
+  assert.ok(liveRes.backup && liveRes.backup.backupFilePath && fs.existsSync(liveRes.backup.backupFilePath));
   const backupData = JSON.parse(
     fs.readFileSync(liveRes.backup.backupFilePath!, 'utf8')
   ) as TourCatalogBackupPayload;
@@ -305,7 +308,7 @@ async function main() {
   assert.equal(backedUpBromo.startingPriceIDR, 2580000);
   assert.equal(backedUpBromo.gallery.length, 2);
   assert.equal(backedUpBromo.itinerary[0].title, 'Penanjakan Sunrise');
-  console.log('  [PASS 5/6] Pembersihan sukses (tours=0, share_tours=0, batches=0) & backup terbaca utuh');
+  console.log('  [PASS 5/10] Pembersihan Backup-First sukses (tours=0, share_tours=0, batches=0) & backup terbaca utuh');
 
   // 6. Verify selective preservation & 100% integrity of protected collections
   assert.equal(liveRes.protectedIntegrity.allIntact, true);
@@ -342,11 +345,179 @@ async function main() {
   assert.equal(mock.dump(COLLECTIONS.ADMIN_DRAFTS).length, 1);
   assert.equal(mock.dump(COLLECTIONS.ADMIN_DRAFTS)[0].draftKey, 'rental_vehicle_draft');
 
-  // Cleanup temp test folder
+  // Cleanup temp test folder for backup-first path
   fs.rmSync(tmpBackupDir, { recursive: true, force: true });
-  console.log('  [PASS 6/6] Seluruh booking+snapshot, invoice, pembayaran, hold aktif, & layanan non-tour 100% UTUH');
+  console.log('  [PASS 6/10] Seluruh booking+snapshot, invoice, pembayaran, hold aktif, & layanan non-tour 100% UTUH');
 
-  console.log('\nALL 6/6 CLEAN TOUR CATALOG VERIFICATION CHECKS PASSED!\n');
+  // ==========================================================================
+  // NO-BACKUP PRODUCTION CLEANUP TESTS (7/10 - 10/10)
+  // ==========================================================================
+  const noBackupSeed = {
+    [COLLECTIONS.TOURS]: [
+      { id: 'tour-prod-1', name: 'Bromo Legacy', status: 'published', startingPriceIDR: 2580000 },
+      { id: 'tour-prod-2', name: 'Ijen Draft', status: 'draft', startingPriceIDR: 1750000 },
+    ],
+    [COLLECTIONS.SHARE_TOURS]: [
+      { id: 'trip-prod-1', title: 'Open Trip Sewu Legacy', status: 'published', startingPriceIDR: 390000 },
+    ],
+    [COLLECTIONS.BATCHES]: [
+      { id: 'batch-prod-1', tripId: 'trip-prod-1', departureDate: '2026-12-26', quota: 10, availableSeats: 8, status: 'open' },
+    ],
+    [COLLECTIONS.SERVICE_PRICING_CONFIGS]: [
+      { id: 'private_tour::tour-prod-1', serviceType: 'private_tour', serviceId: 'tour-prod-1' },
+      { id: 'taxi::malang-city', serviceType: 'taxi', serviceId: 'malang-city' },
+    ],
+    [COLLECTIONS.SEASONAL_PRICING_RULES]: [
+      { id: 'sr-prod-1', productType: 'private_tour', productId: 'tour-prod-1', seasonType: 'peak_season' },
+    ],
+    [COLLECTIONS.DATE_INVENTORY]: [
+      { id: 'di-unused', productType: 'private_tour', productId: 'tour-prod-1', departureDate: '2026-12-24', capacity: 5, bookedQuantity: 0, heldQuantity: 0 },
+      { id: 'di-booked', productType: 'private_tour', productId: 'tour-prod-1', departureDate: '2026-12-31', capacity: 5, bookedQuantity: 2, heldQuantity: 0 },
+    ],
+    [COLLECTIONS.INVENTORY_HOLDS]: [
+      { id: 'hold-active', bookingId: 'bk-prod-01', productType: 'private_tour', productId: 'tour-prod-1', departureDate: '2026-12-31', quantity: 2, status: 'confirmed' },
+      { id: 'hold-orphan', bookingId: 'bk-none', productType: 'private_tour', productId: 'tour-prod-1', departureDate: '2026-12-24', quantity: 1, status: 'expired' },
+    ],
+    [COLLECTIONS.ADMIN_DRAFTS]: [
+      { draftKey: 'main_tour_legacy_draft', title: 'Draft Tour' },
+      { draftKey: 'gathering_event_draft', title: 'Draft Gathering' },
+    ],
+    [COLLECTIONS.BOOKINGS]: [
+      {
+        id: 'bk-prod-01',
+        bookingCode: 'SJ-PROD-001',
+        serviceType: 'private_tour',
+        serviceId: 'tour-prod-1',
+        status: 'Confirmed',
+        paymentStatus: 'Paid',
+        totalPrice: 3100000,
+        details: { tourName: 'Bromo Legacy', snapshotTitle: 'Bromo Legacy' },
+      },
+    ],
+    [COLLECTIONS.INVOICES]: [{ id: 'inv-prod-01', invoiceNumber: 'INV/SJ/2026/999', bookingId: 'bk-prod-01', amount: 3100000 }],
+    [COLLECTIONS.PAYMENTS]: [{ id: 'pay-prod-01', orderId: 'SJ-PROD-001', gateway: 'artopay', amount: 3100000, status: 'Paid' }],
+    [COLLECTIONS.ADMIN_SESSIONS]: [{ tokenHash: 'superadmin-prod', role: 'Super Administrator' }],
+    [COLLECTIONS.SYSTEM_META]: [{ key: 'admin_credentials', email: 'superadmin@smartjourney.id' }],
+    [COLLECTIONS.TRANSPORT_DATA]: [
+      { id: 'airport_transfers', data: {} },
+      { id: 'taxi_services', data: {} },
+      { id: 'car_rentals', data: {} },
+    ],
+    [COLLECTIONS.EVENT_GATHERING_PACKAGES]: [{ id: 'gath-prod-1', name: 'Gathering Batu' }],
+  };
+
+  const mockNoBackup = createMockMongoDb(noBackupSeed);
+  const connectNoBackupProd = async () => ({
+    db: mockNoBackup.db,
+    dbName: 'smartjourney_production',
+    environment: 'production' as const,
+  });
+  const connectNoBackupPreview = async () => ({
+    db: mockNoBackup.db,
+    dbName: 'smartjourney_preview',
+    environment: 'preview' as const,
+  });
+
+  // 7. No-Backup MUST reject smartjourney_preview / non-production target
+  await assert.rejects(
+    () =>
+      executeCleanTourCatalogNoBackup({
+        targetEnvironment: 'preview',
+        confirmationPhrase: CLEAN_NO_BACKUP_CONFIRMATION_PHRASE,
+        connectDb: connectNoBackupPreview,
+      }),
+    /Production Lock/i
+  );
+  assert.equal(mockNoBackup.dump(COLLECTIONS.TOURS).length, 2, 'Zero deletions when rejecting non-production target');
+  console.log('  [PASS 7/10] Jalur Hapus Tanpa Backup menolak smartjourney_preview dengan 0 penghapusan');
+
+  // 8. No-Backup MUST reject wrong confirmation phrase and invalid audit token
+  const prodAudit = await auditTourCatalog({
+    targetEnvironment: 'production',
+    connectDb: connectNoBackupProd,
+  });
+  assert.equal(prodAudit.isProductionTarget, true);
+  assert.ok(prodAudit.auditToken && prodAudit.auditToken.length > 20);
+
+  await assert.rejects(
+    () =>
+      executeCleanTourCatalogNoBackup({
+        targetEnvironment: 'production',
+        confirmationPhrase: CLEAN_CONFIRMATION_PHRASE, // wrong phrase for no-backup!
+        auditToken: prodAudit.auditToken,
+        connectDb: connectNoBackupProd,
+      }),
+    /DELETE-TOUR-CATALOG-NO-BACKUP/i
+  );
+  await assert.rejects(
+    () =>
+      executeCleanTourCatalogNoBackup({
+        targetEnvironment: 'production',
+        confirmationPhrase: CLEAN_NO_BACKUP_CONFIRMATION_PHRASE,
+        auditToken: 'tampered-invalid-token',
+        connectDb: connectNoBackupProd,
+      }),
+    /Verifikasi audit/i
+  );
+  assert.equal(mockNoBackup.dump(COLLECTIONS.TOURS).length, 2);
+  console.log('  [PASS 8/10] Jalur Hapus Tanpa Backup menolak frasa salah & token audit tidak valid');
+
+  // 9. Live pre-execution re-check rejects stale count if DB changed since audit
+  await assert.rejects(
+    () =>
+      executeCleanTourCatalogNoBackup({
+        targetEnvironment: 'production',
+        confirmationPhrase: CLEAN_NO_BACKUP_CONFIRMATION_PHRASE,
+        auditToken: prodAudit.auditToken,
+        expectedTotalTargetedDocuments: prodAudit.totalDocumentsTargetedForDeletion + 99,
+        connectDb: connectNoBackupProd,
+      }),
+    /Pemeriksaan ulang/i
+  );
+  assert.equal(mockNoBackup.dump(COLLECTIONS.TOURS).length, 2);
+  console.log('  [PASS 9/10] Pemeriksaan ulang pra-eksekusi menolak ketidaksesuaian jumlah dokumen');
+
+  // 10. Live No-Backup Execution on smartjourney_production creates ZERO backup files and deletes ONLY tour catalog
+  const emptyBackupDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sj-no-backup-check-'));
+  const noBackupRes = await executeCleanTourCatalogNoBackup({
+    targetEnvironment: 'production',
+    confirmationPhrase: CLEAN_NO_BACKUP_CONFIRMATION_PHRASE,
+    auditToken: prodAudit.auditToken,
+    expectedTotalTargetedDocuments: prodAudit.totalDocumentsTargetedForDeletion,
+    backupDir: emptyBackupDir,
+    connectDb: connectNoBackupProd,
+  });
+
+  assert.equal(noBackupRes.ok, true);
+  assert.equal(noBackupRes.mode, 'no_backup');
+  assert.equal(noBackupRes.skippedBackup, true);
+  assert.equal(noBackupRes.backup, null);
+  assert.equal(fs.readdirSync(emptyBackupDir).length, 0, 'ZERO backup files must be written on no-backup path');
+  assert.equal(noBackupRes.preExecutionRecheck?.databaseName, 'smartjourney_production');
+  assert.equal(noBackupRes.preExecutionRecheck?.matchesAuditSnapshot, true);
+  assert.equal(noBackupRes.before.tours, 2);
+  assert.equal(noBackupRes.before.share_tours, 1);
+  assert.equal(noBackupRes.before.batches, 1);
+  assert.equal(noBackupRes.after.tours, 0);
+  assert.equal(noBackupRes.after.share_tours, 0);
+  assert.equal(noBackupRes.after.batches, 0);
+  assert.equal(noBackupRes.publicCatalogStatus, 'EMPTY_READY_FOR_REAL_PRODUCTS');
+  assert.equal(noBackupRes.protectedIntegrity.allIntact, true);
+  assert.equal(mockNoBackup.dump(COLLECTIONS.BOOKINGS).length, 1);
+  assert.equal(mockNoBackup.dump(COLLECTIONS.BOOKINGS)[0].details.snapshotTitle, 'Bromo Legacy');
+  assert.equal(mockNoBackup.dump(COLLECTIONS.INVOICES).length, 1);
+  assert.equal(mockNoBackup.dump(COLLECTIONS.PAYMENTS).length, 1);
+  assert.equal(mockNoBackup.dump(COLLECTIONS.TRANSPORT_DATA).length, 3);
+  assert.equal(mockNoBackup.dump(COLLECTIONS.EVENT_GATHERING_PACKAGES).length, 1);
+  assert.equal(mockNoBackup.dump(COLLECTIONS.SERVICE_PRICING_CONFIGS).length, 1);
+  assert.equal(mockNoBackup.dump(COLLECTIONS.DATE_INVENTORY).length, 1);
+  assert.equal(mockNoBackup.dump(COLLECTIONS.INVENTORY_HOLDS).length, 1);
+  assert.equal(mockNoBackup.dump(COLLECTIONS.ADMIN_DRAFTS).length, 1);
+
+  fs.rmSync(emptyBackupDir, { recursive: true, force: true });
+  console.log('  [PASS 10/10] Hapus Tanpa Backup sukses pada smartjourney_production (0 file backup dibuat, katalog=0, data transaksi & non-tour 100% UTUH)');
+
+  console.log('\nALL 10/10 CLEAN TOUR CATALOG VERIFICATION CHECKS PASSED!\n');
 }
 
 main().catch((err) => {
