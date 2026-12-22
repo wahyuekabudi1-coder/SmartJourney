@@ -19,6 +19,8 @@ export interface TourHeroBannerProps {
   onOpenLightbox?: (index: number) => void;
   bookingDisabled?: boolean;
   rightSlot?: React.ReactNode;
+  emptyImageTitle?: string;
+  emptyImageSubtitle?: string;
 }
 
 export const TourHeroBanner: React.FC<TourHeroBannerProps> = ({
@@ -38,7 +40,9 @@ export const TourHeroBanner: React.FC<TourHeroBannerProps> = ({
   onBookClick,
   onOpenLightbox,
   bookingDisabled = false,
-  rightSlot
+  rightSlot,
+  emptyImageTitle,
+  emptyImageSubtitle
 }) => {
   const validImages = images.filter((src) => typeof src === 'string' && src.trim().length > 0);
   const [activeIdx, setActiveIdx] = useState(0);
@@ -68,9 +72,14 @@ export const TourHeroBanner: React.FC<TourHeroBannerProps> = ({
             className={`w-full h-full object-cover object-center transition-transform duration-500 ${onOpenLightbox ? 'cursor-zoom-in' : ''}`}
           />
         ) : (
-          <div className="w-full h-full flex flex-col items-center justify-center bg-gradient-to-br from-[#315B4F] to-[#1A312A] text-white/80">
-            <MapPin className="w-10 h-10 mb-2 opacity-70" />
-            <span className="text-sm font-medium">{locationLabel || 'Smart Journey Indonesia'}</span>
+          <div className="w-full h-full flex flex-col items-center justify-center px-6 text-center bg-gradient-to-br from-[#315B4F] to-[#1A312A] text-white/85">
+            <Camera className="w-10 h-10 mb-2 opacity-75" />
+            <span className="text-sm font-semibold">
+              {emptyImageTitle || locationLabel || 'Foto Destinasi Belum Diunggah'}
+            </span>
+            {emptyImageSubtitle && (
+              <span className="mt-1 text-xs text-white/70 max-w-md">{emptyImageSubtitle}</span>
+            )}
           </div>
         )}
 

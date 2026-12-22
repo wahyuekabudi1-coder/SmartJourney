@@ -14,6 +14,7 @@ import {
 } from '../../src/utils/pricingUtils';
 import {
   calculateServicePricing,
+  detectVehicleCapacityConflicts,
   generatePricingSimulation,
   validatePricingConfig
 } from '../../src/utils/servicePricingEngine';
@@ -273,11 +274,12 @@ export function createAdminServicesRouter({
     try {
       const pricingConfig = req.body?.pricingConfig || req.body;
       const surchargeMultiplier = Math.max(1.0, Number(req.body?.surchargeMultiplier) || 1.0);
+      const departureDate = normalizeJakartaDate(String(req.body?.departureDate || '').trim()) || null;
       const customPaxList = Array.isArray(req.body?.paxList)
         ? req.body.paxList.map((n: any) => Math.max(1, Math.min(500, Math.floor(Number(n) || 1))))
         : undefined;
 
-      const validation = validatePricingConfig(pricingConfig);
+      const validation = validatePricingConfig(pricingConfig, { requireConfirmedVehicleRanges: false });
       if (!validation.valid) {
         return res.status(400).json({
           error: validation.errors[0] || 'Konfigurasi harga tidak valid.',
@@ -285,13 +287,17 @@ export function createAdminServicesRouter({
         });
       }
 
-      const wniRows = generatePricingSimulation(pricingConfig, 'WNI', customPaxList, surchargeMultiplier);
-      const wnaRows = generatePricingSimulation(pricingConfig, 'WNA', customPaxList, surchargeMultiplier);
+      const vehicleConflictReport = detectVehicleCapacityConflicts(pricingConfig?.vehicleCapacityRules);
+      const wniRows = generatePricingSimulation(pricingConfig, 'WNI', customPaxList, surchargeMultiplier, departureDate);
+      const wnaRows = generatePricingSimulation(pricingConfig, 'WNA', customPaxList, surchargeMultiplier, departureDate);
 
       return res.json({
         valid: true,
         method: pricingConfig.method,
         surchargeMultiplier,
+        departureDate,
+        warnings: validation.warnings || [],
+        vehicleConflictReport,
         wni: wniRows,
         wna: wnaRows
       });
@@ -399,6 +405,19 @@ export function createAdminServicesRouter({
           ? { ...tour, pricingConfig: undefined }
           : tour;
 
+        if (
+          sanitizedTour.pricingConfig?.vehicleCapacityRules &&
+          sanitizedTour.pricingConfig.vehicleCapacityRules.length > 0
+        ) {
+          const vehicleReport = detectVehicleCapacityConflicts(sanitizedTour.pricingConfig.vehicleCapacityRules);
+          if (vehicleReport.hasConflicts || vehicleReport.hasUnconfirmed) {
+            return res.status(400).json({
+              error: 'Konfigurasi rentang kapasitas kendaraan untuk paket ini belum dikonfirmasi Admin.',
+              code: 'VEHICLE_RANGE_UNCONFIRMED'
+            });
+          }
+        }
+
         let seasonalData: Awaited<ReturnType<typeof pricingAvailabilityRepo.resolveProductDatePricing>> | null = null;
         if (normalizedSelectedDate) {
           const catalogNormalWNI = Math.round(Number(sanitizedTour.startingPriceIDR || sanitizedTour.wniPrice) || 0);
@@ -416,14 +435,19 @@ export function createAdminServicesRouter({
           seasonalData &&
             (seasonalData.config?.seasonalPricingEnabled || seasonalData.seasonal.isSeasonalOverride)
         );
+        const hasProductHighSeason = Boolean(
+          sanitizedTour.pricingConfig?.highSeasonRules &&
+            sanitizedTour.pricingConfig.highSeasonRules.length > 0
+        );
 
-        // CRITICAL: Never double-stack legacy 1.15x weekend/schedule surcharge when seasonal pricing is active
-        const effectiveMultiplier = useSeasonalEngine ? 1.0 : surchargeMultiplier;
+        // CRITICAL: Never double-stack legacy 1.15x weekend/schedule surcharge when seasonal or High Season rules exist
+        const effectiveMultiplier = (useSeasonalEngine || hasProductHighSeason) ? 1.0 : surchargeMultiplier;
         const baseMixed = calculateMixedPrivateTourPricing(
           sanitizedTour,
           wniCount,
           wnaCount,
-          effectiveMultiplier
+          effectiveMultiplier,
+          normalizedSelectedDate || null
         );
 
         let mixed = baseMixed;
@@ -475,6 +499,7 @@ export function createAdminServicesRouter({
           surchargeMultiplier: mixed.surchargeMultiplier,
           pricingPublished: mixed.pricingPublished,
           unavailableReasons: mixed.unavailableReasons,
+          highSeasonInfo: mixed.highSeasonInfo || null,
           seasonalPricing: seasonalData ? seasonalData.seasonal : null,
           dateAvailability: seasonalData ? seasonalData.availability : null
         });

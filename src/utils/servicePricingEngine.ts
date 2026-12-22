@@ -45,6 +45,62 @@ export interface TieredPriceRule {
   pricingMode?: 'per_person' | 'per_group'; // Default 'per_person'
 }
 
+export interface VehicleCapacityRule {
+  id: string;
+  name: string;
+  participantCategory: ParticipantCategory; // 'all' | 'WNI' | 'WNA'
+  minPax: number;
+  maxPax: number;
+  costPerVehicleIDR: number;
+  confirmed: boolean;
+  notes?: string;
+}
+
+export interface HighSeasonSurchargeRule {
+  id: string;
+  label: string;
+  startDate: string; // YYYY-MM-DD (Asia/Jakarta)
+  endDate: string;   // YYYY-MM-DD (Asia/Jakarta)
+  surchargePerPaxWNI: number;
+  surchargePerPaxWNA: number;
+  active: boolean;
+}
+
+export interface VehicleCapacityConflict {
+  nationality: 'WNI' | 'WNA';
+  ruleAId: string;
+  ruleAName: string;
+  ruleARange: string;
+  ruleBId: string;
+  ruleBName: string;
+  ruleBRange: string;
+  overlapStart: number;
+  overlapEnd: number;
+  message: string;
+}
+
+export interface VehicleCapacityConflictReport {
+  hasConflicts: boolean;
+  hasUnconfirmed: boolean;
+  conflicts: VehicleCapacityConflict[];
+  unconfirmedRules: VehicleCapacityRule[];
+  invalidRules: string[];
+}
+
+export interface TourPublishValidationCheck {
+  key: string;
+  label: string;
+  passed: boolean;
+  detail?: string;
+}
+
+export interface TourPublishValidationResult {
+  valid: boolean;
+  errors: string[];
+  warnings: string[];
+  checks: TourPublishValidationCheck[];
+}
+
 export interface ServicePricingConfig {
   method: PricingMethod;
   // Manual Pricing
@@ -53,6 +109,10 @@ export interface ServicePricingConfig {
   manualPriceType?: 'per_person' | 'per_group';
   // Automatic Pricing
   costComponents: CostComponent[];
+  /** Optional pax-based vehicle capacity rules (evaluated by nationality + pax range with overlap protection). */
+  vehicleCapacityRules?: VehicleCapacityRule[];
+  /** Optional per-participant High Season surcharge periods added AFTER markup (never double-marked-up). */
+  highSeasonRules?: HighSeasonSurchargeRule[];
   marginType: MarginType;
   marginCalculationBasis?: MarginCalculationBasis; // Default 'markup_on_cost' for backward compatibility
   marginValue: number; // e.g. 30 for 30%
@@ -93,6 +153,12 @@ export interface PublicServicePricing {
   hasWNIPrice?: boolean;
   hasWNAPrice?: boolean;
   isPublished?: boolean;
+  /** Public-facing active High Season period dates (labels & dates only — zero internal costs/margins). */
+  highSeasonPeriods?: Array<{
+    label: string;
+    startDate: string;
+    endDate: string;
+  }>;
 }
 
 export interface ComponentBreakdownItem {
@@ -112,12 +178,23 @@ export interface PricingCalculationResult {
   nationality: 'WNI' | 'WNA';
   method: PricingMethod;
   totalModalIDR: number;
+  markupAmountIDR?: number;
+  baseSellingIDR?: number;
   profitIDR: number;
   profitPercentageActual: number;
   markupPercentageActual?: number;
   grossMarginPercentageActual?: number;
   marginCalculationBasis?: MarginCalculationBasis;
   roundingAdjustmentIDR?: number;
+  highSeasonApplied?: boolean;
+  highSeasonLabel?: string | null;
+  highSeasonSurchargePerPaxIDR?: number;
+  highSeasonSurchargeTotalIDR?: number;
+  selectedVehicleRuleId?: string | null;
+  selectedVehicleName?: string | null;
+  selectedVehicleCostIDR?: number;
+  isVehicleRangeConfirmed?: boolean;
+  vehicleConflict?: string | null;
   totalSellingIDR: number;
   pricePerPersonIDR: number;
   vehicleUnitsSummary: string;
@@ -129,6 +206,7 @@ export interface PricingCalculationResult {
 export interface PricingValidationResult {
   valid: boolean;
   errors: string[];
+  warnings?: string[];
 }
 
 export const COST_UNIT_LABELS: Record<CostUnitType, string> = {
@@ -223,13 +301,170 @@ export const COST_COMPONENT_TEMPLATES: Record<string, { label: string; descripti
   }
 };
 
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
 /**
- * Validates a ServicePricingConfig before saving to DB.
+ * Detects overlapping pax ranges, invalid bounds, and unconfirmed vehicle capacity rules
+ * separately for WNI and WNA so ambiguous vehicle tiers NEVER silently guess a price.
  */
-export function validatePricingConfig(config: ServicePricingConfig): PricingValidationResult {
+export function detectVehicleCapacityConflicts(
+  rules?: VehicleCapacityRule[] | null
+): VehicleCapacityConflictReport {
+  const list = Array.isArray(rules) ? rules : [];
+  const conflicts: VehicleCapacityConflict[] = [];
+  const unconfirmedRules: VehicleCapacityRule[] = [];
+  const invalidRules: string[] = [];
+
+  for (let idx = 0; idx < list.length; idx++) {
+    const r = list[idx];
+    const label = r?.name?.trim() || `Kendaraan #${idx + 1}`;
+    const min = Math.floor(Number(r?.minPax));
+    const max = Math.floor(Number(r?.maxPax));
+    const cost = Number(r?.costPerVehicleIDR);
+
+    if (!r?.name || !r.name.trim()) {
+      invalidRules.push(`Nama kendaraan #${idx + 1} wajib diisi.`);
+    }
+    if (!Number.isFinite(min) || min < 1) {
+      invalidRules.push(`Rentang kendaraan "${label}": batas minimal peserta harus >= 1.`);
+    }
+    if (!Number.isFinite(max) || max < min) {
+      invalidRules.push(`Rentang kendaraan "${label}": batas maksimal (${max}) harus >= minimal (${min}).`);
+    }
+    if (!Number.isFinite(cost) || cost < 0) {
+      invalidRules.push(`Biaya kendaraan "${label}" tidak boleh bernilai negatif.`);
+    }
+    if (r && r.confirmed !== true) {
+      unconfirmedRules.push(r);
+    }
+  }
+
+  for (const nationality of ['WNI', 'WNA'] as const) {
+    const applicable = list.filter((r) => {
+      const cat = String(r.participantCategory || 'all').trim().toUpperCase();
+      return cat === 'ALL' || cat === nationality;
+    });
+
+    for (let i = 0; i < applicable.length; i++) {
+      for (let j = i + 1; j < applicable.length; j++) {
+        const a = applicable[i];
+        const b = applicable[j];
+        const aMin = Math.floor(Number(a.minPax));
+        const aMax = Math.floor(Number(a.maxPax));
+        const bMin = Math.floor(Number(b.minPax));
+        const bMax = Math.floor(Number(b.maxPax));
+        if (!Number.isFinite(aMin) || !Number.isFinite(aMax) || !Number.isFinite(bMin) || !Number.isFinite(bMax)) {
+          continue;
+        }
+        const overlapStart = Math.max(aMin, bMin);
+        const overlapEnd = Math.min(aMax, bMax);
+        if (overlapStart <= overlapEnd) {
+          const ruleARange = `${aMin}–${aMax} pax`;
+          const ruleBRange = `${bMin}–${bMax} pax`;
+          conflicts.push({
+            nationality,
+            ruleAId: a.id,
+            ruleAName: a.name,
+            ruleARange,
+            ruleBId: b.id,
+            ruleBName: b.name,
+            ruleBRange,
+            overlapStart,
+            overlapEnd,
+            message: `Konflik rentang kendaraan ${nationality} pada ${overlapStart}–${overlapEnd} peserta: "${a.name}" (${ruleARange}) bertabrakan dengan "${b.name}" (${ruleBRange}).`
+          });
+        }
+      }
+    }
+  }
+
+  return {
+    hasConflicts: conflicts.length > 0 || invalidRules.length > 0,
+    hasUnconfirmed: unconfirmedRules.length > 0,
+    conflicts,
+    unconfirmedRules,
+    invalidRules
+  };
+}
+
+/**
+ * Resolves the single matching VehicleCapacityRule for a given pax count and nationality.
+ * Never guesses when 0 or >1 rules match.
+ */
+export function resolveVehicleCapacityRule(
+  rules: VehicleCapacityRule[] | undefined | null,
+  pax: number,
+  nationality: 'WNI' | 'WNA'
+): {
+  active: boolean;
+  rule: VehicleCapacityRule | null;
+  conflict: string | null;
+} {
+  if (!Array.isArray(rules) || rules.length === 0) {
+    return { active: false, rule: null, conflict: null };
+  }
+  const safePax = Math.max(1, Math.floor(Number(pax) || 1));
+  const applicable = rules.filter((r) => {
+    const cat = String(r.participantCategory || 'all').trim().toUpperCase();
+    return (cat === 'ALL' || cat === nationality) &&
+      safePax >= Math.floor(Number(r.minPax)) &&
+      safePax <= Math.floor(Number(r.maxPax));
+  });
+
+  if (applicable.length === 0) {
+    return {
+      active: true,
+      rule: null,
+      conflict: `Belum ada rentang kendaraan ${nationality} yang mencakup ${safePax} peserta.`
+    };
+  }
+  if (applicable.length > 1) {
+    const labels = applicable.map((r) => `${r.name} (${r.minPax}–${r.maxPax} pax)`).join(' vs ');
+    return {
+      active: true,
+      rule: null,
+      conflict: `Rentang kendaraan ${nationality} tumpang tindih untuk ${safePax} peserta: ${labels}. Admin wajib mengonfirmasi rentang kapasitas.`
+    };
+  }
+  return {
+    active: true,
+    rule: applicable[0],
+    conflict: null
+  };
+}
+
+/**
+ * Resolves at most ONE active High Season surcharge rule for a departure date (YYYY-MM-DD).
+ * Never doubles surcharges. Returns null outside active High Season periods.
+ */
+export function resolveActiveHighSeasonRule(
+  rules?: HighSeasonSurchargeRule[] | null,
+  departureDate?: string | null
+): HighSeasonSurchargeRule | null {
+  if (!departureDate || !ISO_DATE_RE.test(String(departureDate).trim())) return null;
+  if (!Array.isArray(rules) || rules.length === 0) return null;
+  const iso = String(departureDate).trim();
+  for (const rule of rules) {
+    if (!rule || rule.active === false) continue;
+    if (!ISO_DATE_RE.test(rule.startDate || '') || !ISO_DATE_RE.test(rule.endDate || '')) continue;
+    if (iso >= rule.startDate && iso <= rule.endDate) {
+      return rule;
+    }
+  }
+  return null;
+}
+
+/**
+ * Validates a ServicePricingConfig before saving to DB or publishing.
+ */
+export function validatePricingConfig(
+  config: ServicePricingConfig,
+  options: { requireConfirmedVehicleRanges?: boolean } = {}
+): PricingValidationResult {
   const errors: string[] = [];
+  const warnings: string[] = [];
   if (!config || !['manual', 'automatic', 'tiered'].includes(config.method)) {
-    return { valid: false, errors: ['Metode harga tidak valid. Pilih Manual, Otomatis, atau Bertingkat.'] };
+    return { valid: false, errors: ['Metode harga tidak valid. Pilih Manual, Otomatis, atau Bertingkat.'], warnings };
   }
 
   if (config.maxPax !== undefined && (isNaN(Number(config.maxPax)) || Number(config.maxPax) < 1 || Number(config.maxPax) > 2000)) {
@@ -246,10 +481,11 @@ export function validatePricingConfig(config: ServicePricingConfig): PricingVali
   }
 
   if (config.method === 'automatic') {
-    if (!Array.isArray(config.costComponents) || config.costComponents.length === 0) {
+    const hasVehicleRules = Array.isArray(config.vehicleCapacityRules) && config.vehicleCapacityRules.length > 0;
+    if ((!Array.isArray(config.costComponents) || config.costComponents.length === 0) && !hasVehicleRules) {
       errors.push('Minimal harus ada 1 komponen biaya untuk menggunakan Harga Otomatis.');
     } else {
-      config.costComponents.forEach((comp, idx) => {
+      (config.costComponents || []).forEach((comp, idx) => {
         const label = comp.name?.trim() || `Komponen #${idx + 1}`;
         if (!comp.name || !comp.name.trim()) {
           errors.push(`Nama komponen biaya #${idx + 1} wajib diisi.`);
@@ -269,6 +505,28 @@ export function validatePricingConfig(config: ServicePricingConfig): PricingVali
       });
     }
 
+    if (hasVehicleRules) {
+      const report = detectVehicleCapacityConflicts(config.vehicleCapacityRules);
+      for (const inv of report.invalidRules) {
+        errors.push(inv);
+      }
+      for (const c of report.conflicts) {
+        if (options.requireConfirmedVehicleRanges) {
+          errors.push(c.message);
+        } else {
+          warnings.push(c.message);
+        }
+      }
+      if (report.unconfirmedRules.length > 0) {
+        const msg = `${report.unconfirmedRules.length} aturan rentang kapasitas kendaraan belum dikonfirmasi Admin (${report.unconfirmedRules.map((r) => r.name).join(', ')}).`;
+        if (options.requireConfirmedVehicleRanges) {
+          errors.push(`${msg} Publikasi diblokir hingga rentang kendaraan dikonfirmasi.`);
+        } else {
+          warnings.push(msg);
+        }
+      }
+    }
+
     const mv = Number(config.marginValue);
     if (isNaN(mv) || mv < 0) {
       errors.push('Nilai keuntungan tidak boleh bernilai negatif.');
@@ -278,6 +536,44 @@ export function validatePricingConfig(config: ServicePricingConfig): PricingVali
         errors.push('Target gross margin terhadap harga jual harus kurang dari 100%.');
       } else if (mv > 1000) {
         errors.push('Persentase keuntungan maksimal 1000%.');
+      }
+    }
+  }
+
+  // Validate High Season surcharge rules (never negative, valid YYYY-MM-DD, no overlapping active periods)
+  if (Array.isArray(config.highSeasonRules) && config.highSeasonRules.length > 0) {
+    const activeRules = config.highSeasonRules.filter((r) => r && r.active !== false);
+    config.highSeasonRules.forEach((rule, idx) => {
+      const label = rule?.label?.trim() || `High Season #${idx + 1}`;
+      if (!ISO_DATE_RE.test(rule?.startDate || '') || !ISO_DATE_RE.test(rule?.endDate || '')) {
+        errors.push(`Periode High Season "${label}": tanggal mulai dan akhir wajib berformat YYYY-MM-DD.`);
+      } else if (rule.startDate > rule.endDate) {
+        errors.push(`Periode High Season "${label}": tanggal mulai (${rule.startDate}) harus <= tanggal akhir (${rule.endDate}).`);
+      }
+      if (isNaN(Number(rule?.surchargePerPaxWNI)) || Number(rule?.surchargePerPaxWNI) < 0) {
+        errors.push(`Tambahan High Season WNI pada "${label}" tidak boleh bernilai negatif.`);
+      }
+      if (isNaN(Number(rule?.surchargePerPaxWNA)) || Number(rule?.surchargePerPaxWNA) < 0) {
+        errors.push(`Tambahan High Season WNA pada "${label}" tidak boleh bernilai negatif.`);
+      }
+    });
+
+    for (let i = 0; i < activeRules.length; i++) {
+      for (let j = i + 1; j < activeRules.length; j++) {
+        const a = activeRules[i];
+        const b = activeRules[j];
+        if (
+          ISO_DATE_RE.test(a.startDate || '') &&
+          ISO_DATE_RE.test(a.endDate || '') &&
+          ISO_DATE_RE.test(b.startDate || '') &&
+          ISO_DATE_RE.test(b.endDate || '') &&
+          a.startDate <= b.endDate &&
+          b.startDate <= a.endDate
+        ) {
+          errors.push(
+            `Periode High Season aktif bertabrakan: "${a.label}" (${a.startDate} s.d. ${a.endDate}) dan "${b.label}" (${b.startDate} s.d. ${b.endDate}).`
+          );
+        }
       }
     }
   }
@@ -313,7 +609,133 @@ export function validatePricingConfig(config: ServicePricingConfig): PricingVali
     }
   }
 
-  return { valid: errors.length === 0, errors };
+  return { valid: errors.length === 0, errors, warnings };
+}
+
+/**
+ * Full pre-publish readiness validator for a Tour product.
+ * Blocks publishing whenever required content, real destination photos, or confirmed
+ * non-overlapping vehicle capacity ranges are missing or invalid.
+ */
+export function validateTourForPublishing(tour: {
+  name?: string;
+  category?: string;
+  location?: string;
+  duration?: string;
+  description?: string;
+  image?: string;
+  gallery?: string[];
+  highlights?: string[];
+  itinerary?: any[];
+  includes?: string[];
+  excludes?: string[];
+  faq?: Array<{ question?: string; answer?: string; q?: string; a?: string }>;
+  pricingConfig?: ServicePricingConfig | null;
+  startingPriceIDR?: number;
+  wniPrice?: number;
+}): TourPublishValidationResult {
+  const errors: string[] = [];
+  const warnings: string[] = [];
+  const checks: TourPublishValidationCheck[] = [];
+
+  const addCheck = (key: string, label: string, passed: boolean, detail?: string, isWarningOnly = false) => {
+    checks.push({ key, label, passed, detail });
+    if (!passed && detail) {
+      if (isWarningOnly) warnings.push(detail);
+      else errors.push(detail);
+    }
+  };
+
+  const hasName = Boolean(tour.name && tour.name.trim().length >= 3);
+  addCheck('name', 'Nama produk terisi', hasName, hasName ? undefined : 'Nama produk tour wajib diisi (minimal 3 karakter).');
+
+  const hasCategoryAndLocation = Boolean(tour.category && tour.category.trim()) && Boolean(tour.location && tour.location.trim());
+  addCheck(
+    'category_location',
+    'Kategori & destinasi terisi',
+    hasCategoryAndLocation,
+    hasCategoryAndLocation ? undefined : 'Kategori dan destinasi tour wajib diisi sebelum publikasi.'
+  );
+
+  const hasDuration = Boolean(tour.duration && tour.duration.trim());
+  addCheck('duration', 'Durasi perjalanan terisi', hasDuration, hasDuration ? undefined : 'Durasi tour wajib diisi.');
+
+  const galleryList = Array.isArray(tour.gallery) ? tour.gallery.filter((u) => typeof u === 'string' && u.trim().length > 0) : [];
+  const coverImage = typeof tour.image === 'string' ? tour.image.trim() : '';
+  const allPhotos = Array.from(new Set([coverImage, ...galleryList].filter(Boolean)));
+  const hasRealPhoto = allPhotos.length > 0;
+  addCheck(
+    'photos',
+    'Foto destinasi asli diunggah',
+    hasRealPhoto,
+    hasRealPhoto ? `${allPhotos.length} foto terpasang` : 'Minimal 1 foto destinasi asli wajib diunggah sebelum produk dipublikasikan.'
+  );
+
+  const hasHighlights = Array.isArray(tour.highlights) && tour.highlights.filter((h) => String(h || '').trim().length > 0).length > 0;
+  addCheck('highlights', 'Highlights tour terisi', hasHighlights, hasHighlights ? undefined : 'Minimal 1 highlight tour wajib diisi.');
+
+  const hasItinerary = Array.isArray(tour.itinerary) && tour.itinerary.length > 0;
+  addCheck('itinerary', 'Itinerary perjalanan terisi', hasItinerary, hasItinerary ? undefined : 'Itinerary tour wajib diisi.');
+
+  const hasIncludes = Array.isArray(tour.includes) && tour.includes.filter((x) => String(x || '').trim().length > 0).length > 0;
+  const hasExcludes = Array.isArray(tour.excludes) && tour.excludes.filter((x) => String(x || '').trim().length > 0).length > 0;
+  addCheck(
+    'include_exclude',
+    'Include & Exclude terisi',
+    hasIncludes && hasExcludes,
+    hasIncludes && hasExcludes ? undefined : 'Daftar Include dan Exclude wajib diisi.'
+  );
+
+  const hasFaq = Array.isArray(tour.faq) && tour.faq.some((f) => Boolean((f.question || f.q || '').trim() && (f.answer || f.a || '').trim()));
+  addCheck('faq', 'FAQ produk terisi', hasFaq, hasFaq ? undefined : 'Minimal 1 FAQ produk wajib diisi.', true);
+
+  if (tour.pricingConfig && tour.pricingConfig.method) {
+    const pricingValidation = validatePricingConfig(tour.pricingConfig, { requireConfirmedVehicleRanges: true });
+    const hasPricingConfigErrors = !pricingValidation.valid;
+    addCheck(
+      'pricing_config',
+      'Konfigurasi harga & rentang kendaraan terkonfirmasi tanpa tumpang tindih',
+      !hasPricingConfigErrors,
+      hasPricingConfigErrors ? pricingValidation.errors.join(' ') : 'Konfigurasi harga valid & siap dijual.'
+    );
+    if (pricingValidation.errors.length > 1) {
+      for (const err of pricingValidation.errors.slice(1)) {
+        if (!errors.includes(err)) errors.push(err);
+      }
+    }
+
+    // Verify sample calculation has zero NaN/negative/empty prices when pricingConfig is valid
+    if (!hasPricingConfigErrors) {
+      const wni1 = calculateServicePricing(tour.pricingConfig, 1, 'WNI', 1.0);
+      const wna1 = tour.pricingConfig.supportsWNA !== false ? calculateServicePricing(tour.pricingConfig, 1, 'WNA', 1.0) : null;
+      const calcValid =
+        Number.isFinite(wni1.totalSellingIDR) &&
+        wni1.totalSellingIDR > 0 &&
+        !wni1.vehicleConflict &&
+        (!wna1 || (Number.isFinite(wna1.totalSellingIDR) && wna1.totalSellingIDR > 0 && !wna1.vehicleConflict));
+      addCheck(
+        'price_simulation',
+        'Kalkulasi harga WNI/WNA valid (> Rp 0, tanpa NaN)',
+        calcValid,
+        calcValid ? undefined : 'Hasil kalkulasi harga masih Rp 0, NaN, atau mengalami konflik rentang kendaraan.'
+      );
+    }
+  } else {
+    const hasLegacyPrice = Number(tour.startingPriceIDR || tour.wniPrice || 0) > 0;
+    addCheck(
+      'pricing_config',
+      'Harga produk terisi (> Rp 0)',
+      hasLegacyPrice,
+      hasLegacyPrice ? undefined : 'Harga produk wajib lebih besar dari Rp 0.'
+    );
+  }
+
+  return {
+    valid: errors.length === 0,
+    errors,
+    warnings,
+    checks
+  };
 }
 
 /**
@@ -415,31 +837,87 @@ function applyRounding(amount: number, step?: number): number {
 }
 
 /**
- * Core Pricing Engine Calculation for any pax (1..100+) and nationality.
+ * Core Pricing Engine Calculation for any pax (1..100+), nationality, and optional departureDate.
+ * When `vehicleCapacityRules` are configured, resolves vehicle cost strictly without guessing overlaps.
+ * When `highSeasonRules` match `departureDate`, applies:
+ *   Harga Akhir = Harga Jual Dasar (setelah markup) + (Surcharge per Peserta × Jumlah Peserta)
+ * strictly ONCE (never double-marked-up and never stacked).
  */
 export function calculateServicePricing(
   config: ServicePricingConfig,
   pax: number = 1,
   nationalityInput: 'WNI' | 'WNA' | 'WNA_CHINA' | 'WNA_EUROPE' | string = 'WNI',
-  surchargeMultiplier: number = 1.0
+  surchargeMultiplier: number = 1.0,
+  departureDate?: string | null
 ): PricingCalculationResult {
   const safePax = Math.max(1, Math.floor(Number(pax) || 1));
   const nationality = normalizeNationality(nationalityInput);
-  const mult = Math.max(1.0, Number(surchargeMultiplier) || 1.0);
+  const hasConfigHighSeason = Array.isArray(config.highSeasonRules) && config.highSeasonRules.length > 0;
+  // Never double-stack legacy weekend/schedule multiplier when product defines explicit High Season rules
+  const mult = hasConfigHighSeason ? 1.0 : Math.max(1.0, Number(surchargeMultiplier) || 1.0);
 
   const costRes = calculateCostBreakdown(config.costComponents || [], safePax, nationality);
+  let totalModalIDR = costRes.totalModalIDR;
+  const breakdown: ComponentBreakdownItem[] = [...costRes.breakdown];
+  let totalVehicleUnits = costRes.totalVehicleUnits;
+  const vehicleParts: string[] = costRes.vehicleUnitsSummary && costRes.vehicleUnitsSummary !== '-'
+    ? [costRes.vehicleUnitsSummary]
+    : [];
+
+  let selectedVehicleRuleId: string | null = null;
+  let selectedVehicleName: string | null = null;
+  let selectedVehicleCostIDR = 0;
+  let isVehicleRangeConfirmed = true;
+  let vehicleConflict: string | null = null;
+
+  if (config.method === 'automatic' && Array.isArray(config.vehicleCapacityRules) && config.vehicleCapacityRules.length > 0) {
+    const vehicleRes = resolveVehicleCapacityRule(config.vehicleCapacityRules, safePax, nationality);
+    if (vehicleRes.conflict || !vehicleRes.rule) {
+      vehicleConflict = vehicleRes.conflict || `Rentang kendaraan untuk ${safePax} peserta (${nationality}) belum valid.`;
+      isVehicleRangeConfirmed = false;
+    } else {
+      const vr = vehicleRes.rule;
+      const vCost = Math.max(0, Number(vr.costPerVehicleIDR) || 0);
+      selectedVehicleRuleId = vr.id;
+      selectedVehicleName = vr.name;
+      selectedVehicleCostIDR = vCost;
+      isVehicleRangeConfirmed = vr.confirmed === true;
+      totalModalIDR += vCost;
+      totalVehicleUnits += 1;
+      vehicleParts.unshift(`1 ${vr.name}`);
+      breakdown.unshift({
+        id: vr.id,
+        name: `${vr.name} (${vr.minPax}–${vr.maxPax} pax)`,
+        unitType: 'per_vehicle',
+        unitAmount: vCost,
+        unitsUsed: 1,
+        capacity: vr.maxPax,
+        quantity: 1,
+        subtotal: vCost,
+        participantCategory: vr.participantCategory
+      });
+    }
+  }
+
+  let baseSellingIDR = 0;
   let totalSellingIDR = 0;
   let pricePerPersonIDR = 0;
   let matchedTier: TieredPriceRule | null = null;
-
   let rawSellingUnrounded = 0;
+
+  const matchedHighSeason = resolveActiveHighSeasonRule(config.highSeasonRules, departureDate);
+  let highSeasonApplied = false;
+  let highSeasonLabel: string | null = null;
+  let highSeasonSurchargePerPaxIDR = 0;
+  let highSeasonSurchargeTotalIDR = 0;
+
   const effectiveBasis: MarginCalculationBasis =
     config.marginCalculationBasis === 'gross_margin_on_selling_price'
       ? 'gross_margin_on_selling_price'
       : 'markup_on_cost';
 
   if (config.method === 'automatic') {
-    const modal = costRes.totalModalIDR;
+    const modal = totalModalIDR;
     const mv = Math.max(0, Number(config.marginValue) || 0);
     let rawSelling = modal;
     if (config.marginType === 'fixed_per_booking') {
@@ -450,7 +928,7 @@ export function calculateServicePricing(
       const marginRate = Math.min(0.9999, mv / 100);
       rawSelling = modal / (1 - marginRate);
     } else {
-      // Legacy default: markup on cost
+      // Markup on cost: Biaya Dasar * (1 + markup%)
       rawSelling = modal + (modal * (mv / 100));
     }
     rawSelling = rawSelling * mult;
@@ -459,16 +937,40 @@ export function calculateServicePricing(
       const cat = String(c.participantCategory || 'all').trim().toUpperCase();
       return cat === 'WNA' && Number(c.amount) > 0;
     });
-    if (nationality === 'WNA' && config.supportsWNA === false) {
+
+    if (vehicleConflict) {
+      baseSellingIDR = 0;
       totalSellingIDR = 0;
       pricePerPersonIDR = 0;
       rawSellingUnrounded = 0;
-    } else if (costRes.totalModalIDR <= 0 && !hasWnaSpecific && (config.costComponents || []).length === 0) {
+    } else if (nationality === 'WNA' && config.supportsWNA === false) {
+      baseSellingIDR = 0;
+      totalSellingIDR = 0;
+      pricePerPersonIDR = 0;
+      rawSellingUnrounded = 0;
+    } else if (
+      totalModalIDR <= 0 &&
+      !hasWnaSpecific &&
+      (config.costComponents || []).length === 0 &&
+      (!config.vehicleCapacityRules || config.vehicleCapacityRules.length === 0)
+    ) {
+      baseSellingIDR = 0;
       totalSellingIDR = 0;
       pricePerPersonIDR = 0;
       rawSellingUnrounded = 0;
     } else {
-      totalSellingIDR = applyRounding(rawSelling, config.roundingStep);
+      baseSellingIDR = applyRounding(rawSelling, config.roundingStep);
+      if (matchedHighSeason) {
+        const perPax = Math.max(
+          0,
+          Number(nationality === 'WNA' ? matchedHighSeason.surchargePerPaxWNA : matchedHighSeason.surchargePerPaxWNI) || 0
+        );
+        highSeasonApplied = true;
+        highSeasonLabel = matchedHighSeason.label || 'High Season';
+        highSeasonSurchargePerPaxIDR = perPax;
+        highSeasonSurchargeTotalIDR = Math.round(perPax * safePax);
+      }
+      totalSellingIDR = baseSellingIDR + highSeasonSurchargeTotalIDR;
       pricePerPersonIDR = Math.round(totalSellingIDR / safePax);
     }
   } else if (config.method === 'tiered') {
@@ -485,14 +987,27 @@ export function calculateServicePricing(
         : (rawWNI > 0 ? rawWNI : 0);
 
       if (baseRate <= 0) {
+        baseSellingIDR = 0;
         totalSellingIDR = 0;
         pricePerPersonIDR = 0;
-      } else if (matchedTier.pricingMode === 'per_group') {
-        totalSellingIDR = Math.round(baseRate * mult);
-        pricePerPersonIDR = Math.round(totalSellingIDR / safePax);
       } else {
-        pricePerPersonIDR = Math.round(baseRate * mult);
-        totalSellingIDR = pricePerPersonIDR * safePax;
+        if (matchedTier.pricingMode === 'per_group') {
+          baseSellingIDR = Math.round(baseRate * mult);
+        } else {
+          baseSellingIDR = Math.round(baseRate * mult) * safePax;
+        }
+        if (matchedHighSeason) {
+          const perPax = Math.max(
+            0,
+            Number(nationality === 'WNA' ? matchedHighSeason.surchargePerPaxWNA : matchedHighSeason.surchargePerPaxWNI) || 0
+          );
+          highSeasonApplied = true;
+          highSeasonLabel = matchedHighSeason.label || 'High Season';
+          highSeasonSurchargePerPaxIDR = perPax;
+          highSeasonSurchargeTotalIDR = Math.round(perPax * safePax);
+        }
+        totalSellingIDR = baseSellingIDR + highSeasonSurchargeTotalIDR;
+        pricePerPersonIDR = Math.round(totalSellingIDR / safePax);
       }
     }
   } else {
@@ -504,20 +1019,34 @@ export function calculateServicePricing(
       : (rawWNI > 0 ? rawWNI : 0);
 
     if (baseRate <= 0) {
+      baseSellingIDR = 0;
       totalSellingIDR = 0;
       pricePerPersonIDR = 0;
-    } else if (config.manualPriceType === 'per_group') {
-      totalSellingIDR = Math.round(baseRate * mult);
-      pricePerPersonIDR = Math.round(totalSellingIDR / safePax);
     } else {
-      pricePerPersonIDR = Math.round(baseRate * mult);
-      totalSellingIDR = pricePerPersonIDR * safePax;
+      if (config.manualPriceType === 'per_group') {
+        baseSellingIDR = Math.round(baseRate * mult);
+      } else {
+        baseSellingIDR = Math.round(baseRate * mult) * safePax;
+      }
+      if (matchedHighSeason) {
+        const perPax = Math.max(
+          0,
+          Number(nationality === 'WNA' ? matchedHighSeason.surchargePerPaxWNA : matchedHighSeason.surchargePerPaxWNI) || 0
+        );
+        highSeasonApplied = true;
+        highSeasonLabel = matchedHighSeason.label || 'High Season';
+        highSeasonSurchargePerPaxIDR = perPax;
+        highSeasonSurchargeTotalIDR = Math.round(perPax * safePax);
+      }
+      totalSellingIDR = baseSellingIDR + highSeasonSurchargeTotalIDR;
+      pricePerPersonIDR = Math.round(totalSellingIDR / safePax);
     }
   }
 
-  const profitIDR = totalSellingIDR - costRes.totalModalIDR;
-  const markupPercentageActual = costRes.totalModalIDR > 0
-    ? Number(((profitIDR / costRes.totalModalIDR) * 100).toFixed(2))
+  const markupAmountIDR = baseSellingIDR > 0 ? Math.max(0, baseSellingIDR - totalModalIDR) : 0;
+  const profitIDR = totalSellingIDR > 0 ? totalSellingIDR - totalModalIDR : 0;
+  const markupPercentageActual = totalModalIDR > 0 && totalSellingIDR > 0
+    ? Number(((profitIDR / totalModalIDR) * 100).toFixed(2))
     : (totalSellingIDR > 0 ? 100 : 0);
   const grossMarginPercentageActual = totalSellingIDR > 0
     ? Number(((profitIDR / totalSellingIDR) * 100).toFixed(2))
@@ -528,26 +1057,37 @@ export function calculateServicePricing(
       : Number(markupPercentageActual.toFixed(1));
   const roundingAdjustmentIDR =
     config.method === 'automatic' && rawSellingUnrounded > 0
-      ? totalSellingIDR - Math.round(rawSellingUnrounded)
+      ? baseSellingIDR - Math.round(rawSellingUnrounded)
       : 0;
 
   return {
     pax: safePax,
     nationality,
     method: config.method,
-    totalModalIDR: costRes.totalModalIDR,
+    totalModalIDR,
+    markupAmountIDR,
+    baseSellingIDR,
     profitIDR,
     profitPercentageActual,
     markupPercentageActual,
     grossMarginPercentageActual,
     marginCalculationBasis: effectiveBasis,
     roundingAdjustmentIDR,
+    highSeasonApplied,
+    highSeasonLabel,
+    highSeasonSurchargePerPaxIDR,
+    highSeasonSurchargeTotalIDR,
+    selectedVehicleRuleId,
+    selectedVehicleName,
+    selectedVehicleCostIDR,
+    isVehicleRangeConfirmed,
+    vehicleConflict,
     totalSellingIDR,
     pricePerPersonIDR,
-    vehicleUnitsSummary: costRes.vehicleUnitsSummary,
-    totalVehicleUnits: costRes.totalVehicleUnits,
+    vehicleUnitsSummary: vehicleParts.length > 0 ? vehicleParts.join(', ') : '-',
+    totalVehicleUnits,
     matchedTier,
-    componentBreakdown: costRes.breakdown
+    componentBreakdown: breakdown
   };
 }
 
@@ -592,7 +1132,17 @@ export interface MixedGroupServicePricingResult {
   wnaAllocatedModalIDR: number;
   totalModalIDR: number;
   rawTotalSellingIDR: number;
+  baseSellingIDR?: number;
+  markupAmountIDR?: number;
   roundingAdjustmentIDR: number;
+  highSeasonApplied?: boolean;
+  highSeasonLabel?: string | null;
+  highSeasonSurchargeWniIDR?: number;
+  highSeasonSurchargeWnaIDR?: number;
+  highSeasonSurchargeTotalIDR?: number;
+  selectedVehicleName?: string | null;
+  isVehicleRangeConfirmed?: boolean;
+  vehicleConflict?: string | null;
   wniSubtotalIDR: number;
   wnaSubtotalIDR: number;
   wniUnitPriceIDR: number;
@@ -611,12 +1161,14 @@ export function calculateMixedGroupServicePricing(
   config: ServicePricingConfig,
   wniCountInput: number,
   wnaCountInput: number,
-  surchargeMultiplier: number = 1.0
+  surchargeMultiplier: number = 1.0,
+  departureDate?: string | null
 ): MixedGroupServicePricingResult {
   const wniCount = Math.max(0, Math.floor(Number(wniCountInput) || 0));
   const wnaCount = Math.max(0, Math.floor(Number(wnaCountInput) || 0));
   const totalPax = wniCount + wnaCount;
-  const mult = Math.max(1.0, Number(surchargeMultiplier) || 1.0);
+  const hasConfigHighSeason = Array.isArray(config.highSeasonRules) && config.highSeasonRules.length > 0;
+  const mult = hasConfigHighSeason ? 1.0 : Math.max(1.0, Number(surchargeMultiplier) || 1.0);
   const basis: MarginCalculationBasis =
     config.marginCalculationBasis === 'gross_margin_on_selling_price'
       ? 'gross_margin_on_selling_price'
@@ -634,7 +1186,17 @@ export function calculateMixedGroupServicePricing(
       wnaAllocatedModalIDR: 0,
       totalModalIDR: 0,
       rawTotalSellingIDR: 0,
+      baseSellingIDR: 0,
+      markupAmountIDR: 0,
       roundingAdjustmentIDR: 0,
+      highSeasonApplied: false,
+      highSeasonLabel: null,
+      highSeasonSurchargeWniIDR: 0,
+      highSeasonSurchargeWnaIDR: 0,
+      highSeasonSurchargeTotalIDR: 0,
+      selectedVehicleName: null,
+      isVehicleRangeConfirmed: true,
+      vehicleConflict: null,
       wniSubtotalIDR: 0,
       wnaSubtotalIDR: 0,
       wniUnitPriceIDR: 0,
@@ -662,17 +1224,110 @@ export function calculateMixedGroupServicePricing(
   const wniRes = wniCount > 0 ? calculateCostBreakdown(wniComponents, wniCount, 'WNI') : { totalModalIDR: 0, breakdown: [], totalVehicleUnits: 0, vehicleUnitsSummary: '-' };
   const wnaRes = wnaCount > 0 ? calculateCostBreakdown(wnaComponents, wnaCount, 'WNA') : { totalModalIDR: 0, breakdown: [], totalVehicleUnits: 0, vehicleUnitsSummary: '-' };
 
-  const sharedModalIDR = sharedRes.totalModalIDR;
+  let vehicleModalIDR = 0;
+  let selectedVehicleName: string | null = null;
+  let isVehicleRangeConfirmed = true;
+  let vehicleConflict: string | null = null;
+  const extraBreakdown: ComponentBreakdownItem[] = [];
+  let extraVehicleUnits = 0;
+  const vehicleParts: string[] = [];
+
+  if (Array.isArray(config.vehicleCapacityRules) && config.vehicleCapacityRules.length > 0) {
+    // Use WNA vehicle rule when group includes WNA (higher capacity standards), else WNI
+    const targetNat: 'WNI' | 'WNA' = wnaCount > 0 ? 'WNA' : 'WNI';
+    const vRes = resolveVehicleCapacityRule(config.vehicleCapacityRules, totalPax, targetNat);
+    if (vRes.conflict || !vRes.rule) {
+      vehicleConflict = vRes.conflict || `Rentang kendaraan untuk ${totalPax} peserta belum valid.`;
+      isVehicleRangeConfirmed = false;
+    } else {
+      vehicleModalIDR = Math.max(0, Number(vRes.rule.costPerVehicleIDR) || 0);
+      selectedVehicleName = vRes.rule.name;
+      isVehicleRangeConfirmed = vRes.rule.confirmed === true;
+      extraVehicleUnits = 1;
+      vehicleParts.push(`1 ${vRes.rule.name}`);
+      extraBreakdown.push({
+        id: vRes.rule.id,
+        name: `${vRes.rule.name} (${vRes.rule.minPax}–${vRes.rule.maxPax} pax)`,
+        unitType: 'per_vehicle',
+        unitAmount: vehicleModalIDR,
+        unitsUsed: 1,
+        capacity: vRes.rule.maxPax,
+        quantity: 1,
+        subtotal: vehicleModalIDR,
+        participantCategory: vRes.rule.participantCategory
+      });
+    }
+  }
+
+  if (sharedRes.vehicleUnitsSummary && sharedRes.vehicleUnitsSummary !== '-') {
+    vehicleParts.push(sharedRes.vehicleUnitsSummary);
+  }
+  if (wniRes.vehicleUnitsSummary && wniRes.vehicleUnitsSummary !== '-') {
+    vehicleParts.push(wniRes.vehicleUnitsSummary);
+  }
+  if (wnaRes.vehicleUnitsSummary && wnaRes.vehicleUnitsSummary !== '-') {
+    vehicleParts.push(wnaRes.vehicleUnitsSummary);
+  }
+
+  const sharedModalIDR = sharedRes.totalModalIDR + vehicleModalIDR;
   const wniSpecificModalIDR = wniRes.totalModalIDR;
   const wnaSpecificModalIDR = wnaRes.totalModalIDR;
   const totalModalIDR = sharedModalIDR + wniSpecificModalIDR + wnaSpecificModalIDR;
+
+  if (vehicleConflict) {
+    return {
+      wniCount,
+      wnaCount,
+      totalPax,
+      sharedModalIDR,
+      wniSpecificModalIDR,
+      wnaSpecificModalIDR,
+      wniAllocatedModalIDR: 0,
+      wnaAllocatedModalIDR: 0,
+      totalModalIDR,
+      rawTotalSellingIDR: 0,
+      baseSellingIDR: 0,
+      markupAmountIDR: 0,
+      roundingAdjustmentIDR: 0,
+      highSeasonApplied: false,
+      highSeasonLabel: null,
+      highSeasonSurchargeWniIDR: 0,
+      highSeasonSurchargeWnaIDR: 0,
+      highSeasonSurchargeTotalIDR: 0,
+      selectedVehicleName: null,
+      isVehicleRangeConfirmed: false,
+      vehicleConflict,
+      wniSubtotalIDR: 0,
+      wnaSubtotalIDR: 0,
+      wniUnitPriceIDR: 0,
+      wnaUnitPriceIDR: 0,
+      totalSellingIDR: 0,
+      profitIDR: 0,
+      grossMarginPercentageActual: 0,
+      markupPercentageActual: 0,
+      marginCalculationBasis: basis,
+      vehicleUnitsSummary: vehicleParts.length > 0 ? vehicleParts.join(', ') : '-',
+      totalVehicleUnits: sharedRes.totalVehicleUnits + wniRes.totalVehicleUnits + wnaRes.totalVehicleUnits + extraVehicleUnits,
+      componentBreakdown: [...extraBreakdown, ...sharedRes.breakdown, ...wniRes.breakdown, ...wnaRes.breakdown]
+    };
+  }
 
   const wniAllocatedModalIDR = (sharedModalIDR * (wniCount / totalPax)) + wniSpecificModalIDR;
   const wnaAllocatedModalIDR = (sharedModalIDR * (wnaCount / totalPax)) + wnaSpecificModalIDR;
 
   const rawTotalSellingIDR = computeRawAutomaticSelling(totalModalIDR, totalPax, config, mult);
-  const totalSellingIDR = applyRounding(rawTotalSellingIDR, config.roundingStep);
-  const roundingAdjustmentIDR = totalSellingIDR - Math.round(rawTotalSellingIDR);
+  const baseSellingIDR = applyRounding(rawTotalSellingIDR, config.roundingStep);
+  const roundingAdjustmentIDR = baseSellingIDR - Math.round(rawTotalSellingIDR);
+
+  const matchedHighSeason = resolveActiveHighSeasonRule(config.highSeasonRules, departureDate);
+  const highSeasonSurchargeWniIDR = matchedHighSeason
+    ? Math.round(Math.max(0, Number(matchedHighSeason.surchargePerPaxWNI) || 0) * wniCount)
+    : 0;
+  const highSeasonSurchargeWnaIDR = matchedHighSeason
+    ? Math.round(Math.max(0, Number(matchedHighSeason.surchargePerPaxWNA) || 0) * wnaCount)
+    : 0;
+  const highSeasonSurchargeTotalIDR = highSeasonSurchargeWniIDR + highSeasonSurchargeWnaIDR;
+  const totalSellingIDR = baseSellingIDR + highSeasonSurchargeTotalIDR;
 
   let wniSubtotalIDR = 0;
   let wnaSubtotalIDR = 0;
@@ -684,13 +1339,16 @@ export function calculateMixedGroupServicePricing(
     const rawWniPart = computeRawAutomaticSelling(wniAllocatedModalIDR, wniCount, config, mult);
     const rawWnaPart = computeRawAutomaticSelling(wnaAllocatedModalIDR, wnaCount, config, mult);
     const denom = rawWniPart + rawWnaPart;
-    wniSubtotalIDR = denom > 0 ? Math.round((totalSellingIDR * rawWniPart) / denom) : Math.round(totalSellingIDR / 2);
-    wnaSubtotalIDR = totalSellingIDR - wniSubtotalIDR;
+    const baseWni = denom > 0 ? Math.round((baseSellingIDR * rawWniPart) / denom) : Math.round(baseSellingIDR / 2);
+    const baseWna = baseSellingIDR - baseWni;
+    wniSubtotalIDR = baseWni + highSeasonSurchargeWniIDR;
+    wnaSubtotalIDR = baseWna + highSeasonSurchargeWnaIDR;
   }
 
   const wniUnitPriceIDR = wniCount > 0 ? Math.round(wniSubtotalIDR / wniCount) : 0;
   const wnaUnitPriceIDR = wnaCount > 0 ? Math.round(wnaSubtotalIDR / wnaCount) : 0;
 
+  const markupAmountIDR = Math.max(0, baseSellingIDR - totalModalIDR);
   const profitIDR = totalSellingIDR - totalModalIDR;
   const grossMarginPercentageActual = totalSellingIDR > 0
     ? Number(((profitIDR / totalSellingIDR) * 100).toFixed(2))
@@ -710,7 +1368,17 @@ export function calculateMixedGroupServicePricing(
     wnaAllocatedModalIDR: Math.round(wnaAllocatedModalIDR),
     totalModalIDR,
     rawTotalSellingIDR,
+    baseSellingIDR,
+    markupAmountIDR,
     roundingAdjustmentIDR,
+    highSeasonApplied: Boolean(matchedHighSeason),
+    highSeasonLabel: matchedHighSeason ? matchedHighSeason.label || 'High Season' : null,
+    highSeasonSurchargeWniIDR,
+    highSeasonSurchargeWnaIDR,
+    highSeasonSurchargeTotalIDR,
+    selectedVehicleName,
+    isVehicleRangeConfirmed,
+    vehicleConflict: null,
     wniSubtotalIDR,
     wnaSubtotalIDR,
     wniUnitPriceIDR,
@@ -720,9 +1388,9 @@ export function calculateMixedGroupServicePricing(
     grossMarginPercentageActual,
     markupPercentageActual,
     marginCalculationBasis: basis,
-    vehicleUnitsSummary: sharedRes.vehicleUnitsSummary,
-    totalVehicleUnits: sharedRes.totalVehicleUnits,
-    componentBreakdown: [...sharedRes.breakdown, ...wniRes.breakdown, ...wnaRes.breakdown]
+    vehicleUnitsSummary: vehicleParts.length > 0 ? vehicleParts.join(', ') : '-',
+    totalVehicleUnits: sharedRes.totalVehicleUnits + wniRes.totalVehicleUnits + wnaRes.totalVehicleUnits + extraVehicleUnits,
+    componentBreakdown: [...extraBreakdown, ...sharedRes.breakdown, ...wniRes.breakdown, ...wnaRes.breakdown]
   };
 }
 
@@ -733,9 +1401,10 @@ export function generatePricingSimulation(
   config: ServicePricingConfig,
   nationality: 'WNI' | 'WNA' = 'WNI',
   paxPoints: number[] = SIMULATION_PAX_POINTS,
-  surchargeMultiplier: number = 1.0
+  surchargeMultiplier: number = 1.0,
+  departureDate?: string | null
 ): PricingCalculationResult[] {
-  return paxPoints.map(p => calculateServicePricing(config, p, nationality, surchargeMultiplier));
+  return paxPoints.map(p => calculateServicePricing(config, p, nationality, surchargeMultiplier, departureDate));
 }
 
 /**
@@ -793,18 +1462,24 @@ export function buildPublicServicePricing(config?: ServicePricingConfig | null):
   }
 
   // Automatic pricing: compute lowest valid selling price per person across 1..maxPax.
-  // Expose ONLY availability flags and the lowest valid "Starting From" selling price.
+  // Expose ONLY availability flags, public High Season date windows, and the lowest valid "Starting From" selling price.
   // Never transmit paxPriceTable, tiers, cost components, margins, or rounding steps.
+  const highSeasonPeriods = Array.isArray(config.highSeasonRules)
+    ? config.highSeasonRules
+        .filter((r) => r && r.active !== false && r.startDate && r.endDate)
+        .map((r) => ({ label: r.label || 'High Season', startDate: r.startDate, endDate: r.endDate }))
+    : undefined;
+
   let minWNI = Infinity;
   let minWNA = Infinity;
   for (let p = 1; p <= maxPax; p++) {
     const wni = calculateServicePricing(config, p, 'WNI', 1.0);
-    if (wni.totalSellingIDR > 0 && wni.pricePerPersonIDR > 0) {
+    if (wni.totalSellingIDR > 0 && wni.pricePerPersonIDR > 0 && !wni.vehicleConflict) {
       minWNI = Math.min(minWNI, wni.pricePerPersonIDR);
     }
     if (config.supportsWNA !== false) {
       const wna = calculateServicePricing(config, p, 'WNA', 1.0);
-      if (wna.totalSellingIDR > 0 && wna.pricePerPersonIDR > 0) {
+      if (wna.totalSellingIDR > 0 && wna.pricePerPersonIDR > 0 && !wna.vehicleConflict) {
         minWNA = Math.min(minWNA, wna.pricePerPersonIDR);
       }
     }
@@ -819,7 +1494,8 @@ export function buildPublicServicePricing(config?: ServicePricingConfig | null):
     referencePriceWNA: hasWNAPrice ? minWNA : 0,
     hasWNIPrice,
     hasWNAPrice,
-    isPublished: true
+    isPublished: true,
+    ...(highSeasonPeriods && highSeasonPeriods.length > 0 ? { highSeasonPeriods } : {})
   };
 }
 

@@ -19,8 +19,11 @@ import {
   Sunrise,
   Utensils,
   Bed,
-  X
+  X,
+  Eye,
+  Image as ImageIcon
 } from 'lucide-react';
+import type { Tour } from '../types';
 import BookingForm from '../sharetour/components/BookingForm';
 import BookingSuccess from '../sharetour/components/BookingSuccess';
 import { Trip, Booking } from '../sharetour/types';
@@ -39,6 +42,7 @@ import {
   type PublicDateAvailabilityItem,
   type QuotaUnit
 } from '../utils/seasonalPricingEngine';
+import { resolveActiveHighSeasonRule } from '../utils/servicePricingEngine';
 import { TourHeroBanner } from '../components/booking/TourHeroBanner';
 import { BookingConfigurator } from '../components/booking/BookingConfigurator';
 import { BookingStickyBar } from '../components/booking/BookingStickyBar';
@@ -46,6 +50,8 @@ import { BookingStickyBar } from '../components/booking/BookingStickyBar';
 interface TourDetailViewProps {
   tourId: string;
   onBack: () => void;
+  previewTour?: Tour | null;
+  isAdminPreview?: boolean;
 }
 
 interface ActivityItem {
@@ -84,9 +90,14 @@ function getInitialJakartaYearMonth(): { year: number; month: number } {
   return { year: y || 2026, month: m || 1 };
 }
 
-export default function TourDetailView({ tourId, onBack }: TourDetailViewProps) {
+export default function TourDetailView({
+  tourId,
+  onBack,
+  previewTour = null,
+  isAdminPreview = false
+}: TourDetailViewProps) {
   const { formatPrice, setPage, setSearchParams, searchParams, tours, schedules } = useApp();
-  const tour = tours.find((t) => t.id === tourId);
+  const tour = previewTour || tours.find((t) => t.id === tourId);
 
   const [selectedDate, setSelectedDate] = useState<string>('');
   const [wniCount, setWniCount] = useState<number>(0);
@@ -108,10 +119,10 @@ export default function TourDetailView({ tourId, onBack }: TourDetailViewProps) 
   );
 
   useEffect(() => {
-    if (tour) {
+    if (tour && !isAdminPreview) {
       trackTourDetailView(tour.name, tour.id, tour.category);
     }
-  }, [tourId, tour?.name]);
+  }, [tourId, tour?.name, isAdminPreview]);
 
   useEffect(() => {
     setSelectedDate('');
@@ -127,8 +138,10 @@ export default function TourDetailView({ tourId, onBack }: TourDetailViewProps) 
     setAvailabilityMap({});
     setProductQuotaUnit('per_booking');
     setVisibleCalMonth(getInitialJakartaYearMonth());
-    window.scrollTo({ top: 0, behavior: 'smooth' });
-  }, [tourId]);
+    if (!isAdminPreview) {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  }, [tourId, isAdminPreview]);
 
   const isDateBlackedOut = useMemo(() => {
     return (isoDate: string): boolean => {
@@ -149,9 +162,29 @@ export default function TourDetailView({ tourId, onBack }: TourDetailViewProps) 
     };
   }, [schedules]);
 
+  // High Season periods configured explicitly on this tour (takes precedence over legacy weekend 1.15x)
+  const configuredHighSeasonRules = useMemo(() => {
+    const raw =
+      tour?.pricingConfig?.highSeasonRules ||
+      tour?.publicPricing?.highSeasonPeriods ||
+      [];
+    return Array.isArray(raw) ? raw : [];
+  }, [tour?.pricingConfig?.highSeasonRules, tour?.publicPricing?.highSeasonPeriods]);
+
   const getDateSurchargeInfo = useMemo(() => {
     return (isoDate: string): { isSurcharge: boolean; label?: string; multiplier: number } => {
       if (!isoDate || !/^\d{4}-\d{2}-\d{2}$/.test(isoDate)) {
+        return { isSurcharge: false, multiplier: 1.0 };
+      }
+      if (configuredHighSeasonRules.length > 0) {
+        const activeRule = resolveActiveHighSeasonRule(configuredHighSeasonRules as any, isoDate);
+        if (activeRule) {
+          return {
+            isSurcharge: true,
+            label: activeRule.label || 'High Season',
+            multiplier: 1.0
+          };
+        }
         return { isSurcharge: false, multiplier: 1.0 };
       }
       const peakSch = (schedules || []).find((s: any) => {
@@ -175,7 +208,7 @@ export default function TourDetailView({ tourId, onBack }: TourDetailViewProps) 
       }
       return { isSurcharge: false, multiplier: 1.0 };
     };
-  }, [schedules]);
+  }, [schedules, configuredHighSeasonRules]);
 
   const selectedDateSurcharge = useMemo(
     () => getDateSurchargeInfo(selectedDate),
@@ -183,17 +216,37 @@ export default function TourDetailView({ tourId, onBack }: TourDetailViewProps) 
   );
 
   // Sanitize draft pricing on client side as defense-in-depth (server already strips drafts for public users)
+  // Inside Admin Draft Preview, keep pricingConfig available so Admin can inspect & test pricing before publish.
   const sanitizedTour = useMemo(() => {
     if (!tour) return null;
+    if (isAdminPreview) {
+      return {
+        ...tour,
+        pricingConfig: tour.pricingConfig
+          ? { ...tour.pricingConfig, isPricingDraft: false }
+          : tour.pricingConfig
+      };
+    }
     if (tour.pricingConfig?.isPricingDraft) {
       return { ...tour, pricingConfig: undefined };
     }
     return tour;
-  }, [tour]);
+  }, [tour, isAdminPreview]);
 
-  // Fetch live monthly date availability & seasonal prices from backend
+  // Gallery list — declared BEFORE any early return to strictly satisfy React Rules of Hooks
+  const galleryImages = useMemo(() => {
+    if (!tour) return [];
+    const raw = [
+      ...(Array.isArray(tour.gallery) ? tour.gallery : []),
+      ...(Array.isArray(tour.images) ? tour.images : []),
+      tour.image || ''
+    ];
+    return Array.from(new Set(raw.filter((s) => typeof s === 'string' && s.trim().length > 0)));
+  }, [tour?.gallery, tour?.images, tour?.image]);
+
+  // Fetch live monthly date availability & seasonal prices from backend (skipped in Admin Draft Preview)
   useEffect(() => {
-    if (!sanitizedTour?.id) return;
+    if (isAdminPreview || !sanitizedTour?.id) return;
     const controller = new AbortController();
     let active = true;
 
@@ -229,10 +282,17 @@ export default function TourDetailView({ tourId, onBack }: TourDetailViewProps) 
       active = false;
       controller.abort();
     };
-  }, [sanitizedTour?.id, visibleCalMonth.year, visibleCalMonth.month]);
+  }, [isAdminPreview, sanitizedTour?.id, visibleCalMonth.year, visibleCalMonth.month]);
 
   // Fetch authoritative transaction quote from backend for the customer's exact selection
+  // (In Admin Draft Preview, pricing is computed locally from the draft config so Admin can inspect it safely)
   useEffect(() => {
+    if (isAdminPreview) {
+      setServerQuote(null);
+      setIsPricingLoading(false);
+      setPricingError(null);
+      return;
+    }
     if (!sanitizedTour?.id || !selectedDate || (wniCount === 0 && wnaCount === 0)) {
       setServerQuote(null);
       setIsPricingLoading(false);
@@ -270,13 +330,13 @@ export default function TourDetailView({ tourId, onBack }: TourDetailViewProps) 
       active = false;
       controller.abort();
     };
-  }, [sanitizedTour?.id, selectedDate, wniCount, wnaCount]);
+  }, [isAdminPreview, sanitizedTour?.id, selectedDate, wniCount, wnaCount]);
 
   // Starting price preview (1 pax reference, base weekday multiplier 1.0)
   const baseStartingPricing = useMemo(() => {
     if (!sanitizedTour) return null;
-    const wniRef = calculateMixedPrivateTourPricing(sanitizedTour, 1, 0, 1.0);
-    const wnaRef = calculateMixedPrivateTourPricing(sanitizedTour, 0, 1, 1.0);
+    const wniRef = calculateMixedPrivateTourPricing(sanitizedTour, 1, 0, 1.0, null);
+    const wnaRef = calculateMixedPrivateTourPricing(sanitizedTour, 0, 1, 1.0, null);
     return {
       ...wniRef,
       wniAvailable: wniRef.wniAvailable,
@@ -297,6 +357,16 @@ export default function TourDetailView({ tourId, onBack }: TourDetailViewProps) 
     );
     if (!sanitizedTour) {
       return calculateMixedPrivateTourPricing({}, 0, 0, 1.0);
+    }
+    if (isAdminPreview && selectedDate && (wniCount > 0 || wnaCount > 0)) {
+      const effectiveMult = configuredHighSeasonRules.length > 0 ? 1.0 : selectedDateSurcharge.multiplier;
+      return calculateMixedPrivateTourPricing(
+        sanitizedTour,
+        wniCount,
+        wnaCount,
+        effectiveMult,
+        selectedDate
+      );
     }
     if (selectedDate && (wniCount > 0 || wnaCount > 0)) {
       if (serverQuote && serverQuote.wniCount === wniCount && serverQuote.wnaCount === wnaCount) {
@@ -343,7 +413,21 @@ export default function TourDetailView({ tourId, onBack }: TourDetailViewProps) 
       tierPreview: [],
       unavailableReasons: []
     };
-  }, [sanitizedTour, selectedDate, wniCount, wnaCount, serverQuote, selectedDateSurcharge.multiplier, baseStartingPricing]);
+  }, [
+    sanitizedTour,
+    isAdminPreview,
+    configuredHighSeasonRules.length,
+    selectedDate,
+    wniCount,
+    wnaCount,
+    serverQuote,
+    selectedDateSurcharge.multiplier,
+    baseStartingPricing
+  ]);
+
+  const effectivePricingError =
+    pricingError ||
+    (isAdminPreview && mixedPricing.vehicleConflict ? mixedPricing.vehicleConflict : null);
 
   const formatIDR = (amountIDR: number) => {
     const safeIDR = Math.round(Number(amountIDR) || 0);
@@ -390,16 +474,6 @@ export default function TourDetailView({ tourId, onBack }: TourDetailViewProps) 
     1,
     Math.min(100, Number(tour.publicPricing?.maxPax || tour.pricingConfig?.maxPax || 50))
   );
-
-  // Gallery list
-  const galleryImages = useMemo(() => {
-    const raw = [
-      ...(Array.isArray(tour.gallery) ? tour.gallery : []),
-      ...(Array.isArray(tour.images) ? tour.images : []),
-      tour.image || ''
-    ];
-    return Array.from(new Set(raw.filter((s) => typeof s === 'string' && s.trim().length > 0)));
-  }, [tour.gallery, tour.images, tour.image]);
 
   // Day-by-day itinerary parser
   const daysData: DayItinerary[] = (() => {
@@ -522,6 +596,9 @@ export default function TourDetailView({ tourId, onBack }: TourDetailViewProps) 
     !(wnaCount > 0 && !mixedPricing.wnaAvailable);
 
   const handleProceedToBooking = async () => {
+    if (isAdminPreview) {
+      return;
+    }
     if (!canProceedToForm) {
       const el = document.getElementById('booking-section');
       if (el) el.scrollIntoView({ behavior: 'smooth' });
@@ -717,12 +794,35 @@ export default function TourDetailView({ tourId, onBack }: TourDetailViewProps) 
   const similarTours = tours.filter((t) => t.id !== tour.id).slice(0, 3);
 
   return (
-    <div className="bg-[#F4F7F5] min-h-screen pt-20 pb-28 lg:pb-20">
+    <div className={`bg-[#F4F7F5] min-h-screen ${isAdminPreview ? 'pt-6 pb-16' : 'pt-20 pb-28 lg:pb-20'}`}>
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-6 sm:space-y-8">
-        {/* Compact Breadcrumb */}
-        <div className="pt-2">
-          <Breadcrumbs items={[{ label: 'Private Tours', page: 'tours' }, { label: tour.name }]} />
-        </div>
+        {isAdminPreview ? (
+          <div className="rounded-2xl border border-amber-300 bg-amber-50 px-4 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5">
+              <Eye className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
+              <div className="text-xs text-amber-950 space-y-0.5">
+                <p className="font-bold">
+                  MODE PREVIEW DRAFT — Status: {(tour.status || 'draft').toUpperCase()}
+                </p>
+                <p className="text-amber-800">
+                  Halaman ini hanya tampil untuk Admin. Penjualan publik masih nonaktif hingga foto asli diunggah, rentang kendaraan dikonfirmasi, dan status diubah menjadi Published.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={onBack}
+              className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-amber-900 hover:bg-amber-950 text-white text-xs font-semibold cursor-pointer whitespace-nowrap"
+            >
+              <X className="w-4 h-4" />
+              <span>Tutup Preview</span>
+            </button>
+          </div>
+        ) : (
+          <div className="pt-2">
+            <Breadcrumbs items={[{ label: 'Private Tours', page: 'tours' }, { label: tour.name }]} />
+          </div>
+        )}
 
         {/* 1. REDESIGNED COMPACT HERO BANNER */}
         <TourHeroBanner
@@ -732,7 +832,7 @@ export default function TourDetailView({ tourId, onBack }: TourDetailViewProps) 
           durationLabel={tour.duration}
           locationLabel={tour.location}
           subtitle={tour.description}
-          backLabel="Semua Paket"
+          backLabel={isAdminPreview ? 'Tutup Preview' : 'Semua Paket'}
           onBack={onBack}
           wniStartingPriceFormatted={
             baseStartingPricing?.wniAvailable ? formatIDR(baseStartingPricing.wniUnitPriceIDR) : null
@@ -740,14 +840,50 @@ export default function TourDetailView({ tourId, onBack }: TourDetailViewProps) 
           wnaStartingPriceFormatted={
             baseStartingPricing?.wnaAvailable ? formatIDR(baseStartingPricing.wnaUnitPriceIDR) : null
           }
-          priceUnavailableLabel="Harga publik belum tersedia"
-          ctaLabel="Pilih Tanggal & Pesan"
+          priceUnavailableLabel={
+            isAdminPreview
+              ? 'Konfirmasi rentang kendaraan untuk mengaktifkan harga'
+              : 'Harga publik belum tersedia'
+          }
+          ctaLabel={isAdminPreview ? 'Penjualan Belum Aktif (Draft)' : 'Pilih Tanggal & Pesan'}
+          bookingDisabled={Boolean(isAdminPreview)}
           onBookClick={scrollToBooking}
+          emptyImageTitle="Foto Destinasi Asli Belum Diunggah"
+          emptyImageSubtitle={
+            isAdminPreview
+              ? 'Unggah foto asli destinasi melalui Admin Dashboard → Edit Produk → Galeri Foto.'
+              : 'Galeri foto destinasi sedang disiapkan oleh tim Smart Journey.'
+          }
           onOpenLightbox={(idx) => {
             setLightboxIdx(idx);
             setIsLightboxOpen(true);
           }}
         />
+
+        {isAdminPreview &&
+          galleryImages.length === 0 &&
+          Array.isArray(tour.galleryChecklist) &&
+          tour.galleryChecklist.length > 0 && (
+            <div className="rounded-2xl border border-dashed border-[#315B4F]/40 bg-white p-4 sm:p-5 space-y-2.5">
+              <div className="flex items-center gap-2 text-xs font-bold text-[#315B4F]">
+                <ImageIcon className="w-4 h-4" />
+                <span>Daftar Foto Asli Destinasi yang Perlu Diunggah ({tour.galleryChecklist.length} Foto)</span>
+              </div>
+              <p className="text-xs text-gray-600">
+                Belum ada foto yang diunggah. Tidak ada gambar palsu atau ilustrasi AI yang digunakan. Unggah foto asli melalui sistem upload gambar di Editor Produk:
+              </p>
+              <ol className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2 text-xs">
+                {tour.galleryChecklist.map((item, idx) => (
+                  <li
+                    key={`${item}-${idx}`}
+                    className="rounded-xl border border-gray-200 bg-[#F8FAF9] px-3 py-2 text-gray-700 font-medium"
+                  >
+                    {idx + 1}. {item}
+                  </li>
+                ))}
+              </ol>
+            </div>
+          )}
 
         {/* 2. BOOKING MODULE + FULL DETAIL SECTIONS WITH STICKY FLOATING TOUR SUMMARY */}
         <BookingConfigurator
@@ -769,8 +905,16 @@ export default function TourDetailView({ tourId, onBack }: TourDetailViewProps) 
           pricing={mixedPricing}
           formatIDR={formatIDR}
           isPricingLoading={isPricingLoading}
-          pricingError={pricingError}
+          pricingError={effectivePricingError}
           onProceed={handleProceedToBooking}
+          isProceedDisabled={Boolean(isAdminPreview)}
+          labels={
+            isAdminPreview
+              ? {
+                  proceedButtonLabel: 'Penjualan Belum Aktif (Mode Preview Draft)'
+                }
+              : undefined
+          }
           tourMeta={{
             name: tour.name,
             image: galleryImages[0] || tour.image,
@@ -802,13 +946,27 @@ export default function TourDetailView({ tourId, onBack }: TourDetailViewProps) 
                   <h3 className="text-sm font-bold text-[#315B4F] uppercase tracking-wider">
                     Highlight Utama
                   </h3>
-                  <ul className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                    {tour.highlights.map((highlight, idx) => (
-                      <li key={idx} className="flex items-start gap-2 text-sm text-gray-700">
-                        <Check className="w-4 h-4 text-[#315B4F] shrink-0 mt-0.5" />
-                        <span>{highlight}</span>
-                      </li>
-                    ))}
+                  <ul className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    {tour.highlights.map((highlight, idx) => {
+                      const sepIdx = highlight.indexOf(' — ');
+                      const hTitle = sepIdx > 0 ? highlight.slice(0, sepIdx) : '';
+                      const hDesc = sepIdx > 0 ? highlight.slice(sepIdx + 3) : highlight;
+                      return (
+                        <li key={idx} className="flex items-start gap-2.5 text-sm text-gray-700">
+                          <Check className="w-4 h-4 text-[#315B4F] shrink-0 mt-0.5" />
+                          <span>
+                            {hTitle ? (
+                              <>
+                                <strong className="font-semibold text-gray-900">{hTitle}</strong>
+                                <span className="block text-xs text-gray-600 mt-0.5">{hDesc}</span>
+                              </>
+                            ) : (
+                              hDesc
+                            )}
+                          </span>
+                        </li>
+                      );
+                    })}
                   </ul>
                 </div>
               )}
@@ -1059,45 +1217,47 @@ export default function TourDetailView({ tourId, onBack }: TourDetailViewProps) 
       </div>
 
       {/* Mobile Sticky Bottom Bar + Expandable Summary Sheet */}
-      <BookingStickyBar
-        summaryText={stickySummaryText}
-        totalFormatted={
-          canProceedToForm
-            ? formatIDR(mixedPricing.totalPriceIDR)
-            : baseStartingPricing?.wniAvailable
-              ? `Mulai ${formatIDR(baseStartingPricing.wniUnitPriceIDR)}`
-              : 'Harga belum tersedia'
-        }
-        ctaLabel={canProceedToForm ? 'Lanjutkan' : 'Pilih Tanggal'}
-        onCtaClick={canProceedToForm ? handleProceedToBooking : scrollToBooking}
-        summaryDetails={{
-          tourName: tour.name,
-          image: galleryImages[0] || tour.image,
-          category: tour.category || 'Private Tour',
-          duration: tour.duration,
-          dateLabel: selectedDate || 'Belum dipilih',
-          participantLabel:
-            mixedPricing.totalPax > 0
-              ? wniCount > 0
-                ? `${wniCount} WNI (${mixedPricing.totalPax} orang)`
-                : `${wnaCount} WNA (${mixedPricing.totalPax} orang)`
-              : 'Belum dipilih',
-          wniStartingPriceFormatted: baseStartingPricing?.wniAvailable
-            ? formatIDR(baseStartingPricing.wniUnitPriceIDR)
-            : null,
-          wnaStartingPriceFormatted: baseStartingPricing?.wnaAvailable
-            ? formatIDR(baseStartingPricing.wnaUnitPriceIDR)
-            : null,
-          statusLabel: isPricingLoading
-            ? 'Menghitung...'
-            : pricingError
-              ? 'Gagal memuat tarif'
-              : mixedPricing.pricingPublished
-                ? 'Tersedia'
-                : 'Belum dipublikasikan',
-          highlights: Array.isArray(tour.highlights) ? tour.highlights : []
-        }}
-      />
+      {!isAdminPreview && (
+        <BookingStickyBar
+          summaryText={stickySummaryText}
+          totalFormatted={
+            canProceedToForm
+              ? formatIDR(mixedPricing.totalPriceIDR)
+              : baseStartingPricing?.wniAvailable
+                ? `Mulai ${formatIDR(baseStartingPricing.wniUnitPriceIDR)}`
+                : 'Harga belum tersedia'
+          }
+          ctaLabel={canProceedToForm ? 'Lanjutkan' : 'Pilih Tanggal'}
+          onCtaClick={canProceedToForm ? handleProceedToBooking : scrollToBooking}
+          summaryDetails={{
+            tourName: tour.name,
+            image: galleryImages[0] || tour.image,
+            category: tour.category || 'Private Tour',
+            duration: tour.duration,
+            dateLabel: selectedDate || 'Belum dipilih',
+            participantLabel:
+              mixedPricing.totalPax > 0
+                ? wniCount > 0
+                  ? `${wniCount} WNI (${mixedPricing.totalPax} orang)`
+                  : `${wnaCount} WNA (${mixedPricing.totalPax} orang)`
+                : 'Belum dipilih',
+            wniStartingPriceFormatted: baseStartingPricing?.wniAvailable
+              ? formatIDR(baseStartingPricing.wniUnitPriceIDR)
+              : null,
+            wnaStartingPriceFormatted: baseStartingPricing?.wnaAvailable
+              ? formatIDR(baseStartingPricing.wnaUnitPriceIDR)
+              : null,
+            statusLabel: isPricingLoading
+              ? 'Menghitung...'
+              : effectivePricingError
+                ? 'Gagal memuat tarif'
+                : mixedPricing.pricingPublished
+                  ? 'Tersedia'
+                  : 'Belum dipublikasikan',
+            highlights: Array.isArray(tour.highlights) ? tour.highlights : []
+          }}
+        />
+      )}
 
       {/* Lightbox */}
       {isLightboxOpen && galleryImages.length > 0 && (

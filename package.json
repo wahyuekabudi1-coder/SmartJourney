@@ -20,6 +20,7 @@
     "lint": "tsc --noEmit",
     "migrate:mongo": "tsx server/db/migrations/migrate-to-mongodb.ts",
     "clean:tour-catalog": "tsx scripts/clean-tour-catalog.ts",
+    "create:ts-bromo-tour": "tsx scripts/create-ts-bromo-tour.ts",
     "test": "tsx scripts/verify-mongodb-isolation.ts"
   },
   "dependencies": {

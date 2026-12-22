@@ -13,8 +13,11 @@ export interface TourEntity {
   description: string;
   category: string;
   subcategory?: string;
+  location?: string;
   days: number;
   nights: number;
+  durationDays?: number;
+  durationNights?: number;
   duration: string;
   startingPrice: number;
   startingPriceIDR: number;
@@ -25,6 +28,7 @@ export interface TourEntity {
   reviewCount: number;
   image: string;
   gallery?: string[];
+  galleryChecklist?: string[];
   highlights: string[];
   itinerary: any[];
   includes?: string[];
@@ -71,6 +75,15 @@ function asObject<T = any>(val: any): T | null {
   return null;
 }
 
+export function normalizeTourNameForDuplicateCheck(name: string): string {
+  return String(name || '')
+    .normalize('NFKC')
+    .replace(/[–—-]/g, '-')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
 function docToTour(doc: any): TourEntity {
   const statusStr = String(doc.status || 'published').toLowerCase();
   const normalizedStatus =
@@ -84,6 +97,8 @@ function docToTour(doc: any): TourEntity {
   const wniPrice = Number(doc.wniPrice ?? doc.startingPriceIDR) || 0;
   const wnaPriceIDR = Number(doc.wnaPriceIDR) || 0;
   const wnaPrice = Number(doc.wnaPrice ?? doc.startingPrice) || 0;
+  const days = Number(doc.days ?? doc.durationDays) || 1;
+  const nights = doc.nights !== undefined ? Number(doc.nights) : Number(doc.durationNights) || 0;
 
   return {
     id: doc.id,
@@ -91,9 +106,12 @@ function docToTour(doc: any): TourEntity {
     description: doc.description || '',
     category: doc.category || 'Private Tour',
     subcategory: doc.subcategory || undefined,
-    days: Number(doc.days) || 1,
-    nights: Number(doc.nights) || 0,
-    duration: doc.duration || `${doc.days || 1}D`,
+    location: doc.location || undefined,
+    days,
+    nights,
+    durationDays: days,
+    durationNights: nights,
+    duration: doc.duration || `${days}D`,
     startingPrice: Number(doc.startingPrice) || wnaPrice || 0,
     startingPriceIDR: Number(doc.startingPriceIDR) || wniPrice || 0,
     wniPrice,
@@ -103,6 +121,7 @@ function docToTour(doc: any): TourEntity {
     reviewCount: Number(doc.reviewCount) || 0,
     image: doc.image || '',
     gallery: asArray<string>(doc.gallery),
+    galleryChecklist: asArray<string>(doc.galleryChecklist),
     highlights: asArray<string>(doc.highlights),
     itinerary: asArray<any>(doc.itinerary),
     includes: asArray<string>(doc.includes),
@@ -151,6 +170,23 @@ export class ToursRepository {
     return doc ? docToTour(doc) : null;
   }
 
+  async findDuplicateByNameOrId(id?: string, name?: string, excludeId?: string): Promise<TourEntity | null> {
+    const col = await this.col();
+    const docs = await col.find({ isDeleted: { $ne: true } }, { projection: { _id: 0 } }).toArray();
+    const targetId = id ? assertSafeString(id, 'id') : '';
+    const targetNameNorm = name ? normalizeTourNameForDuplicateCheck(name) : '';
+    const skipId = excludeId ? assertSafeString(excludeId, 'excludeId') : '';
+
+    for (const doc of docs) {
+      if (skipId && doc.id === skipId) continue;
+      if (targetId && doc.id === targetId) return docToTour(doc);
+      if (targetNameNorm && normalizeTourNameForDuplicateCheck(doc.name || '') === targetNameNorm) {
+        return docToTour(doc);
+      }
+    }
+    return null;
+  }
+
   async create(tour: Partial<TourEntity>): Promise<TourEntity> {
     const col = await this.col();
     const now = new Date().toISOString();
@@ -165,6 +201,8 @@ export class ToursRepository {
         : wniPriceIDR > 0
           ? Math.round(wniPriceIDR / 16000)
           : Number(tour.startingPrice) || Number(tour.wnaPrice) || 0;
+    const days = Number(tour.days ?? tour.durationDays) || 1;
+    const nights = tour.nights !== undefined ? Number(tour.nights) : Number(tour.durationNights) || 0;
 
     const doc: TourEntity = {
       id,
@@ -173,9 +211,12 @@ export class ToursRepository {
       description: tour.description || '',
       category: tour.category || 'Private Tour',
       subcategory: tour.subcategory || undefined,
-      days: Number(tour.days) || 1,
-      nights: Number(tour.nights) || 0,
-      duration: tour.duration || `${tour.days || 1}D`,
+      location: tour.location || undefined,
+      days,
+      nights,
+      durationDays: days,
+      durationNights: nights,
+      duration: tour.duration || `${days}D`,
       startingPrice: derivedUSD,
       startingPriceIDR: wniPriceIDR,
       wniPrice: wniPriceIDR,
@@ -185,6 +226,7 @@ export class ToursRepository {
       reviewCount: Number(tour.reviewCount) || 0,
       image: tour.image || '',
       gallery: asArray<string>(tour.gallery),
+      galleryChecklist: asArray<string>(tour.galleryChecklist),
       highlights: asArray<string>(tour.highlights),
       itinerary: asArray<any>(tour.itinerary),
       includes: asArray<string>(tour.includes),
@@ -239,6 +281,18 @@ export class ToursRepository {
 
     const nextPricingConfig =
       tour.pricingConfig !== undefined ? tour.pricingConfig : existing.pricingConfig;
+    const nextDays =
+      tour.days !== undefined
+        ? Number(tour.days)
+        : tour.durationDays !== undefined
+          ? Number(tour.durationDays)
+          : existing.days;
+    const nextNights =
+      tour.nights !== undefined
+        ? Number(tour.nights)
+        : tour.durationNights !== undefined
+          ? Number(tour.durationNights)
+          : existing.nights;
 
     const updateDoc: Partial<TourEntity> = {
       name: tour.name !== undefined ? tour.name : existing.name,
@@ -246,8 +300,11 @@ export class ToursRepository {
       description: tour.description !== undefined ? tour.description : existing.description,
       category: tour.category !== undefined ? tour.category : existing.category,
       subcategory: tour.subcategory !== undefined ? tour.subcategory : existing.subcategory,
-      days: tour.days !== undefined ? Number(tour.days) : existing.days,
-      nights: tour.nights !== undefined ? Number(tour.nights) : existing.nights,
+      location: tour.location !== undefined ? tour.location : existing.location,
+      days: nextDays,
+      nights: nextNights,
+      durationDays: nextDays,
+      durationNights: nextNights,
       duration: tour.duration !== undefined ? tour.duration : existing.duration,
       startingPrice: derivedUSD,
       startingPriceIDR: wniPriceIDR,
@@ -258,6 +315,10 @@ export class ToursRepository {
       reviewCount: tour.reviewCount !== undefined ? Number(tour.reviewCount) : existing.reviewCount,
       image: tour.image !== undefined ? tour.image : existing.image,
       gallery: tour.gallery !== undefined ? asArray(tour.gallery) : existing.gallery || [],
+      galleryChecklist:
+        tour.galleryChecklist !== undefined
+          ? asArray(tour.galleryChecklist)
+          : existing.galleryChecklist || [],
       highlights: tour.highlights !== undefined ? asArray(tour.highlights) : existing.highlights,
       itinerary: tour.itinerary !== undefined ? asArray(tour.itinerary) : existing.itinerary,
       includes: tour.includes !== undefined ? asArray(tour.includes) : existing.includes || [],

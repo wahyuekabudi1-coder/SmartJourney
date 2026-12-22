@@ -12,6 +12,7 @@ import {
   Eye,
   FileText,
   AlertCircle,
+  AlertTriangle,
   ChevronDown,
   ChevronUp,
   Sparkles,
@@ -19,7 +20,9 @@ import {
   Users,
   MapPin,
   Clock,
-  SlidersHorizontal
+  SlidersHorizontal,
+  Car,
+  Calendar
 } from 'lucide-react';
 import type { Tour } from '../../types';
 import type { Trip as ShareTourTrip } from '../../sharetour/types';
@@ -35,11 +38,15 @@ import {
   type CostUnitType,
   type PricingMethod,
   type TieredPriceRule,
+  type VehicleCapacityRule,
+  type HighSeasonSurchargeRule,
   COST_UNIT_LABELS,
   COST_COMPONENT_TEMPLATES,
   SIMULATION_PAX_POINTS,
   createDefaultPricingConfig,
+  detectVehicleCapacityConflicts,
   validatePricingConfig,
+  validateTourForPublishing,
   calculateServicePricing,
   generatePricingSimulation
 } from '../../utils/servicePricingEngine';
@@ -69,6 +76,7 @@ interface ServiceWizardProps {
   onCancel: () => void;
   onSaveTour?: (tour: Tour, isEdit: boolean) => Promise<void>;
   onSaveTrip?: (trip: Partial<ShareTourTrip>, isEdit: boolean) => Promise<void>;
+  onPreviewTour?: (tour: Tour) => void;
   triggerToast: (msg: string) => void;
 }
 
@@ -76,6 +84,7 @@ const formatIDR = (val: number) =>
   `Rp ${Math.round(Number(val) || 0).toLocaleString('id-ID')}`;
 
 const TOUR_CATEGORIES = [
+  'Java',
   'East Java',
   'Bali',
   'Yogyakarta',
@@ -102,6 +111,8 @@ function buildInitialPricing(
       ...createDefaultPricingConfig(750000, 950000),
       ...existing,
       costComponents: Array.isArray(existing.costComponents) ? existing.costComponents : [],
+      vehicleCapacityRules: Array.isArray(existing.vehicleCapacityRules) ? existing.vehicleCapacityRules : [],
+      highSeasonRules: Array.isArray(existing.highSeasonRules) ? existing.highSeasonRules : [],
       tiers: Array.isArray(existing.tiers) ? existing.tiers : []
     };
   }
@@ -195,6 +206,7 @@ export default function ServiceWizard({
   onCancel,
   onSaveTour,
   onSaveTrip,
+  onPreviewTour,
   triggerToast
 }: ServiceWizardProps) {
   const isEdit = Boolean(initialTour || initialTrip);
@@ -225,9 +237,9 @@ export default function ServiceWizard({
 
   // --- TAHAP 1: INFORMASI SERVIS ---
   const [name, setName] = useState<string>(initialTour?.name || initialTrip?.title || '');
-  const [category, setCategory] = useState<string>(initialTour?.category || initialTrip?.category || 'East Java');
+  const [category, setCategory] = useState<string>(initialTour?.category || initialTrip?.category || 'Java');
   const [subcategory, setSubcategory] = useState<string>(entity?.subcategory || '');
-  const [location, setLocation] = useState<string>(entity?.location || 'Surabaya / Malang, Jawa Timur');
+  const [location, setLocation] = useState<string>(entity?.location || 'Probolinggo, Jawa Timur, Indonesia');
   const [durationDays, setDurationDays] = useState<number>(() =>
     entity?.durationDays || parseTourDays(entity?.duration || '1 Hari') || 1
   );
@@ -237,10 +249,13 @@ export default function ServiceWizard({
   const initialCoverRaw = initialTour?.image || initialTrip?.coverImage || (initialTrip as any)?.image || '';
   const initialNormalizedGallery = normalizeGalleryWithCover(
     Array.isArray(entity?.gallery) ? entity.gallery : [],
-    initialCoverRaw || (isEdit ? '' : '/bromo.png')
+    initialCoverRaw || ''
   );
   const [image, setImage] = useState<string>(initialNormalizedGallery[0] || '');
   const [gallery, setGallery] = useState<string[]>(initialNormalizedGallery);
+  const galleryChecklist: string[] = Array.isArray(initialTour?.galleryChecklist)
+    ? initialTour!.galleryChecklist!
+    : [];
   const [galleryUploadState, setGalleryUploadState] = useState<GalleryUploadState>({
     isUploading: false,
     failedCount: 0,
@@ -291,6 +306,7 @@ export default function ServiceWizard({
   // --- TAHAP 4: PREVIEW & SIMULASI ---
   const [previewNat, setPreviewNat] = useState<'WNI' | 'WNA'>('WNI');
   const [customSimPax, setCustomSimPax] = useState<string>('');
+  const [simDepartureDate, setSimDepartureDate] = useState<string>('');
 
   // Styling tokens
   const surface = isDark ? 'bg-neutral-900 border-neutral-800 text-neutral-100' : 'bg-white border-neutral-200/90 text-neutral-900';
@@ -302,26 +318,152 @@ export default function ServiceWizard({
   const mutedText = isDark ? 'text-neutral-400' : 'text-neutral-500';
 
   // Live Pricing Computations
-  const pricingValidation = useMemo(() => validatePricingConfig(pricingConfig), [pricingConfig]);
-  const quickCheckResult = useMemo(
-    () => calculateServicePricing(pricingConfig, quickCheckPax, quickCheckNat, 1.0),
-    [pricingConfig, quickCheckPax, quickCheckNat]
+  const pricingValidation = useMemo(
+    () => validatePricingConfig(pricingConfig, { requireConfirmedVehicleRanges: false }),
+    [pricingConfig]
   );
-  const costSample2Wni = useMemo(() => calculateServicePricing(pricingConfig, 2, 'WNI', 1.0), [pricingConfig]);
-  const costSample6Wni = useMemo(() => calculateServicePricing(pricingConfig, 6, 'WNI', 1.0), [pricingConfig]);
-  const costSample2Wna = useMemo(() => calculateServicePricing(pricingConfig, 2, 'WNA', 1.0), [pricingConfig]);
+  const vehicleConflictReport = useMemo(
+    () => detectVehicleCapacityConflicts(pricingConfig.vehicleCapacityRules),
+    [pricingConfig.vehicleCapacityRules]
+  );
+  const quickCheckResult = useMemo(
+    () => calculateServicePricing(pricingConfig, quickCheckPax, quickCheckNat, 1.0, simDepartureDate || null),
+    [pricingConfig, quickCheckPax, quickCheckNat, simDepartureDate]
+  );
+  const costSample2Wni = useMemo(
+    () => calculateServicePricing(pricingConfig, 2, 'WNI', 1.0, simDepartureDate || null),
+    [pricingConfig, simDepartureDate]
+  );
+  const costSample6Wni = useMemo(
+    () => calculateServicePricing(pricingConfig, 6, 'WNI', 1.0, simDepartureDate || null),
+    [pricingConfig, simDepartureDate]
+  );
+  const costSample2Wna = useMemo(
+    () => calculateServicePricing(pricingConfig, 2, 'WNA', 1.0, simDepartureDate || null),
+    [pricingConfig, simDepartureDate]
+  );
 
   const simulationRows = useMemo(() => {
+    const maxP = Number(pricingConfig.maxPax) || 100;
+    const basePts = maxP <= 25
+      ? Array.from({ length: maxP }, (_, idx) => idx + 1)
+      : SIMULATION_PAX_POINTS;
     const customPaxNum = Math.floor(Number(customSimPax));
     const paxList =
-      customPaxNum >= 1 && customPaxNum <= 200 && !SIMULATION_PAX_POINTS.includes(customPaxNum)
-        ? [...SIMULATION_PAX_POINTS, customPaxNum].sort((a, b) => a - b)
-        : SIMULATION_PAX_POINTS;
-    return generatePricingSimulation(pricingConfig, previewNat, paxList, 1.0);
-  }, [pricingConfig, previewNat, customSimPax]);
+      customPaxNum >= 1 && customPaxNum <= 200 && !basePts.includes(customPaxNum)
+        ? [...basePts, customPaxNum].sort((a, b) => a - b)
+        : basePts;
+    return generatePricingSimulation(pricingConfig, previewNat, paxList, 1.0, simDepartureDate || null);
+  }, [pricingConfig, previewNat, customSimPax, simDepartureDate]);
 
   const startingWni = useMemo(() => calculateServicePricing(pricingConfig, 1, 'WNI', 1.0), [pricingConfig]);
   const startingWna = useMemo(() => calculateServicePricing(pricingConfig, 1, 'WNA', 1.0), [pricingConfig]);
+
+  const publishReadiness = useMemo(() => {
+    const normalizedSaveGallery = normalizeGalleryWithCover(gallery, image);
+    return validateTourForPublishing({
+      name: name.trim(),
+      category,
+      location: location.trim(),
+      duration: formatTourDuration(durationDays, durationNights),
+      description: description.trim(),
+      image: normalizedSaveGallery[0] || '',
+      gallery: normalizedSaveGallery,
+      highlights: highlights.map((s) => s.trim()).filter(Boolean),
+      itinerary: itinerary.filter((i) => i.title.trim() || i.description.trim()),
+      includes: includes.map((s) => s.trim()).filter(Boolean),
+      excludes: excludes.map((s) => s.trim()).filter(Boolean),
+      faq: faqs.filter((f) => f.question.trim() && f.answer.trim()),
+      pricingConfig: !isLegacyProduct || convertLegacyToDynamic ? pricingConfig : null,
+      startingPriceIDR: legacySnapshotWni,
+      wniPrice: legacySnapshotWni
+    });
+  }, [
+    name,
+    category,
+    location,
+    durationDays,
+    durationNights,
+    description,
+    gallery,
+    image,
+    highlights,
+    itinerary,
+    includes,
+    excludes,
+    faqs,
+    pricingConfig,
+    isLegacyProduct,
+    convertLegacyToDynamic,
+    legacySnapshotWni
+  ]);
+
+  // Vehicle Capacity Rules helpers
+  const addVehicleCapacityRule = () => {
+    const newRule: VehicleCapacityRule = {
+      id: `veh-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      name: '',
+      participantCategory: 'all',
+      minPax: 1,
+      maxPax: 5,
+      costPerVehicleIDR: 0,
+      confirmed: false,
+      notes: ''
+    };
+    setPricingConfig((prev) => ({
+      ...prev,
+      vehicleCapacityRules: [...(prev.vehicleCapacityRules || []), newRule]
+    }));
+  };
+
+  const updateVehicleCapacityRule = (id: string, patch: Partial<VehicleCapacityRule>) => {
+    setPricingConfig((prev) => ({
+      ...prev,
+      vehicleCapacityRules: (prev.vehicleCapacityRules || []).map((r) =>
+        r.id === id ? { ...r, ...patch } : r
+      )
+    }));
+  };
+
+  const removeVehicleCapacityRule = (id: string) => {
+    setPricingConfig((prev) => ({
+      ...prev,
+      vehicleCapacityRules: (prev.vehicleCapacityRules || []).filter((r) => r.id !== id)
+    }));
+  };
+
+  // High Season Rules helpers
+  const addHighSeasonRule = () => {
+    const newRule: HighSeasonSurchargeRule = {
+      id: `hs-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      label: 'High Season',
+      startDate: '2026-12-25',
+      endDate: '2027-01-05',
+      surchargePerPaxWNI: 60000,
+      surchargePerPaxWNA: 100000,
+      active: true
+    };
+    setPricingConfig((prev) => ({
+      ...prev,
+      highSeasonRules: [...(prev.highSeasonRules || []), newRule]
+    }));
+  };
+
+  const updateHighSeasonRule = (id: string, patch: Partial<HighSeasonSurchargeRule>) => {
+    setPricingConfig((prev) => ({
+      ...prev,
+      highSeasonRules: (prev.highSeasonRules || []).map((r) =>
+        r.id === id ? { ...r, ...patch } : r
+      )
+    }));
+  };
+
+  const removeHighSeasonRule = (id: string) => {
+    setPricingConfig((prev) => ({
+      ...prev,
+      highSeasonRules: (prev.highSeasonRules || []).filter((r) => r.id !== id)
+    }));
+  };
 
   // Cost Component helpers
   const addCostComponent = () => {
@@ -443,6 +585,90 @@ export default function ServiceWizard({
     setStep(nextStep);
   };
 
+  // Build live Tour object for saving or Draft Preview
+  const buildDraftTourObject = (publishStatus: 'draft' | 'published'): Tour => {
+    const normalizedSaveGallery = normalizeGalleryWithCover(gallery, image);
+    const finalCoverUrl = normalizedSaveGallery[0] || '';
+    const shouldApplyDynamicPricing = !isLegacyProduct || convertLegacyToDynamic;
+    const formattedDuration =
+      initialTour?.duration &&
+      durationDays === (initialTour.durationDays ?? initialTour.days) &&
+      durationNights === (initialTour.durationNights ?? initialTour.nights)
+        ? initialTour.duration
+        : formatTourDuration(durationDays, durationNights);
+    const cleanHighlights = highlights.map((s) => s.trim()).filter(Boolean);
+    const cleanIncludes = includes.map((s) => s.trim()).filter(Boolean);
+    const cleanExcludes = excludes.map((s) => s.trim()).filter(Boolean);
+    const cleanFacilities = facilities.map((s) => s.trim()).filter(Boolean);
+    const cleanWhatToBring = whatToBring.map((s) => s.trim()).filter(Boolean);
+    const cleanFaqs = faqs.filter((f) => f.question.trim() && f.answer.trim());
+
+    const groupedMap = new Map<number, { day: number; title: string; activities: { time: string; title: string; description: string }[] }>();
+    for (const entry of itinerary) {
+      if (!entry.title.trim() && !entry.description.trim()) continue;
+      const d = Math.max(1, Number(entry.day) || 1);
+      if (!groupedMap.has(d)) {
+        groupedMap.set(d, { day: d, title: `Hari ${d}`, activities: [] });
+      }
+      groupedMap.get(d)!.activities.push({
+        time: entry.time.trim(),
+        title: entry.title.trim() || 'Aktivitas Wisata',
+        description: entry.description.trim()
+      });
+    }
+    const structuredItinerary = Array.from(groupedMap.values()).sort((a, b) => a.day - b.day);
+
+    const refWni = shouldApplyDynamicPricing
+      ? Math.round(startingWni.pricePerPersonIDR || startingWni.totalSellingIDR || 0)
+      : legacySnapshotWni;
+    const refWna = shouldApplyDynamicPricing
+      ? Math.round(startingWna.pricePerPersonIDR || startingWna.totalSellingIDR || 0)
+      : legacySnapshotWna || refWni;
+    const refUsd = shouldApplyDynamicPricing
+      ? (refWni > 0 ? Math.round(refWni / 16000) : 0)
+      : (initialTour?.startingPrice ?? initialTrip?.startingPrice ?? (refWni > 0 ? Math.round(refWni / 16000) : 0));
+
+    return {
+      ...(initialTour || {}),
+      id: initialTour?.id || `tour-${Date.now()}`,
+      name: name.trim(),
+      category: category as any,
+      subcategory: subcategory.trim() || undefined,
+      location: location.trim(),
+      duration: formattedDuration,
+      days: durationDays,
+      nights: durationNights,
+      durationDays,
+      durationNights,
+      rating: initialTour?.rating ?? 5.0,
+      reviewCount: initialTour?.reviewCount ?? 0,
+      startingPrice: refUsd,
+      startingPriceIDR: refWni,
+      wniPrice: refWni,
+      wnaPriceIDR: refWna > 0 ? refWna : undefined,
+      wnaPrice: refWna > 0 ? Math.round(refWna / 16000) : refUsd,
+      image: finalCoverUrl,
+      gallery: normalizedSaveGallery,
+      galleryChecklist: galleryChecklist.length > 0 ? galleryChecklist : undefined,
+      description: description.trim() || `Paket wisata privat ${name.trim()} bersama Smart Journey.`,
+      highlights: cleanHighlights,
+      itinerary: structuredItinerary as any,
+      includes: cleanIncludes,
+      excludes: cleanExcludes,
+      facilities: cleanFacilities,
+      whatToBring: cleanWhatToBring,
+      pickupLocation: pickupLocation.trim() || undefined,
+      departureInfo: departureInfo.trim() || undefined,
+      additionalInfo: additionalInfo.trim() || undefined,
+      bookingInfo: bookingInfo.trim() || undefined,
+      faq: cleanFaqs,
+      pricingConfig: shouldApplyDynamicPricing
+        ? { ...pricingConfig, isPricingDraft: publishStatus !== 'published' }
+        : undefined,
+      status: publishStatus
+    };
+  };
+
   // Save handler (Draft or Published)
   const handleSave = async (publishStatus: 'draft' | 'published') => {
     setErrorBanner(null);
@@ -459,8 +685,8 @@ export default function ServiceWizard({
     }
 
     const normalizedSaveGallery = normalizeGalleryWithCover(gallery, image);
-    if (normalizedSaveGallery.length === 0) {
-      setErrorBanner('Minimal 1 foto utama (cover) wajib diunggah sebelum menyimpan paket.');
+    if (publishStatus === 'published' && normalizedSaveGallery.length === 0) {
+      setErrorBanner('Minimal 1 foto destinasi asli wajib diunggah sebelum mempublikasikan paket. Untuk sementara Anda dapat menyimpan sebagai Draft.');
       setStep(1);
       return;
     }
@@ -474,12 +700,23 @@ export default function ServiceWizard({
       setStep(1);
       return;
     }
-    const finalCoverUrl = normalizedSaveGallery[0];
+    const finalCoverUrl = normalizedSaveGallery[0] || '';
 
     const shouldApplyDynamicPricing = !isLegacyProduct || convertLegacyToDynamic;
-    if (shouldApplyDynamicPricing && !pricingValidation.valid) {
-      setErrorBanner(pricingValidation.errors[0]);
-      setStep(3);
+    if (shouldApplyDynamicPricing) {
+      const strictValidation = validatePricingConfig(pricingConfig, {
+        requireConfirmedVehicleRanges: publishStatus === 'published'
+      });
+      if (!strictValidation.valid) {
+        setErrorBanner(strictValidation.errors[0]);
+        setStep(publishStatus === 'published' && (vehicleConflictReport.hasConflicts || vehicleConflictReport.hasUnconfirmed) ? 2 : 3);
+        return;
+      }
+    }
+
+    if (publishStatus === 'published' && serviceKind === 'private-tour' && !publishReadiness.valid) {
+      setErrorBanner(publishReadiness.errors[0] || 'Produk belum memenuhi seluruh syarat publikasi.');
+      setStep(4);
       return;
     }
 
@@ -491,77 +728,43 @@ export default function ServiceWizard({
 
     setSaving(true);
     try {
-      const formattedDuration = formatTourDuration(durationDays, durationNights);
-      const cleanHighlights = highlights.map((s) => s.trim()).filter(Boolean);
-      const cleanIncludes = includes.map((s) => s.trim()).filter(Boolean);
-      const cleanExcludes = excludes.map((s) => s.trim()).filter(Boolean);
-      const cleanFacilities = facilities.map((s) => s.trim()).filter(Boolean);
-      const cleanWhatToBring = whatToBring.map((s) => s.trim()).filter(Boolean);
-      const cleanFaqs = faqs.filter((f) => f.question.trim() && f.answer.trim());
-
-      // Group itinerary into canonical Day structure used by frontend TourDetailView
-      const groupedMap = new Map<number, { day: number; title: string; activities: { time: string; title: string; description: string }[] }>();
-      for (const entry of itinerary) {
-        if (!entry.title.trim() && !entry.description.trim()) continue;
-        const d = Math.max(1, Number(entry.day) || 1);
-        if (!groupedMap.has(d)) {
-          groupedMap.set(d, { day: d, title: `Hari ${d}`, activities: [] });
-        }
-        groupedMap.get(d)!.activities.push({
-          time: entry.time.trim(),
-          title: entry.title.trim() || 'Aktivitas Wisata',
-          description: entry.description.trim()
-        });
-      }
-      const structuredItinerary = Array.from(groupedMap.values()).sort((a, b) => a.day - b.day);
-
-      const refWni = shouldApplyDynamicPricing
-        ? Math.round(startingWni.pricePerPersonIDR || startingWni.totalSellingIDR || 0)
-        : legacySnapshotWni;
-      const refWna = shouldApplyDynamicPricing
-        ? Math.round(startingWna.pricePerPersonIDR || startingWna.totalSellingIDR || refWni)
-        : legacySnapshotWna || refWni;
-      const refUsd = shouldApplyDynamicPricing
-        ? (refWni > 0 ? Math.round(refWni / 16000) : 0)
-        : (initialTour?.startingPrice ?? initialTrip?.startingPrice ?? (refWni > 0 ? Math.round(refWni / 16000) : 0));
-
       if (serviceKind === 'private-tour' && onSaveTour) {
-        const tourPayload: Tour = {
-          ...(initialTour || {}),
-          id: initialTour?.id || `tour-${Date.now()}`,
-          name: name.trim(),
-          category: category as any,
-          subcategory: subcategory.trim() || undefined,
-          location: location.trim(),
-          duration: formattedDuration,
-          durationDays,
-          durationNights,
-          rating: initialTour?.rating ?? 5.0,
-          reviewCount: initialTour?.reviewCount ?? 0,
-          startingPrice: refUsd,
-          startingPriceIDR: refWni,
-          wniPrice: refWni,
-          wnaPriceIDR: refWna,
-          wnaPrice: refWna > 0 ? Math.round(refWna / 16000) : refUsd,
-          image: finalCoverUrl,
-          gallery: normalizedSaveGallery,
-          description: description.trim() || `Paket wisata privat ${name.trim()} bersama Smart Journey.`,
-          highlights: cleanHighlights,
-          itinerary: structuredItinerary as any,
-          includes: cleanIncludes,
-          excludes: cleanExcludes,
-          facilities: cleanFacilities,
-          whatToBring: cleanWhatToBring,
-          pickupLocation: pickupLocation.trim() || undefined,
-          departureInfo: departureInfo.trim() || undefined,
-          additionalInfo: additionalInfo.trim() || undefined,
-          bookingInfo: bookingInfo.trim() || undefined,
-          faq: cleanFaqs,
-          pricingConfig: shouldApplyDynamicPricing ? pricingConfig : undefined,
-          status: publishStatus
-        };
+        const tourPayload = buildDraftTourObject(publishStatus);
         await onSaveTour(tourPayload, isEdit);
       } else if (serviceKind === 'open-trip' && onSaveTrip) {
+        const formattedDuration = formatTourDuration(durationDays, durationNights);
+        const cleanHighlights = highlights.map((s) => s.trim()).filter(Boolean);
+        const cleanIncludes = includes.map((s) => s.trim()).filter(Boolean);
+        const cleanExcludes = excludes.map((s) => s.trim()).filter(Boolean);
+        const cleanFacilities = facilities.map((s) => s.trim()).filter(Boolean);
+        const cleanWhatToBring = whatToBring.map((s) => s.trim()).filter(Boolean);
+        const cleanFaqs = faqs.filter((f) => f.question.trim() && f.answer.trim());
+
+        const groupedMap = new Map<number, { day: number; title: string; activities: { time: string; title: string; description: string }[] }>();
+        for (const entry of itinerary) {
+          if (!entry.title.trim() && !entry.description.trim()) continue;
+          const d = Math.max(1, Number(entry.day) || 1);
+          if (!groupedMap.has(d)) {
+            groupedMap.set(d, { day: d, title: `Hari ${d}`, activities: [] });
+          }
+          groupedMap.get(d)!.activities.push({
+            time: entry.time.trim(),
+            title: entry.title.trim() || 'Aktivitas Wisata',
+            description: entry.description.trim()
+          });
+        }
+        const structuredItinerary = Array.from(groupedMap.values()).sort((a, b) => a.day - b.day);
+
+        const refWni = shouldApplyDynamicPricing
+          ? Math.round(startingWni.pricePerPersonIDR || startingWni.totalSellingIDR || 0)
+          : legacySnapshotWni;
+        const refWna = shouldApplyDynamicPricing
+          ? Math.round(startingWna.pricePerPersonIDR || startingWna.totalSellingIDR || refWni)
+          : legacySnapshotWna || refWni;
+        const refUsd = shouldApplyDynamicPricing
+          ? (refWni > 0 ? Math.round(refWni / 16000) : 0)
+          : (initialTour?.startingPrice ?? initialTrip?.startingPrice ?? (refWni > 0 ? Math.round(refWni / 16000) : 0));
+
         const slug =
           initialTrip?.slug ||
           name
@@ -883,12 +1086,27 @@ export default function ServiceWizard({
             <div>
               <h3 className="text-sm font-bold flex items-center gap-2">
                 <ImageIcon className="h-4 w-4 text-amber-500" />
-                Foto Utama & Galeri (1–{MAX_TOUR_GALLERY_IMAGES} Foto)
+                Foto Utama &amp; Galeri (1–{MAX_TOUR_GALLERY_IMAGES} Foto Asli Destinasi)
               </h3>
               <p className={`text-xs mt-0.5 ${mutedText}`}>
-                Unggah 1–{MAX_TOUR_GALLERY_IMAGES} foto sekaligus. Foto #1 otomatis menjadi foto Cover utama.
+                Unggah foto asli destinasi (bukan ilustrasi AI). Foto #1 otomatis menjadi foto Cover utama. Draft dapat disimpan tanpa foto, namun minimal 1 foto asli wajib diunggah sebelum publikasi.
               </p>
             </div>
+
+            {galleryChecklist.length > 0 && (
+              <div className={`p-3.5 rounded-xl border text-xs space-y-2 ${isDark ? 'border-amber-500/30 bg-amber-950/20 text-amber-200' : 'border-amber-200 bg-amber-50/70 text-amber-900'}`}>
+                <p className="font-semibold">
+                  Daftar Kebutuhan Foto Destinasi ({gallery.length}/{galleryChecklist.length} terunggah):
+                </p>
+                <ol className="list-decimal list-inside grid grid-cols-1 sm:grid-cols-2 gap-1 text-[11px]">
+                  {galleryChecklist.map((slotLabel, idx) => (
+                    <li key={idx} className={gallery[idx] ? 'line-through opacity-70' : 'font-medium'}>
+                      {slotLabel}
+                    </li>
+                  ))}
+                </ol>
+              </div>
+            )}
 
             <OptimizedGalleryManager
               gallery={gallery}
@@ -899,7 +1117,7 @@ export default function ServiceWizard({
               uploadPrefix={serviceKind === 'open-trip' ? 'sharetour-gallery' : 'tour-gallery'}
               inputId={`wizard-gallery-upload-${serviceKind}`}
               isDark={isDark}
-              minPhotos={1}
+              minPhotos={0}
               onNotify={triggerToast}
               onUploadStateChange={setGalleryUploadState}
             />
@@ -1498,23 +1716,191 @@ export default function ServiceWizard({
             )}
 
             {/* Instant Modal Cost Summary Strip */}
-            {pricingConfig.costComponents.length > 0 && (
+            {(pricingConfig.costComponents.length > 0 || (pricingConfig.vehicleCapacityRules || []).length > 0) && (
               <div className={`mt-4 p-4 rounded-xl border ${subtleSurface} grid grid-cols-1 sm:grid-cols-3 gap-4`}>
                 <div>
                   <p className={`text-[11px] ${mutedText}`}>Estimasi Modal (2 Pax · WNI)</p>
-                  <p className="text-base font-bold tabular-nums mt-0.5">{formatIDR(costSample2Wni.totalModalIDR)}</p>
-                  <p className={`text-[11px] ${mutedText}`}>{costSample2Wni.vehicleUnitsSummary}</p>
+                  <p className="text-base font-bold tabular-nums mt-0.5">
+                    {costSample2Wni.vehicleConflict ? 'Konflik Rentang' : formatIDR(costSample2Wni.totalModalIDR)}
+                  </p>
+                  <p className={`text-[11px] ${costSample2Wni.vehicleConflict ? 'text-amber-600' : mutedText}`}>
+                    {costSample2Wni.vehicleConflict || costSample2Wni.vehicleUnitsSummary}
+                  </p>
                 </div>
                 <div>
                   <p className={`text-[11px] ${mutedText}`}>Estimasi Modal (6 Pax · WNI)</p>
-                  <p className="text-base font-bold tabular-nums mt-0.5">{formatIDR(costSample6Wni.totalModalIDR)}</p>
-                  <p className={`text-[11px] ${mutedText}`}>{costSample6Wni.vehicleUnitsSummary}</p>
+                  <p className="text-base font-bold tabular-nums mt-0.5">
+                    {costSample6Wni.vehicleConflict ? 'Konflik Rentang' : formatIDR(costSample6Wni.totalModalIDR)}
+                  </p>
+                  <p className={`text-[11px] ${costSample6Wni.vehicleConflict ? 'text-amber-600' : mutedText}`}>
+                    {costSample6Wni.vehicleConflict || costSample6Wni.vehicleUnitsSummary}
+                  </p>
                 </div>
                 <div>
                   <p className={`text-[11px] ${mutedText}`}>Estimasi Modal (2 Pax · WNA)</p>
-                  <p className="text-base font-bold tabular-nums mt-0.5">{formatIDR(costSample2Wna.totalModalIDR)}</p>
-                  <p className={`text-[11px] ${mutedText}`}>Otomatis sesuaikan komponen WNA</p>
+                  <p className="text-base font-bold tabular-nums mt-0.5">
+                    {costSample2Wna.vehicleConflict ? 'Konflik Rentang' : formatIDR(costSample2Wna.totalModalIDR)}
+                  </p>
+                  <p className={`text-[11px] ${costSample2Wna.vehicleConflict ? 'text-amber-600' : mutedText}`}>
+                    {costSample2Wna.vehicleConflict || costSample2Wna.vehicleUnitsSummary}
+                  </p>
                 </div>
+              </div>
+            )}
+          </div>
+
+          {/* Vehicle Capacity Tiers (Editable by Admin + Overlap & Confirmation Guard) */}
+          <div className={`p-5 sm:p-6 rounded-2xl border ${surface} space-y-4`}>
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-bold flex items-center gap-2">
+                  <Car className="h-4 w-4 text-[#315B4F] dark:text-[#D6B16D]" />
+                  Rentang Kapasitas Kendaraan (Opsional / Khusus Multi-Armada)
+                </h3>
+                <p className={`text-xs mt-0.5 ${mutedText}`}>
+                  Atur jenis &amp; biaya kendaraan berdasarkan jumlah peserta dan kategori WNI/WNA. Rentang yang tumpang tindih atau belum dikonfirmasi akan memblokir publikasi agar tidak terjadi salah hitung.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={addVehicleCapacityRule}
+                className="px-3.5 py-2 rounded-xl bg-[#315B4F] hover:bg-[#274a40] text-white text-xs font-semibold flex items-center gap-1.5 shrink-0 cursor-pointer"
+              >
+                <Plus className="h-3.5 w-3.5" /> Tambah Rentang Kendaraan
+              </button>
+            </div>
+
+            {(vehicleConflictReport.hasConflicts || vehicleConflictReport.hasUnconfirmed) &&
+              (pricingConfig.vehicleCapacityRules || []).length > 0 && (
+                <div className={`p-4 rounded-xl border text-xs space-y-2 ${isDark ? 'border-amber-500/40 bg-amber-950/30 text-amber-200' : 'border-amber-300 bg-amber-50 text-amber-900'}`}>
+                  <p className="font-bold flex items-center gap-1.5">
+                    <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600" />
+                    Perhatian: Rentang Kapasitas Kendaraan Membutuhkan Konfirmasi Admin
+                  </p>
+                  {vehicleConflictReport.conflicts.map((c, idx) => (
+                    <p key={`vc-${idx}`} className="leading-relaxed">• {c.message}</p>
+                  ))}
+                  {vehicleConflictReport.invalidRules.map((msg, idx) => (
+                    <p key={`vi-${idx}`} className="leading-relaxed">• {msg}</p>
+                  ))}
+                  {vehicleConflictReport.unconfirmedRules.length > 0 && (
+                    <p className="font-medium">
+                      • {vehicleConflictReport.unconfirmedRules.length} aturan belum dicentang <strong>Terkonfirmasi</strong>. Produk tetap dapat disimpan sebagai Draft, namun publikasi &amp; penjualan diblokir sampai semua rentang tidak tumpang tindih dan terkonfirmasi.
+                    </p>
+                  )}
+                </div>
+              )}
+
+            {(pricingConfig.vehicleCapacityRules || []).length === 0 ? (
+              <div className={`p-5 rounded-xl border border-dashed text-center text-xs ${mutedText}`}>
+                Belum ada aturan rentang kapasitas kendaraan khusus. Jika armada menggunakan komponen biaya standar di atas, biarkan bagian ini kosong.
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                {(pricingConfig.vehicleCapacityRules || []).map((rule) => (
+                  <div
+                    key={rule.id}
+                    className={`p-3.5 rounded-xl border space-y-3 ${
+                      !rule.confirmed
+                        ? isDark
+                          ? 'border-amber-500/40 bg-amber-950/15'
+                          : 'border-amber-200 bg-amber-50/40'
+                        : subtleSurface
+                    }`}
+                  >
+                    <div className="grid grid-cols-1 md:grid-cols-12 gap-2.5 items-end">
+                      <div className="md:col-span-3">
+                        <label className="text-[11px] font-semibold text-neutral-500 block mb-1">Nama Kendaraan</label>
+                        <input
+                          type="text"
+                          value={rule.name}
+                          onChange={(e) => updateVehicleCapacityRule(rule.id, { name: e.target.value })}
+                          placeholder="Contoh: Hiace / Transportasi Reguler"
+                          className={`w-full px-3 py-2 rounded-lg border text-xs ${inputCls}`}
+                        />
+                      </div>
+                      <div className="md:col-span-2">
+                        <label className="text-[11px] font-semibold text-neutral-500 block mb-1">Kategori</label>
+                        <select
+                          value={rule.participantCategory}
+                          onChange={(e) =>
+                            updateVehicleCapacityRule(rule.id, {
+                              participantCategory: e.target.value as 'all' | 'WNI' | 'WNA'
+                            })
+                          }
+                          className={`w-full px-2.5 py-2 rounded-lg border text-xs ${inputCls}`}
+                        >
+                          <option value="all">Semua (WNI &amp; WNA)</option>
+                          <option value="WNI">Khusus WNI</option>
+                          <option value="WNA">Khusus WNA</option>
+                        </select>
+                      </div>
+                      <div className="md:col-span-1">
+                        <label className="text-[11px] font-semibold text-neutral-500 block mb-1">Min</label>
+                        <input
+                          type="number"
+                          min={1}
+                          value={rule.minPax}
+                          onChange={(e) =>
+                            updateVehicleCapacityRule(rule.id, { minPax: Math.max(1, Number(e.target.value) || 1) })
+                          }
+                          className={`w-full px-2.5 py-2 rounded-lg border text-xs tabular-nums ${inputCls}`}
+                        />
+                      </div>
+                      <div className="md:col-span-1">
+                        <label className="text-[11px] font-semibold text-neutral-500 block mb-1">Max</label>
+                        <input
+                          type="number"
+                          min={1}
+                          value={rule.maxPax}
+                          onChange={(e) =>
+                            updateVehicleCapacityRule(rule.id, { maxPax: Math.max(1, Number(e.target.value) || 1) })
+                          }
+                          className={`w-full px-2.5 py-2 rounded-lg border text-xs tabular-nums ${inputCls}`}
+                        />
+                      </div>
+                      <div className="md:col-span-2">
+                        <label className="text-[11px] font-semibold text-neutral-500 block mb-1">Biaya / Unit (Rp)</label>
+                        <input
+                          type="number"
+                          min={0}
+                          step={10000}
+                          value={rule.costPerVehicleIDR}
+                          onChange={(e) =>
+                            updateVehicleCapacityRule(rule.id, {
+                              costPerVehicleIDR: Math.max(0, Number(e.target.value) || 0)
+                            })
+                          }
+                          className={`w-full px-2.5 py-2 rounded-lg border text-xs tabular-nums ${inputCls}`}
+                        />
+                      </div>
+                      <div className="md:col-span-3 flex items-center justify-between gap-2 pb-1">
+                        <label className="flex items-center gap-1.5 text-xs font-medium cursor-pointer select-none">
+                          <input
+                            type="checkbox"
+                            checked={rule.confirmed === true}
+                            onChange={(e) => updateVehicleCapacityRule(rule.id, { confirmed: e.target.checked })}
+                            className="rounded border-neutral-300 text-[#315B4F] focus:ring-[#315B4F]"
+                          />
+                          <span className={rule.confirmed ? 'text-emerald-700 dark:text-emerald-400' : 'text-amber-700 dark:text-amber-300'}>
+                            {rule.confirmed ? 'Terkonfirmasi' : 'Belum Konfirmasi'}
+                          </span>
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() => removeVehicleCapacityRule(rule.id)}
+                          className="p-1.5 rounded-lg text-neutral-400 hover:text-rose-600 cursor-pointer"
+                          title="Hapus aturan kendaraan"
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </button>
+                      </div>
+                    </div>
+                    {rule.notes && (
+                      <p className={`text-[11px] ${mutedText}`}>{rule.notes}</p>
+                    )}
+                  </div>
+                ))}
               </div>
             )}
           </div>
@@ -1850,6 +2236,119 @@ export default function ServiceWizard({
             )}
           </div>
 
+          {/* High Season Surcharge Rules Card (100% Editable by Admin) */}
+          <div className={`p-5 sm:p-6 rounded-2xl border ${surface} space-y-4`}>
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-bold flex items-center gap-2">
+                  <Calendar className="h-4 w-4 text-amber-500" />
+                  Pengaturan High Season (Tambahan per Peserta)
+                </h3>
+                <p className={`text-xs mt-0.5 ${mutedText}`}>
+                  Rumus: <strong>Harga Akhir = (Biaya Dasar × (1 + Markup%)) + (Tambahan High Season × Jumlah Peserta)</strong>. Tambahan diterapkan setelah markup dan tidak pernah digandakan.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={addHighSeasonRule}
+                className="px-3.5 py-2 rounded-xl bg-[#315B4F] hover:bg-[#274a40] text-white text-xs font-semibold flex items-center gap-1.5 shrink-0 cursor-pointer"
+              >
+                <Plus className="h-3.5 w-3.5" /> Tambah Periode High Season
+              </button>
+            </div>
+
+            {(pricingConfig.highSeasonRules || []).length === 0 ? (
+              <div className={`p-4 rounded-xl border border-dashed text-center text-xs ${mutedText}`}>
+                Belum ada periode High Season. Di luar periode High Season, sistem otomatis menggunakan harga normal.
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                {(pricingConfig.highSeasonRules || []).map((rule) => (
+                  <div
+                    key={rule.id}
+                    className={`p-3.5 rounded-xl border grid grid-cols-1 md:grid-cols-12 gap-2.5 items-end ${subtleSurface}`}
+                  >
+                    <div className="md:col-span-3">
+                      <label className="text-[11px] font-semibold text-neutral-500 block mb-1">Label Periode</label>
+                      <input
+                        type="text"
+                        value={rule.label}
+                        onChange={(e) => updateHighSeasonRule(rule.id, { label: e.target.value })}
+                        placeholder="High Season Nataru"
+                        className={`w-full px-3 py-2 rounded-lg border text-xs ${inputCls}`}
+                      />
+                    </div>
+                    <div className="md:col-span-2">
+                      <label className="text-[11px] font-semibold text-neutral-500 block mb-1">Tanggal Mulai</label>
+                      <input
+                        type="date"
+                        value={rule.startDate}
+                        onChange={(e) => updateHighSeasonRule(rule.id, { startDate: e.target.value })}
+                        className={`w-full px-2.5 py-2 rounded-lg border text-xs tabular-nums ${inputCls}`}
+                      />
+                    </div>
+                    <div className="md:col-span-2">
+                      <label className="text-[11px] font-semibold text-neutral-500 block mb-1">Tanggal Akhir</label>
+                      <input
+                        type="date"
+                        value={rule.endDate}
+                        onChange={(e) => updateHighSeasonRule(rule.id, { endDate: e.target.value })}
+                        className={`w-full px-2.5 py-2 rounded-lg border text-xs tabular-nums ${inputCls}`}
+                      />
+                    </div>
+                    <div className="md:col-span-2">
+                      <label className="text-[11px] font-semibold text-neutral-500 block mb-1">+ WNI / Peserta (Rp)</label>
+                      <input
+                        type="number"
+                        min={0}
+                        step={5000}
+                        value={rule.surchargePerPaxWNI}
+                        onChange={(e) =>
+                          updateHighSeasonRule(rule.id, {
+                            surchargePerPaxWNI: Math.max(0, Number(e.target.value) || 0)
+                          })
+                        }
+                        className={`w-full px-2.5 py-2 rounded-lg border text-xs tabular-nums ${inputCls}`}
+                      />
+                    </div>
+                    <div className="md:col-span-2">
+                      <label className="text-[11px] font-semibold text-neutral-500 block mb-1">+ WNA / Peserta (Rp)</label>
+                      <input
+                        type="number"
+                        min={0}
+                        step={5000}
+                        value={rule.surchargePerPaxWNA}
+                        onChange={(e) =>
+                          updateHighSeasonRule(rule.id, {
+                            surchargePerPaxWNA: Math.max(0, Number(e.target.value) || 0)
+                          })
+                        }
+                        className={`w-full px-2.5 py-2 rounded-lg border text-xs tabular-nums ${inputCls}`}
+                      />
+                    </div>
+                    <div className="md:col-span-1 flex items-center justify-end gap-1.5 pb-1">
+                      <input
+                        type="checkbox"
+                        checked={rule.active !== false}
+                        onChange={(e) => updateHighSeasonRule(rule.id, { active: e.target.checked })}
+                        title="Aktif / Nonaktif"
+                        className="rounded border-neutral-300 text-[#315B4F] focus:ring-[#315B4F]"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => removeHighSeasonRule(rule.id)}
+                        className="p-1.5 text-neutral-400 hover:text-rose-600 cursor-pointer"
+                        title="Hapus periode High Season"
+                      >
+                        <Trash2 className="h-4 w-4" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
           {/* Interactive Quick Check */}
           <div className={`p-5 rounded-2xl border ${surface} space-y-4`}>
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -1927,8 +2426,16 @@ export default function ServiceWizard({
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
             {/* Frontend Preview Card */}
             <div className={`rounded-2xl border overflow-hidden ${surface}`}>
-              <div className="aspect-[16/10] bg-neutral-100 relative overflow-hidden">
-                {image && <img src={image} alt={name} className="w-full h-full object-cover" />}
+              <div className="aspect-[16/10] bg-neutral-100 dark:bg-neutral-800 relative overflow-hidden flex items-center justify-center">
+                {image ? (
+                  <img src={image} alt={name} className="w-full h-full object-cover" />
+                ) : (
+                  <div className="text-center p-4 space-y-1.5">
+                    <ImageIcon className="h-7 w-7 mx-auto text-neutral-400" />
+                    <p className={`text-[11px] font-medium ${mutedText}`}>Belum ada foto destinasi</p>
+                    <p className="text-[10px] text-amber-600">Unggah foto asli di Tahap 1</p>
+                  </div>
+                )}
               </div>
               <div className="p-4 space-y-2.5">
                 <p className={`text-xs font-medium ${mutedText}`}>
@@ -1940,12 +2447,14 @@ export default function ServiceWizard({
                   <div>
                     <span className={`text-[11px] block ${mutedText}`}>Mulai dari (WNI)</span>
                     <span className="text-base font-bold text-[#315B4F] dark:text-[#D6B16D] tabular-nums">
-                      {formatIDR(startingWni.pricePerPersonIDR)}
+                      {startingWni.vehicleConflict ? 'Menunggu Konfirmasi' : formatIDR(startingWni.pricePerPersonIDR)}
                     </span>
                   </div>
                   <div className="text-right">
                     <span className={`text-[11px] block ${mutedText}`}>WNA</span>
-                    <span className="text-xs font-semibold tabular-nums">{formatIDR(startingWna.pricePerPersonIDR)}</span>
+                    <span className="text-xs font-semibold tabular-nums">
+                      {startingWna.vehicleConflict ? 'Menunggu Konfirmasi' : formatIDR(startingWna.pricePerPersonIDR)}
+                    </span>
                   </div>
                 </div>
               </div>
@@ -1954,9 +2463,50 @@ export default function ServiceWizard({
             {/* Summary Checklist */}
             <div className={`lg:col-span-2 p-5 sm:p-6 rounded-2xl border ${surface} flex flex-col justify-between space-y-4`}>
               <div className="space-y-3">
-                <div className="flex items-center gap-2">
-                  <CheckCircle2 className="h-5 w-5 text-emerald-600" />
-                  <h3 className="text-sm font-bold">Ringkasan Servis Siap Publikasi</h3>
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div className="flex items-center gap-2">
+                    {publishReadiness.valid ? (
+                      <CheckCircle2 className="h-5 w-5 text-emerald-600" />
+                    ) : (
+                      <AlertTriangle className="h-5 w-5 text-amber-500" />
+                    )}
+                    <h3 className="text-sm font-bold">
+                      {publishReadiness.valid
+                        ? 'Checklist Siap Publikasi Terpenuhi'
+                        : 'Status Draft — Masih Ada Item yang Wajib Dilengkapi Sebelum Publikasi'}
+                    </h3>
+                  </div>
+                  {serviceKind === 'private-tour' && onPreviewTour && (
+                    <button
+                      type="button"
+                      onClick={() => onPreviewTour(buildDraftTourObject('draft'))}
+                      className="px-3.5 py-2 rounded-xl border border-[#315B4F]/40 text-[#315B4F] dark:text-[#D6B16D] dark:border-[#D6B16D]/40 hover:bg-[#315B4F]/10 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Eye className="h-3.5 w-3.5" />
+                      <span>Preview Halaman Publik</span>
+                    </button>
+                  )}
+                </div>
+
+                {/* Publish Readiness Checklist */}
+                <div className={`p-3.5 rounded-xl border ${subtleSurface} space-y-1.5`}>
+                  {publishReadiness.checks.map((chk) => (
+                    <div key={chk.key} className="flex items-start gap-2 text-xs">
+                      {chk.passed ? (
+                        <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600 shrink-0 mt-0.5" />
+                      ) : (
+                        <AlertCircle className="h-3.5 w-3.5 text-amber-600 shrink-0 mt-0.5" />
+                      )}
+                      <div>
+                        <span className={chk.passed ? 'font-medium' : 'font-semibold text-amber-700 dark:text-amber-300'}>
+                          {chk.label}
+                        </span>
+                        {chk.detail && (
+                          <span className={`block text-[11px] ${mutedText}`}>{chk.detail}</span>
+                        )}
+                      </div>
+                    </div>
+                  ))}
                 </div>
 
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
@@ -1964,7 +2514,7 @@ export default function ServiceWizard({
                     <p className={`text-[11px] ${mutedText}`}>Metode Harga</p>
                     <p className="text-xs font-bold mt-0.5">
                       {pricingConfig.method === 'automatic'
-                        ? 'Otomatis'
+                        ? `Otomatis (${pricingConfig.marginValue}%)`
                         : pricingConfig.method === 'tiered'
                           ? 'Bertingkat'
                           : 'Manual'}
@@ -1972,7 +2522,12 @@ export default function ServiceWizard({
                   </div>
                   <div className={`p-3 rounded-xl border ${subtleSurface}`}>
                     <p className={`text-[11px] ${mutedText}`}>Komponen Biaya</p>
-                    <p className="text-xs font-bold tabular-nums mt-0.5">{pricingConfig.costComponents.length} item</p>
+                    <p className="text-xs font-bold tabular-nums mt-0.5">
+                      {pricingConfig.costComponents.length} item
+                      {(pricingConfig.vehicleCapacityRules || []).length > 0
+                        ? ` + ${(pricingConfig.vehicleCapacityRules || []).length} armada`
+                        : ''}
+                    </p>
                   </div>
                   <div className={`p-3 rounded-xl border ${subtleSurface}`}>
                     <p className={`text-[11px] ${mutedText}`}>Agenda Itinerary</p>
@@ -1982,13 +2537,6 @@ export default function ServiceWizard({
                     <p className={`text-[11px] ${mutedText}`}>Lokasi</p>
                     <p className="text-xs font-bold truncate mt-0.5">{location || '-'}</p>
                   </div>
-                </div>
-
-                <div className={`p-3.5 rounded-xl border ${subtleSurface} text-xs space-y-1`}>
-                  <p className="font-semibold">Sinkronisasi Frontend &amp; Booking:</p>
-                  <p className={mutedText}>
-                    Harga jual yang tampil di website pelanggan dan total tagihan booking otomatis dihitung dari konfigurasi ini. Data biaya modal dan margin keuntungan hanya terlihat di Admin Dashboard dan tidak dikirim ke browser publik.
-                  </p>
                 </div>
 
                 {/* Explicit Legacy-to-Dynamic Preview & Confirmation Box */}
@@ -2046,8 +2594,9 @@ export default function ServiceWizard({
                 <button
                   type="button"
                   onClick={() => handleSave('published')}
-                  disabled={saving}
+                  disabled={saving || (serviceKind === 'private-tour' && !publishReadiness.valid)}
                   className="px-5 py-2.5 rounded-xl bg-[#315B4F] hover:bg-[#274a40] text-white text-xs font-semibold flex items-center gap-2 cursor-pointer disabled:opacity-50"
+                  title={!publishReadiness.valid ? 'Lengkapi foto asli dan konfirmasi rentang kendaraan sebelum publikasi' : 'Publikasikan'}
                 >
                   <Sparkles className="h-4 w-4 text-[#D6B16D]" />
                   <span>{saving ? 'Menyimpan...' : isEdit ? 'Simpan Perubahan & Publikasikan' : 'Publikasikan Servis'}</span>
@@ -2056,13 +2605,13 @@ export default function ServiceWizard({
             </div>
           </div>
 
-          {/* Full Automatic Pricing Simulation Table (1 to 100 Pax) */}
+          {/* Full Automatic Pricing Simulation Table */}
           <div className={`rounded-2xl border ${surface} overflow-hidden`}>
             <div className={`p-5 border-b ${isDark ? 'border-neutral-800' : 'border-neutral-200'} flex flex-col sm:flex-row sm:items-center justify-between gap-3`}>
               <div>
-                <h3 className="text-sm font-bold">Simulasi Harga Otomatis (1 – 100 Peserta)</h3>
+                <h3 className="text-sm font-bold">Simulasi Harga &amp; Profit (Normal vs High Season)</h3>
                 <p className={`text-xs mt-0.5 ${mutedText}`}>
-                  Periksa transparansi modal, kebutuhan kendaraan/unit, margin, dan harga jual sebelum dipublikasikan.
+                  Menampilkan total biaya operasional, markup ({pricingConfig.marginValue}%), tambahan High Season, kebutuhan kendaraan &amp; Jeep, harga/peserta, dan estimasi keuntungan.
                 </p>
               </div>
 
@@ -2081,14 +2630,42 @@ export default function ServiceWizard({
                     </button>
                   ))}
                 </div>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="date"
+                    value={simDepartureDate}
+                    onChange={(e) => setSimDepartureDate(e.target.value)}
+                    title="Uji tanggal Normal atau High Season (mis. 2026-12-28)"
+                    className={`px-2.5 py-1.5 rounded-lg border text-xs tabular-nums ${inputCls}`}
+                  />
+                  {simDepartureDate ? (
+                    <button
+                      type="button"
+                      onClick={() => setSimDepartureDate('')}
+                      className="text-[11px] text-[#315B4F] dark:text-[#D6B16D] font-semibold hover:underline cursor-pointer"
+                    >
+                      Normal
+                    </button>
+                  ) : (
+                    (pricingConfig.highSeasonRules || []).length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setSimDepartureDate(pricingConfig.highSeasonRules![0].startDate || '2026-12-25')}
+                        className="text-[11px] text-amber-600 font-semibold hover:underline cursor-pointer whitespace-nowrap"
+                      >
+                        Uji High Season
+                      </button>
+                    )
+                  )}
+                </div>
                 <input
                   type="number"
                   min={1}
                   max={200}
                   value={customSimPax}
                   onChange={(e) => setCustomSimPax(e.target.value)}
-                  placeholder="+ Cek pax lain..."
-                  className={`w-36 px-3 py-1.5 rounded-lg border text-xs tabular-nums ${inputCls}`}
+                  placeholder="+ Cek pax..."
+                  className={`w-28 px-3 py-1.5 rounded-lg border text-xs tabular-nums ${inputCls}`}
                 />
               </div>
             </div>
@@ -2098,31 +2675,64 @@ export default function ServiceWizard({
                 <thead>
                   <tr className={`border-b text-[11px] font-semibold ${isDark ? 'border-neutral-800 bg-neutral-950/60 text-neutral-400' : 'border-neutral-200 bg-neutral-50 text-neutral-500'}`}>
                     <th className="py-3 px-4">Peserta</th>
-                    <th className="py-3 px-4">Kebutuhan Unit</th>
-                    <th className="py-3 px-4 text-right">Total Modal</th>
-                    <th className="py-3 px-4 text-right">Keuntungan</th>
-                    <th className="py-3 px-4 text-right">Harga / Orang</th>
-                    <th className="py-3 px-4 text-right">Total Rombongan</th>
+                    <th className="py-3 px-4">Kendaraan &amp; Jeep</th>
+                    <th className="py-3 px-4 text-right">Biaya Operasional</th>
+                    <th className="py-3 px-4 text-right">Markup</th>
+                    <th className="py-3 px-4 text-right">High Season</th>
+                    <th className="py-3 px-4 text-right">Harga / Peserta</th>
+                    <th className="py-3 px-4 text-right">Total Harga Jual</th>
+                    <th className="py-3 px-4 text-right">Est. Keuntungan</th>
                   </tr>
                 </thead>
                 <tbody className={`divide-y text-xs ${isDark ? 'divide-neutral-800' : 'divide-neutral-100'}`}>
                   {simulationRows.map((row) => (
                     <tr
                       key={row.pax}
-                      className={isDark ? 'hover:bg-neutral-800/40' : 'hover:bg-neutral-50/80'}
+                      className={
+                        row.vehicleConflict
+                          ? isDark
+                            ? 'bg-amber-950/20'
+                            : 'bg-amber-50/70'
+                          : isDark
+                            ? 'hover:bg-neutral-800/40'
+                            : 'hover:bg-neutral-50/80'
+                      }
                     >
                       <td className="py-2.5 px-4 font-semibold tabular-nums">{row.pax} Orang</td>
-                      <td className={`py-2.5 px-4 ${mutedText}`}>{row.vehicleUnitsSummary}</td>
-                      <td className="py-2.5 px-4 text-right tabular-nums">{formatIDR(row.totalModalIDR)}</td>
-                      <td className="py-2.5 px-4 text-right tabular-nums text-emerald-700 dark:text-emerald-400 font-medium">
-                        {formatIDR(row.profitIDR)} ({row.profitPercentageActual}%)
-                      </td>
-                      <td className="py-2.5 px-4 text-right tabular-nums font-bold text-[#315B4F] dark:text-[#D6B16D]">
-                        {formatIDR(row.pricePerPersonIDR)}
-                      </td>
-                      <td className="py-2.5 px-4 text-right tabular-nums font-semibold">
-                        {formatIDR(row.totalSellingIDR)}
-                      </td>
+                      {row.vehicleConflict ? (
+                        <td colSpan={7} className="py-2.5 px-4 text-amber-700 dark:text-amber-300 font-medium">
+                          {row.vehicleConflict}
+                        </td>
+                      ) : (
+                        <>
+                          <td className={`py-2.5 px-4 ${mutedText}`}>
+                            {row.vehicleUnitsSummary}
+                            {row.isVehicleRangeConfirmed === false && (
+                              <span className="ml-1.5 text-[10px] font-semibold text-amber-600">(Belum Konfirmasi)</span>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-4 text-right tabular-nums">{formatIDR(row.totalModalIDR)}</td>
+                          <td className="py-2.5 px-4 text-right tabular-nums">{formatIDR(row.markupAmountIDR || 0)}</td>
+                          <td className="py-2.5 px-4 text-right tabular-nums">
+                            {row.highSeasonApplied ? (
+                              <span className="text-amber-700 dark:text-amber-300 font-semibold">
+                                +{formatIDR(row.highSeasonSurchargeTotalIDR || 0)}
+                              </span>
+                            ) : (
+                              <span className={mutedText}>Normal</span>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-4 text-right tabular-nums font-bold text-[#315B4F] dark:text-[#D6B16D]">
+                            {formatIDR(row.pricePerPersonIDR)}
+                          </td>
+                          <td className="py-2.5 px-4 text-right tabular-nums font-semibold">
+                            {formatIDR(row.totalSellingIDR)}
+                          </td>
+                          <td className="py-2.5 px-4 text-right tabular-nums text-emerald-700 dark:text-emerald-400 font-medium">
+                            {formatIDR(row.profitIDR)} ({row.profitPercentageActual}%)
+                          </td>
+                        </>
+                      )}
                     </tr>
                   ))}
                 </tbody>

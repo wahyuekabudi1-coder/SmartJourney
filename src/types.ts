@@ -28,6 +28,7 @@ export interface Tour {
   excludes?: string[];
   facilities?: string[];
   gallery?: string[];
+  galleryChecklist?: string[];
   whatToBring?: string[];
   pickupLocation?: string;
   departureInfo?: string;

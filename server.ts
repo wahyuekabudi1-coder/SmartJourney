@@ -58,8 +58,10 @@ import { calculatePrivateTourPricing, calculateShareTourPricing, calculateMixedP
 import {
   buildPublicServicePricing,
   calculateServicePricing,
+  detectVehicleCapacityConflicts,
   generatePricingSimulation,
   validatePricingConfig,
+  validateTourForPublishing,
   type ServicePricingConfig
 } from './src/utils/servicePricingEngine';
 import { gatheringRepo } from './server/db/gatheringRepo';
@@ -74,6 +76,7 @@ import {
   type InventoryProductType
 } from './src/utils/seasonalPricingEngine';
 import { executeRestoreBromoTour } from './server/db/migrations/restoreBromoTour';
+import { executeProvisionTsBromoTour } from './server/db/migrations/provisionTsBromoTour';
 import {
   CLEAN_CONFIRMATION_PHRASE,
   CLEAN_NO_BACKUP_CONFIRMATION_PHRASE,
@@ -1896,6 +1899,18 @@ app.post('/api/main-tours', requireAdminAuth, requirePermission('manageTours'), 
       return res.status(400).json({ error: 'Nama paket tour wajib diisi.' });
     }
 
+    const duplicate = await toursRepo.findDuplicateByNameOrId(payload.id, payload.name);
+    if (duplicate) {
+      return res.status(409).json({
+        error: `Produk tour dengan nama atau ID yang sama sudah tersedia ("${duplicate.name}"). Hindari duplikasi produk.`,
+        code: 'DUPLICATE_TOUR',
+        existingId: duplicate.id
+      });
+    }
+
+    const targetStatus: 'published' | 'draft' | 'archived' =
+      payload.status === 'draft' || payload.status === 'archived' ? payload.status : 'published';
+
     // Validate, deduplicate & normalize cover + gallery (cover linked to gallery[0], max 10 unique photos)
     const galleryCheck = normalizeAndValidateGalleryUrls(
       Array.isArray(payload.gallery) ? payload.gallery : [],
@@ -1909,7 +1924,9 @@ app.post('/api/main-tours', requireAdminAuth, requirePermission('manageTours'), 
     let derivedWni: number | undefined;
     let derivedWna: number | undefined;
     if (payload.pricingConfig && typeof payload.pricingConfig === 'object' && payload.pricingConfig.method) {
-      const validation = validatePricingConfig(payload.pricingConfig);
+      const validation = validatePricingConfig(payload.pricingConfig, {
+        requireConfirmedVehicleRanges: targetStatus === 'published'
+      });
       if (!validation.valid) {
         return res.status(400).json({
           error: validation.errors[0] || 'Konfigurasi harga tidak valid.',
@@ -1944,6 +1961,28 @@ app.post('/api/main-tours', requireAdminAuth, requirePermission('manageTours'), 
     const wniPriceIDR = derivedWni ?? explicitWni;
     const wnaPriceIDR = derivedWna ?? explicitWna;
 
+    if (targetStatus === 'published') {
+      const publishCheck = validateTourForPublishing({
+        ...payload,
+        name: payload.name.trim(),
+        image: sanitizedImage,
+        gallery: sanitizedGallery,
+        highlights: sanitizedHighlights,
+        itinerary: sanitizedItinerary,
+        includes: sanitizedIncludes,
+        excludes: sanitizedExcludes,
+        startingPriceIDR: wniPriceIDR ?? 0,
+        wniPrice: wniPriceIDR ?? 0,
+      });
+      if (!publishCheck.valid) {
+        return res.status(400).json({
+          error: publishCheck.errors[0] || 'Produk belum memenuhi syarat publikasi.',
+          errors: publishCheck.errors,
+          code: 'PUBLISH_VALIDATION_FAILED'
+        });
+      }
+    }
+
     const newTour = await toursRepo.create({
       ...payload,
       name: payload.name.trim(),
@@ -1957,7 +1996,7 @@ app.post('/api/main-tours', requireAdminAuth, requirePermission('manageTours'), 
       excludes: sanitizedExcludes,
       whatToBring: sanitizedWhatToBring,
       facilities: sanitizedFacilities,
-      status: payload.status || 'published'
+      status: targetStatus
     });
 
     console.log(`[SQL Persistence] Tour created in database: ${newTour.name} (${newTour.id})`);
@@ -1973,12 +2012,30 @@ app.put('/api/main-tours/:id', requireAdminAuth, requirePermission('manageTours'
   try {
     const payload = { ...(req.body || {}) };
     const tourId = req.params.id;
+    const existing = await toursRepo.getById(tourId);
+    if (!existing) {
+      return res.status(404).json({ error: 'Paket tour tidak ditemukan untuk diperbarui.' });
+    }
+
+    if (payload.name && payload.name.trim()) {
+      const dup = await toursRepo.findDuplicateByNameOrId(undefined, payload.name, tourId);
+      if (dup) {
+        return res.status(409).json({
+          error: `Nama produk "${payload.name.trim()}" sudah digunakan oleh paket tour lain ("${dup.name}").`,
+          code: 'DUPLICATE_TOUR'
+        });
+      }
+    }
+
+    const effectiveStatus = payload.status || existing.status || 'draft';
 
     // Validate dynamic pricing configuration if provided
     let derivedWni: number | undefined;
     let derivedWna: number | undefined;
     if (payload.pricingConfig && typeof payload.pricingConfig === 'object' && payload.pricingConfig.method) {
-      const validation = validatePricingConfig(payload.pricingConfig);
+      const validation = validatePricingConfig(payload.pricingConfig, {
+        requireConfirmedVehicleRanges: effectiveStatus === 'published'
+      });
       if (!validation.valid) {
         return res.status(400).json({
           error: validation.errors[0] || 'Konfigurasi harga tidak valid.',
@@ -2011,6 +2068,23 @@ app.put('/api/main-tours/:id', requireAdminAuth, requirePermission('manageTours'
 
     const wniPriceIDR = derivedWni ?? explicitWni;
     const wnaPriceIDR = derivedWna ?? explicitWna;
+
+    if (effectiveStatus === 'published') {
+      const mergedCandidate = {
+        ...existing,
+        ...payload,
+        ...(wniPriceIDR !== undefined ? { startingPriceIDR: wniPriceIDR, wniPrice: wniPriceIDR } : {}),
+        ...(wnaPriceIDR !== undefined ? { wnaPriceIDR } : {}),
+      };
+      const publishCheck = validateTourForPublishing(mergedCandidate);
+      if (!publishCheck.valid) {
+        return res.status(400).json({
+          error: publishCheck.errors[0] || 'Produk belum memenuhi syarat publikasi.',
+          errors: publishCheck.errors,
+          code: 'PUBLISH_VALIDATION_FAILED'
+        });
+      }
+    }
 
     const updated = await toursRepo.update(tourId, {
       ...payload,
@@ -2051,8 +2125,26 @@ app.patch('/api/main-tours/:id/status', requireAdminAuth, requirePermission('man
     if (!['published', 'draft', 'archived'].includes(status)) {
       return res.status(400).json({ error: 'Status tidak valid. Gunakan published, draft, atau archived.' });
     }
+    const existing = await toursRepo.getById(req.params.id);
+    if (!existing) {
+      return res.status(404).json({ error: 'Paket tour tidak ditemukan.' });
+    }
+    if (status === 'published') {
+      const publishCheck = validateTourForPublishing(existing);
+      if (!publishCheck.valid) {
+        return res.status(400).json({
+          error: publishCheck.errors[0] || 'Produk belum siap dipublikasikan. Lengkapi foto asli dan konfirmasi rentang kapasitas kendaraan terlebih dahulu.',
+          errors: publishCheck.errors,
+          code: 'PUBLISH_VALIDATION_FAILED'
+        });
+      }
+    }
+    const nextPricingConfig = existing.pricingConfig
+      ? { ...existing.pricingConfig, isPricingDraft: status !== 'published' }
+      : existing.pricingConfig;
     const updated = await toursRepo.update(req.params.id, {
       status: status as 'published' | 'draft' | 'archived',
+      pricingConfig: nextPricingConfig,
       isArchived: status === 'archived',
       isDeleted: status === 'archived'
     });
@@ -2201,6 +2293,38 @@ app.all('/api/admin/migrations/restore-bromo-tour', (_req, res) => {
     error: 'Method Not Allowed. Endpoint ini hanya menerima POST.',
     message: 'Method Not Allowed. Endpoint ini hanya menerima POST.',
   });
+});
+
+// -------------------------------------------------------------
+// GUARDED REAL TOUR DRAFT PROVISIONER (SUPER ADMINISTRATOR ONLY)
+// Idempotently inserts "TS – 1D Bromo Sunrise Amazing Tour" as Draft
+// into the active database (checks duplicate by ID and normalized name).
+// -------------------------------------------------------------
+app.post('/api/admin/migrations/create-ts-bromo-tour', requireAdminAuth, async (req, res) => {
+  try {
+    const auth = await verifyStrictSuperAdmin(req);
+    if (!auth.ok) {
+      return res.status(403).json({
+        result: 'FAILED',
+        error: auth.error,
+        message: auth.error,
+      });
+    }
+
+    const requireProduction = Boolean(req.body?.requireProduction);
+    const outcome = await executeProvisionTsBromoTour({
+      requireProduction,
+    });
+    return res.status(outcome.httpStatus).json(outcome.body);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Gagal membuat produk Draft TS – 1D Bromo Sunrise Amazing Tour.';
+    return res.status(500).json({
+      result: 'FAILED',
+      verifiedPersisted: false,
+      error: msg,
+      message: msg,
+    });
+  }
 });
 
 // -------------------------------------------------------------
@@ -4790,9 +4914,30 @@ app.post('/api/bookings', async (req, res) => {
             ptSeasonalResolved.seasonal.isSeasonalOverride
           );
 
-          // Server-authoritative peak / weekend surcharge multiplier from legacy schedules (ONLY when seasonal pricing is NOT enabled)
+          const hasProductHighSeason = Boolean(
+            resolvedPricingSource?.pricingConfig?.highSeasonRules &&
+              resolvedPricingSource.pricingConfig.highSeasonRules.length > 0
+          );
+
+          if (
+            resolvedPricingSource?.pricingConfig?.vehicleCapacityRules &&
+            resolvedPricingSource.pricingConfig.vehicleCapacityRules.length > 0
+          ) {
+            const vehicleReport = detectVehicleCapacityConflicts(
+              resolvedPricingSource.pricingConfig.vehicleCapacityRules
+            );
+            if (vehicleReport.hasConflicts || vehicleReport.hasUnconfirmed) {
+              return res.status(400).json({
+                error: 'Konfigurasi rentang kapasitas kendaraan untuk paket ini belum dikonfirmasi Admin sehingga belum dapat dipesan.',
+                code: 'VEHICLE_RANGE_UNCONFIRMED'
+              });
+            }
+          }
+
+          // Server-authoritative peak / weekend surcharge multiplier from legacy schedules
+          // (ONLY when neither seasonal pricing nor product High Season rules are configured)
           let serverMultiplier = 1.0;
-          if (!usePtSeasonalEngine && selectedDate) {
+          if (!usePtSeasonalEngine && !hasProductHighSeason && selectedDate) {
             const allSchedules = await schedulesRepo.getAll();
             const peakSch = allSchedules.find((s: any) => {
               const sDate = s.startDate || s.date;
@@ -4831,7 +4976,8 @@ app.post('/api/bookings', async (req, res) => {
             resolvedPricingSource,
             ptWniCount,
             ptWnaCount,
-            serverMultiplier
+            serverMultiplier,
+            selectedDate || null
           );
 
           let mixedTourPricing = baseMixedTourPricing;

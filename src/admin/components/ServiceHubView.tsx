@@ -16,15 +16,21 @@ import {
   Calculator,
   AlertTriangle,
   CheckCircle2,
+  Eye,
   EyeOff,
   Archive,
-  RefreshCw
+  RefreshCw,
+  Image as ImageIcon,
+  Sparkles,
+  X
 } from 'lucide-react';
 import type { Tour } from '../../types';
 import type { Trip as ShareTourTrip, Batch as ShareTourBatch } from '../../sharetour/types';
 import ServiceWizard, { type WizardServiceKind } from './ServiceWizard';
 import ServicePricingModal from './ServicePricingModal';
 import ErrorBoundary from '../../components/ErrorBoundary';
+import TourDetailView from '../../views/TourDetailView';
+import { useApp } from '../../AppContext';
 import { getAdminHeaders, handleAdminResponse } from '../../utils/adminAuth';
 import { fetchDedupedJson, invalidateFetchCache } from '../../utils/rateLimitFetch';
 import { calculatePrivateTourPricing, calculateShareTourPricing } from '../../utils/pricingUtils';
@@ -101,12 +107,58 @@ export default function ServiceHubView({
   renderTaxiWorkspace,
   renderRentalWorkspace
 }: ServiceHubViewProps) {
+  const { refreshTours } = useApp();
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'published' | 'draft' | 'archived'>('all');
   const [bookingCounts, setBookingCounts] = useState<Record<string, number>>({});
   const [serviceOverview, setServiceOverview] = useState<any>(null);
   const [savedPricingConfigs, setSavedPricingConfigs] = useState<any[]>([]);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [previewTour, setPreviewTour] = useState<Tour | null>(null);
+  const [provisioningTsBromo, setProvisioningTsBromo] = useState(false);
+
+  const hasTsBromoDraft = useMemo(() => {
+    return tours.some((t) => {
+      const idMatch = t.id === 'tour-ts-1d-bromo-sunrise-amazing-tour';
+      const nameMatch = String(t.name || '')
+        .toLowerCase()
+        .replace(/[–—]/g, '-')
+        .replace(/\s+/g, ' ')
+        .includes('ts - 1d bromo sunrise amazing tour');
+      return idMatch || nameMatch;
+    });
+  }, [tours]);
+
+  const handleProvisionTsBromoDraft = async () => {
+    setProvisioningTsBromo(true);
+    try {
+      const res = await fetch('/api/admin/migrations/create-ts-bromo-tour', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...getAdminHeaders()
+        },
+        body: JSON.stringify({})
+      });
+      const data = await handleAdminResponse<{
+        result?: string;
+        databaseName?: string;
+        collection?: string;
+        message?: string;
+      }>(res, 'Gagal membuat draft produk TS – 1D Bromo Sunrise Amazing Tour.');
+      invalidateFetchCache('/api/main-tours');
+      await refreshTours();
+      await loadHubMetadata();
+      triggerToast(
+        data?.message ||
+          `Draft TS – 1D Bromo Sunrise Amazing Tour tersimpan di ${data?.databaseName || 'MongoDB'}.${data?.collection || 'tours'}.`
+      );
+    } catch (err: any) {
+      triggerToast(err?.message || 'Gagal menyimpan draft TS – 1D Bromo Sunrise Amazing Tour.');
+    } finally {
+      setProvisioningTsBromo(false);
+    }
+  };
 
   // 4-Step Wizard State
   const [wizardMode, setWizardMode] = useState<{
@@ -319,34 +371,49 @@ export default function ServiceHubView({
     }
   };
 
-  // If 4-Step Wizard is open, render full focused wizard view
+  // If 4-Step Wizard is open, render full focused wizard view (with Draft Preview overlay support)
   if (wizardMode.open) {
     return (
-      <ServiceWizard
-        serviceKind={wizardMode.kind}
-        initialTour={wizardMode.tour}
-        initialTrip={wizardMode.trip}
-        initialOpenStep={wizardMode.initialOpenStep || 1}
-        initialConvertLegacy={Boolean(wizardMode.initialConvertLegacy)}
-        isDark={isDark}
-        triggerToast={triggerToast}
-        onCancel={() => setWizardMode({ open: false, kind: wizardMode.kind, tour: null, trip: null })}
-        onSaveTour={async (tourPayload, isEdit) => {
-          if (isEdit) {
-            await onUpdateTour(tourPayload);
-            triggerToast(`Servis "${tourPayload.name}" berhasil diperbarui.`);
-          } else {
-            await onAddTour(tourPayload);
-            triggerToast(`Servis "${tourPayload.name}" berhasil disimpan.`);
-          }
-          setWizardMode({ open: false, kind: 'private-tour', tour: null, trip: null });
-          loadHubMetadata();
-        }}
-        onSaveTrip={async (tripPayload, isEdit) => {
-          await handleSaveTrip(tripPayload, isEdit);
-          loadHubMetadata();
-        }}
-      />
+      <>
+        <ServiceWizard
+          serviceKind={wizardMode.kind}
+          initialTour={wizardMode.tour}
+          initialTrip={wizardMode.trip}
+          initialOpenStep={wizardMode.initialOpenStep || 1}
+          initialConvertLegacy={Boolean(wizardMode.initialConvertLegacy)}
+          isDark={isDark}
+          triggerToast={triggerToast}
+          onPreviewTour={(draftTour) => setPreviewTour(draftTour)}
+          onCancel={() => setWizardMode({ open: false, kind: wizardMode.kind, tour: null, trip: null })}
+          onSaveTour={async (tourPayload, isEdit) => {
+            if (isEdit) {
+              await onUpdateTour(tourPayload);
+              triggerToast(`Servis "${tourPayload.name}" berhasil diperbarui.`);
+            } else {
+              await onAddTour(tourPayload);
+              triggerToast(`Servis "${tourPayload.name}" berhasil disimpan.`);
+            }
+            setWizardMode({ open: false, kind: 'private-tour', tour: null, trip: null });
+            loadHubMetadata();
+          }}
+          onSaveTrip={async (tripPayload, isEdit) => {
+            await handleSaveTrip(tripPayload, isEdit);
+            loadHubMetadata();
+          }}
+        />
+        {previewTour && (
+          <div className="fixed inset-0 z-[120] overflow-y-auto bg-neutral-950/75 backdrop-blur-xs">
+            <div className="min-h-screen">
+              <TourDetailView
+                tourId={previewTour.id}
+                previewTour={previewTour}
+                isAdminPreview={true}
+                onBack={() => setPreviewTour(null)}
+              />
+            </div>
+          </div>
+        )}
+      </>
     );
   }
 
@@ -425,6 +492,25 @@ export default function ServiceHubView({
             >
               <Calculator className="h-4 w-4 text-[#315B4F] dark:text-[#D6B16D]" />
               <span>Kalkulator Biaya & Harga</span>
+            </button>
+          )}
+
+          {activeService === 'private-tour' && !hasTsBromoDraft && (
+            <button
+              type="button"
+              disabled={provisioningTsBromo}
+              onClick={handleProvisionTsBromoDraft}
+              className={`px-3.5 py-2.5 rounded-xl border text-xs font-semibold flex items-center gap-2 cursor-pointer disabled:opacity-50 ${
+                isDark
+                  ? 'border-[#D6B16D]/40 bg-[#D6B16D]/10 text-[#D6B16D] hover:bg-[#D6B16D]/20'
+                  : 'border-[#315B4F]/30 bg-[#315B4F]/5 text-[#315B4F] hover:bg-[#315B4F]/10'
+              }`}
+              title="Buat draft produk asli TS – 1D Bromo Sunrise Amazing Tour di database MongoDB"
+            >
+              <Sparkles className="h-4 w-4 shrink-0" />
+              <span>
+                {provisioningTsBromo ? 'Menyimpan Draft...' : 'Buat Draft TS – 1D Bromo Sunrise'}
+              </span>
             </button>
           )}
 
@@ -652,15 +738,29 @@ export default function ServiceHubView({
                           <tr key={tour.id} className={isDark ? 'hover:bg-neutral-800/40' : 'hover:bg-neutral-50/70'}>
                             <td className="py-3 px-4">
                               <div className="flex items-center gap-3 min-w-[240px]">
-                                <img
-                                  src={tour.image || '/bromo.png'}
-                                  alt={tour.name}
-                                  className="h-11 w-14 rounded-lg object-cover border border-neutral-200/70 shrink-0"
-                                />
+                                {tour.image ? (
+                                  <img
+                                    src={tour.image}
+                                    alt={tour.name}
+                                    className="h-11 w-14 rounded-lg object-cover border border-neutral-200/70 shrink-0"
+                                  />
+                                ) : (
+                                  <div
+                                    className={`h-11 w-14 rounded-lg border border-dashed flex items-center justify-center shrink-0 ${
+                                      isDark
+                                        ? 'border-neutral-700 bg-neutral-900 text-neutral-500'
+                                        : 'border-neutral-300 bg-neutral-50 text-neutral-400'
+                                    }`}
+                                    title="Foto belum diunggah"
+                                  >
+                                    <ImageIcon className="h-4 w-4" />
+                                  </div>
+                                )}
                                 <div className="min-w-0">
                                   <p className="font-semibold truncate max-w-xs">{tour.name}</p>
                                   <p className={`text-[11px] truncate ${muted}`}>
                                     {tour.category} · {tour.duration}
+                                    {!tour.image ? ' · Foto belum diunggah' : ''}
                                     {bCount > 0 ? ` · ${bCount} booking` : ''}
                                   </p>
                                 </div>
@@ -682,10 +782,28 @@ export default function ServiceHubView({
                               <div className="flex items-center justify-end gap-1">
                                 <button
                                   type="button"
+                                  onClick={() => setPreviewTour(tour)}
+                                  className="p-2 rounded-lg text-neutral-500 hover:text-[#315B4F] hover:bg-[#315B4F]/10 cursor-pointer"
+                                  title="Preview Halaman Publik (Mode Draft)"
+                                >
+                                  <Eye className="h-4 w-4" />
+                                </button>
+                                <button
+                                  type="button"
                                   disabled={busyId === tour.id}
-                                  onClick={() =>
-                                    onToggleTourStatus(tour.id, isPublished ? 'draft' : 'published')
-                                  }
+                                  onClick={async () => {
+                                    setBusyId(tour.id);
+                                    try {
+                                      await onToggleTourStatus(tour.id, isPublished ? 'draft' : 'published');
+                                    } catch (err: any) {
+                                      triggerToast(
+                                        err?.message ||
+                                          'Gagal mengubah status publikasi. Pastikan foto asli & rentang kapasitas kendaraan sudah terkonfirmasi.'
+                                      );
+                                    } finally {
+                                      setBusyId(null);
+                                    }
+                                  }}
                                   className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-medium cursor-pointer transition-colors ${
                                     isDark
                                       ? 'border-neutral-700 hover:bg-neutral-800 text-neutral-300'
@@ -1200,6 +1318,20 @@ export default function ServiceHubView({
         onSaved={loadHubMetadata}
         triggerToast={triggerToast}
       />
+
+      {/* Full-Screen Admin Draft Preview Modal */}
+      {previewTour && (
+        <div className="fixed inset-0 z-[120] overflow-y-auto bg-neutral-950/75 backdrop-blur-xs">
+          <div className="min-h-screen">
+            <TourDetailView
+              tourId={previewTour.id}
+              previewTour={previewTour}
+              isAdminPreview={true}
+              onBack={() => setPreviewTour(null)}
+            />
+          </div>
+        </div>
+      )}
     </div>
   );
 }
