@@ -60,6 +60,7 @@ const DashboardView = safeLazyImport(() => import('../admin/components/Dashboard
 const MarketingView = safeLazyImport(() => import('../admin/components/MarketingView'), 'MarketingView');
 const SettingsView = safeLazyImport(() => import('../admin/components/SettingsView'), 'SettingsView');
 const ServiceHubView = safeLazyImport(() => import('../admin/components/ServiceHubView'), 'ServiceHubView');
+const PricingAvailabilityView = safeLazyImport(() => import('../admin/components/PricingAvailabilityView'), 'PricingAvailabilityView');
 const GatheringAdminWorkspace = safeLazyImport(() => import('../gathering/components/GatheringAdminWorkspace'), 'GatheringAdminWorkspace');
 
 const AdminModuleFallback = () => (
@@ -207,7 +208,7 @@ export default function AdminView() {
     try {
       const saved = localStorage.getItem('sj_admin_active_module');
       if (saved) {
-        if (['dashboard', 'orders', 'operations', 'services', 'customers', 'finance', 'analytics', 'marketing', 'settings'].includes(saved)) {
+        if (['dashboard', 'orders', 'operations', 'services', 'pricing-availability', 'customers', 'finance', 'analytics', 'marketing', 'settings'].includes(saved)) {
           return saved as AdminModule;
         }
         if (saved === 'bookings') return 'orders';
@@ -230,6 +231,7 @@ export default function AdminView() {
   const [activeOrdersTab, setActiveOrdersTab] = useState<'all' | 'pending_payment' | 'pending_confirmation' | 'confirmed' | 'completed' | 'cancelled'>('all');
   const [activeOperationsTab, setActiveOperationsTab] = useState<'calendar' | 'departures' | 'manifest' | 'assignment'>('calendar');
   const [activeService, setActiveService] = useState<'event-gathering' | 'private-tour' | 'open-trip' | 'airport' | 'taxi' | 'rental'>('private-tour');
+  const [activePricingAvailabilityTab, setActivePricingAvailabilityTab] = useState<'seasonal' | 'calendar'>('seasonal');
   const [activeCustomersTab, setActiveCustomersTab] = useState<'list' | 'reviews'>('list');
   const [activeFinanceTab, setActiveFinanceTab] = useState<'payments' | 'invoices' | 'revenue' | 'reports'>('payments');
   const [activeMarketingTab, setActiveMarketingTab] = useState<'promo' | 'content'>('promo');
@@ -6880,11 +6882,13 @@ export default function AdminView() {
           if (mod === 'finance') setActiveFinanceTab('payments');
           if (mod === 'marketing') setActiveMarketingTab('promo');
           if (mod === 'settings') setActiveSettingsTab('general');
+          if (mod === 'pricing-availability') setActivePricingAvailabilityTab('seasonal');
         }}
         activeSubItem={
           activeModule === 'orders' ? activeOrdersTab :
           activeModule === 'operations' ? activeOperationsTab :
           activeModule === 'services' ? activeService :
+          activeModule === 'pricing-availability' ? activePricingAvailabilityTab :
           activeModule === 'customers' ? activeCustomersTab :
           activeModule === 'finance' ? activeFinanceTab :
           activeModule === 'marketing' ? activeMarketingTab :
@@ -6902,6 +6906,7 @@ export default function AdminView() {
             else if (sub === 'taxi') setActiveSubTab('master-data');
             else if (sub === 'rental') setActiveSubTab('vehicles');
           }
+          else if (activeModule === 'pricing-availability') setActivePricingAvailabilityTab(sub as any);
           else if (activeModule === 'customers') setActiveCustomersTab(sub as any);
           else if (activeModule === 'finance') setActiveFinanceTab(sub as any);
           else if (activeModule === 'marketing') setActiveMarketingTab(sub as any);
@@ -6945,12 +6950,21 @@ export default function AdminView() {
                  activeModule === 'orders' ? 'Booking & Pesanan' :
                  activeModule === 'operations' ? 'Operasional' :
                  activeModule === 'services' ? 'Kelola Servis & Harga' :
+                 activeModule === 'pricing-availability' ? 'Harga & Ketersediaan' :
                  activeModule === 'customers' ? 'Pelanggan & Ulasan' :
                  activeModule === 'finance' ? 'Keuangan' :
                  activeModule === 'analytics' ? 'Analitik' :
                  activeModule === 'marketing' ? 'Promosi & Konten' :
                  activeModule === 'settings' ? 'Pengaturan' : 'Akun'}
               </span>
+              {activeModule === 'pricing-availability' && (
+                <>
+                  <ChevronRight className="h-3.5 w-3.5 text-neutral-400 shrink-0" />
+                  <span className={`${theme.textSecondary} truncate`}>
+                    {activePricingAvailabilityTab === 'seasonal' ? 'Harga Musiman' : 'Kalender Booking'}
+                  </span>
+                </>
+              )}
               {activeModule === 'services' && (
                 <>
                   <ChevronRight className="h-3.5 w-3.5 text-neutral-400 shrink-0" />
@@ -7366,6 +7380,32 @@ export default function AdminView() {
                     />
                   )}
                   renderRentalWorkspace={() => <div>{renderModuleTabContent('Car Rental')}</div>}
+                />
+              </motion.div>
+            )}
+
+            {/* 4B. VIEW: HARGA & KETERSEDIAAN (SEASONAL PRICING & AVAILABILITY CALENDAR) */}
+            {activeModule === 'pricing-availability' && (
+              <motion.div
+                key="pricing-availability-module"
+                initial={{ opacity: 0, y: 15 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0 }}
+                className="space-y-6 text-left"
+              >
+                <PricingAvailabilityView
+                  activeTab={activePricingAvailabilityTab}
+                  setActiveTab={setActivePricingAvailabilityTab}
+                  isDark={isDark}
+                  triggerToast={triggerToast}
+                  onSelectBookingCode={(code) => {
+                    const matched = unifiedBookingsList.find(
+                      (b) => b.bookingCode === code || b.id === code
+                    );
+                    if (matched) {
+                      handleOpenBookingDetail(matched);
+                    }
+                  }}
                 />
               </motion.div>
             )}

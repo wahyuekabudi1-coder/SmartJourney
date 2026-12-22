@@ -36,6 +36,7 @@ export type AdminModule =
   | 'orders'
   | 'operations'
   | 'services'
+  | 'pricing-availability'
   | 'customers'
   | 'finance'
   | 'analytics'
@@ -141,6 +142,15 @@ export default function Sidebar({
             { id: 'airport', label: 'Airport Transfer', icon: Plane, group: 'Transportasi' },
             { id: 'taxi', label: 'Taxi Service', icon: MapPin, group: 'Transportasi' },
             { id: 'rental', label: 'Car Rental', icon: Truck, group: 'Transportasi' }
+          ]
+        },
+        {
+          id: 'pricing-availability',
+          label: 'Harga & Ketersediaan',
+          icon: CalendarDays,
+          subItems: [
+            { id: 'seasonal', label: 'Harga Musiman', icon: Tag },
+            { id: 'calendar', label: 'Kalender Booking', icon: CalendarDays }
           ]
         }
       ]

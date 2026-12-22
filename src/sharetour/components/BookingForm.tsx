@@ -426,6 +426,15 @@ export default function BookingForm({
         });
         return;
       }
+      if (err?.status === 409 && (err?.code === "SLOT_UNAVAILABLE" || err?.code === "DATE_CLOSED")) {
+        setErrorMsg(
+          err?.message ||
+            (err?.code === "DATE_CLOSED"
+              ? "Tanggal keberangkatan ini sedang ditutup oleh Admin. Silakan kembali dan pilih tanggal keberangkatan lain."
+              : "Maaf, kuota untuk tanggal keberangkatan ini baru saja penuh atau sedang dipesan pelanggan lain. Silakan kembali dan pilih tanggal keberangkatan lain.")
+        );
+        return;
+      }
       setErrorMsg(err?.message || "Gagal menyimpan pemesanan. Silakan periksa kembali data dan koneksi Anda.");
     }
   };

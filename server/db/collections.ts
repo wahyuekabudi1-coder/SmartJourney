@@ -27,6 +27,10 @@ export const COLLECTIONS = {
   EVENT_GATHERING_QUOTATIONS: 'event_gathering_quotations',
   EVENT_GATHERING_QUOTATION_VERSIONS: 'event_gathering_quotation_versions',
   SERVICE_PRICING_CONFIGS: 'service_pricing_configs',
+  PRODUCT_INVENTORY_CONFIGS: 'product_inventory_configs',
+  SEASONAL_PRICING_RULES: 'seasonal_pricing_rules',
+  DATE_INVENTORY: 'date_inventory',
+  INVENTORY_HOLDS: 'inventory_holds',
 } as const;
 
 export type CollectionName = (typeof COLLECTIONS)[keyof typeof COLLECTIONS];

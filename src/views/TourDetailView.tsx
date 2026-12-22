@@ -30,9 +30,15 @@ import { trackTourDetailView, trackBookNowClick } from '../lib/analytics';
 import {
   calculateMixedPrivateTourPricing,
   fetchAuthoritativePricingQuote,
+  fetchPublicDateAvailability,
   idrToUSD,
   type MixedTourPricingResult
 } from '../utils/pricingUtils';
+import {
+  getTodayJakartaISO,
+  type PublicDateAvailabilityItem,
+  type QuotaUnit
+} from '../utils/seasonalPricingEngine';
 import { TourHeroBanner } from '../components/booking/TourHeroBanner';
 import { BookingConfigurator } from '../components/booking/BookingConfigurator';
 import { BookingStickyBar } from '../components/booking/BookingStickyBar';
@@ -69,11 +75,13 @@ interface DayItinerary {
 }
 
 function getTodayIsoLocal(): string {
-  const now = new Date();
-  const y = now.getFullYear();
-  const m = String(now.getMonth() + 1).padStart(2, '0');
-  const d = String(now.getDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
+  return getTodayJakartaISO();
+}
+
+function getInitialJakartaYearMonth(): { year: number; month: number } {
+  const today = getTodayJakartaISO();
+  const [y, m] = today.split('-').map(Number);
+  return { year: y || 2026, month: m || 1 };
 }
 
 export default function TourDetailView({ tourId, onBack }: TourDetailViewProps) {
@@ -93,6 +101,11 @@ export default function TourDetailView({ tourId, onBack }: TourDetailViewProps) 
   const [serverQuote, setServerQuote] = useState<MixedTourPricingResult | null>(null);
   const [isPricingLoading, setIsPricingLoading] = useState(false);
   const [pricingError, setPricingError] = useState<string | null>(null);
+  const [availabilityMap, setAvailabilityMap] = useState<Record<string, PublicDateAvailabilityItem>>({});
+  const [productQuotaUnit, setProductQuotaUnit] = useState<QuotaUnit>('per_booking');
+  const [visibleCalMonth, setVisibleCalMonth] = useState<{ year: number; month: number }>(
+    getInitialJakartaYearMonth
+  );
 
   useEffect(() => {
     if (tour) {
@@ -111,6 +124,9 @@ export default function TourDetailView({ tourId, onBack }: TourDetailViewProps) 
     setCreatedBooking(null);
     setServerQuote(null);
     setPricingError(null);
+    setAvailabilityMap({});
+    setProductQuotaUnit('per_booking');
+    setVisibleCalMonth(getInitialJakartaYearMonth());
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }, [tourId]);
 
@@ -174,6 +190,46 @@ export default function TourDetailView({ tourId, onBack }: TourDetailViewProps) 
     }
     return tour;
   }, [tour]);
+
+  // Fetch live monthly date availability & seasonal prices from backend
+  useEffect(() => {
+    if (!sanitizedTour?.id) return;
+    const controller = new AbortController();
+    let active = true;
+
+    fetchPublicDateAvailability(
+      {
+        productType: 'private_tour',
+        productId: sanitizedTour.id,
+        year: visibleCalMonth.year,
+        month: visibleCalMonth.month
+      },
+      controller.signal
+    )
+      .then((res) => {
+        if (!active || !res) return;
+        if (res.quotaUnit) {
+          setProductQuotaUnit(res.quotaUnit);
+        }
+        if (Array.isArray(res.dates) && res.dates.length > 0) {
+          setAvailabilityMap((prev) => {
+            const next = { ...prev };
+            for (const item of res.dates) {
+              if (item?.date) next[item.date] = item;
+            }
+            return next;
+          });
+        }
+      })
+      .catch(() => {
+        // Non-blocking: calendar gracefully falls back to default state if offline
+      });
+
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [sanitizedTour?.id, visibleCalMonth.year, visibleCalMonth.month]);
 
   // Fetch authoritative transaction quote from backend for the customer's exact selection
   useEffect(() => {
@@ -447,8 +503,16 @@ export default function TourDetailView({ tourId, onBack }: TourDetailViewProps) 
         .filter((f) => f.q.trim() !== '')
     : [];
 
+  const selectedDateAvailability = selectedDate ? availabilityMap[selectedDate] : undefined;
+  const isSelectedDateUnavailable =
+    selectedDateAvailability?.status === 'sold_out' ||
+    selectedDateAvailability?.status === 'closed' ||
+    mixedPricing.dateAvailability?.status === 'sold_out' ||
+    mixedPricing.dateAvailability?.status === 'closed';
+
   const canProceedToForm =
     Boolean(selectedDate) &&
+    !isSelectedDateUnavailable &&
     !isPricingLoading &&
     !pricingError &&
     mixedPricing.totalPax > 0 &&
@@ -457,12 +521,80 @@ export default function TourDetailView({ tourId, onBack }: TourDetailViewProps) 
     !(wniCount > 0 && !mixedPricing.wniAvailable) &&
     !(wnaCount > 0 && !mixedPricing.wnaAvailable);
 
-  const handleProceedToBooking = () => {
+  const handleProceedToBooking = async () => {
     if (!canProceedToForm) {
       const el = document.getElementById('booking-section');
       if (el) el.scrollIntoView({ behavior: 'smooth' });
       return;
     }
+
+    // Re-verify latest authoritative price & remaining quota right before entering checkout
+    if (sanitizedTour?.id && selectedDate && (wniCount > 0 || wnaCount > 0)) {
+      setIsPricingLoading(true);
+      setPricingError(null);
+      try {
+        const freshQuote = await fetchAuthoritativePricingQuote({
+          serviceType: 'private_tour',
+          serviceId: sanitizedTour.id,
+          date: selectedDate,
+          wniCount,
+          wnaCount
+        });
+        setServerQuote(freshQuote);
+        if (freshQuote.dateAvailability) {
+          const da = freshQuote.dateAvailability;
+          setAvailabilityMap((prev) => ({
+            ...prev,
+            [selectedDate]: {
+              ...(prev[selectedDate] || {
+                date: selectedDate,
+                normalPriceWNI: freshQuote.seasonalPricing?.normalPriceWNI || freshQuote.wniUnitPriceIDR || 0,
+                normalPriceWNA: freshQuote.seasonalPricing?.normalPriceWNA || freshQuote.wnaUnitPriceIDR || 0,
+                effectivePriceWNI: freshQuote.seasonalPricing?.effectivePriceWNI || freshQuote.wniUnitPriceIDR || 0,
+                effectivePriceWNA: freshQuote.seasonalPricing?.effectivePriceWNA || freshQuote.wnaUnitPriceIDR || 0,
+                seasonType: freshQuote.seasonalPricing?.seasonType || 'normal',
+                seasonLabel: freshQuote.seasonalPricing?.seasonLabel || 'Harga Normal',
+                appliedRuleId: freshQuote.seasonalPricing?.appliedRuleId || null,
+                isPast: false
+              }),
+              date: selectedDate,
+              status: da.status,
+              usedQuantity: da.usedQuantity,
+              remainingSlots: da.remainingSlots,
+              capacity: da.capacity,
+              isClosed: da.isClosed,
+              selectable: da.status !== 'sold_out' && da.status !== 'closed',
+              quotaUnit: da.quotaUnit
+            }
+          }));
+          if (da.status === 'sold_out' || da.status === 'closed') {
+            setPricingError(
+              da.status === 'closed'
+                ? 'Tanggal keberangkatan yang dipilih sedang ditutup. Silakan pilih tanggal lain.'
+                : 'Kuota untuk tanggal keberangkatan ini sudah penuh (Sold Out). Silakan pilih tanggal lain.'
+            );
+            setIsPricingLoading(false);
+            return;
+          }
+          const needed = da.quotaUnit === 'per_participant' ? wniCount + wnaCount : 1;
+          if (da.remainingSlots !== null && da.remainingSlots < needed) {
+            setPricingError(
+              `Sisa kuota pada tanggal ini tinggal ${da.remainingSlots} ${
+                da.quotaUnit === 'per_participant' ? 'kursi' : 'booking'
+              }. Kurangi jumlah peserta atau pilih tanggal lain.`
+            );
+            setIsPricingLoading(false);
+            return;
+          }
+        }
+        setIsPricingLoading(false);
+      } catch (err: any) {
+        setPricingError(err?.message || 'Gagal memverifikasi harga dan ketersediaan terbaru.');
+        setIsPricingLoading(false);
+        return;
+      }
+    }
+
     trackBookNowClick(tour.name, 'Private Tour', tour.id);
     setSearchParams({
       ...searchParams,
@@ -624,6 +756,9 @@ export default function TourDetailView({ tourId, onBack }: TourDetailViewProps) 
           onSelectDate={handleSelectDate}
           isDateBlackedOut={isDateBlackedOut}
           isDatePeakOrWeekend={getDateSurchargeInfo}
+          dateAvailabilityMap={availabilityMap}
+          onVisibleMonthChange={(year, month) => setVisibleCalMonth({ year, month })}
+          quotaUnit={productQuotaUnit}
           wniCount={wniCount}
           wnaCount={wnaCount}
           onChangeWniCount={setWniCount}

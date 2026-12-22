@@ -65,6 +65,14 @@ import {
 import { gatheringRepo } from './server/db/gatheringRepo';
 import { getGoogleReviews } from './server/googleReviews';
 import { createAdminServicesRouter } from './server/routes/adminServices.routes';
+import { createPricingAvailabilityRouter } from './server/routes/pricingAvailability.routes';
+import { pricingAvailabilityRepo } from './server/db/repositories/pricingAvailability.repository';
+import {
+  applySeasonalPriceToMixedQuote,
+  getTodayJakartaISO,
+  normalizeJakartaDate,
+  type InventoryProductType
+} from './src/utils/seasonalPricingEngine';
 import { executeRestoreBromoTour } from './server/db/migrations/restoreBromoTour';
 
 // Ensure any Google AI Studio container settings are loaded
@@ -2081,6 +2089,47 @@ app.delete('/api/main-tours/:id', requireAdminAuth, requirePermission('manageTou
 app.use(createAdminServicesRouter({ requireAdminAuth, requirePermission }));
 
 // -------------------------------------------------------------
+// SEASONAL PRICING & DATE-BASED BOOKING AVAILABILITY MODULE
+// Modularized in server/routes/pricingAvailability.routes.ts
+// -------------------------------------------------------------
+app.use(createPricingAvailabilityRouter({ requireAdminAuth, requirePermission }));
+
+function extractBookingInventoryTarget(booking: any): {
+  productType: InventoryProductType;
+  productId: string;
+  departureDate: string;
+  participantsCount: number;
+} | null {
+  if (!booking) return null;
+  const rawType = String(booking.bookingType || booking.tourBookingType || booking.serviceType || booking.type || '').toLowerCase();
+  const isShared = rawType === 'shared' || rawType === 'share_tour' || rawType === 'open-trip' || Boolean(booking.batchId || booking.details?.batchId);
+  const isTour = isShared || rawType === 'tour' || rawType === 'private' || rawType === 'private_tour';
+  if (!isTour) return null;
+
+  const productType: InventoryProductType = isShared ? 'share_tour' : 'private_tour';
+  const productId = String(
+    isShared
+      ? (booking.tripId || booking.details?.tripId || booking.serviceId || '')
+      : (booking.tripId || booking.serviceId || booking.details?.productId || booking.tourSnapshot?.tourId || '')
+  ).trim();
+
+  const departureDate = normalizeJakartaDate(
+    booking.departureDate ||
+    booking.bookingDate ||
+    booking.details?.departureDate ||
+    booking.details?.date ||
+    ''
+  );
+  if (!productId || !departureDate) return null;
+  return {
+    productType,
+    productId,
+    departureDate,
+    participantsCount: Math.max(1, Math.floor(Number(booking.participantsCount) || 1))
+  };
+}
+
+// -------------------------------------------------------------
 // TEMPORARY ONE-TIME MIGRATION ENDPOINT (PRODUCTION SUPERADMIN ONLY)
 // Restores ONLY tour-ts-one-day-amazing-sunrise-promo-bromo into
 // smartjourney_production.tours via idempotent $setOnInsert upsert.
@@ -3410,6 +3459,7 @@ app.post('/api/bookings', async (req, res) => {
     let isSeatsDecremented = false;
     let decrementedBatchId: string | undefined = undefined;
     let decrementedSeatsCount = 0;
+    let acquiredHoldBookingId: string | undefined = undefined;
     try {
       const payload = req.body || {};
 
@@ -3574,10 +3624,9 @@ app.post('/api/bookings', async (req, res) => {
           return res.status(400).json({ error: 'Batch keberangkatan tidak sesuai dengan trip yang dipilih.' });
         }
 
-        // Validate batch departure date is not in the past
-        const nowOt = new Date();
-        const todayOtStr = `${nowOt.getFullYear()}-${String(nowOt.getMonth() + 1).padStart(2, '0')}-${String(nowOt.getDate()).padStart(2, '0')}`;
-        const batchDateNormalized = String(batch.departureDate || '').slice(0, 10);
+        // Validate batch departure date is not in the past (strictly Asia/Jakarta)
+        const todayOtStr = getTodayJakartaISO();
+        const batchDateNormalized = normalizeJakartaDate(String(batch.departureDate || '').slice(0, 10)) || String(batch.departureDate || '').slice(0, 10);
         if (batchDateNormalized && /^\d{4}-\d{2}-\d{2}$/.test(batchDateNormalized) && batchDateNormalized < todayOtStr) {
           return res.status(400).json({
             error: 'Tanggal keberangkatan batch ini sudah lewat dan tidak lagi menerima pemesanan baru.',
@@ -3586,7 +3635,10 @@ app.post('/api/bookings', async (req, res) => {
         }
 
         if (batch.status === 'Closed' || batch.availableSeats < count) {
-          return res.status(409).json({ error: 'Sisa kuota untuk tanggal keberangkatan ini tidak mencukupi atau telah ditutup.' });
+          return res.status(409).json({
+            error: 'Sisa kuota untuk tanggal keberangkatan ini tidak mencukupi atau telah ditutup.',
+            code: batch.status === 'Closed' ? 'DATE_CLOSED' : 'SLOT_UNAVAILABLE'
+          });
         }
 
         const trip = requestedTrip || batchTrip;
@@ -3623,12 +3675,56 @@ app.post('/api/bookings', async (req, res) => {
         const otResolvedNationality: 'WNI' | 'WNA' | 'WNA_CHINA' | 'WNA_EUROPE' =
           otWnaCount > 0 ? (nationalityType === 'WNI' ? 'WNA' : nationalityType) : 'WNI';
 
-        const mixedPricing = calculateMixedShareTourPricing(
+        const baseMixedPricing = calculateMixedShareTourPricing(
           trip || { price: 0 },
           batch,
           otWniCount,
           otWnaCount
         );
+
+        // Apply server-authoritative Seasonal Pricing for Share Tour if configured for this trip & date
+        const otFallbackNormalWNI = Math.round(
+          Number(batch.price || trip?.startingPriceIDR || trip?.wniPrice || trip?.price) || 0
+        );
+        const otFallbackNormalWNA = Math.round(
+          Number(batch.wnaPriceIDR || trip?.wnaPriceIDR || (trip?.startingPrice ? trip.startingPrice * 16000 : 0)) || 0
+        );
+        const otSeasonalResolved = batchDateNormalized
+          ? await pricingAvailabilityRepo.resolveProductDatePricing({
+              productType: 'share_tour',
+              productId: canonicalTripId,
+              departureDate: batchDateNormalized,
+              fallbackNormalWNI: otFallbackNormalWNI,
+              fallbackNormalWNA: otFallbackNormalWNA,
+            })
+          : null;
+
+        let mixedPricing = baseMixedPricing;
+        if (
+          otSeasonalResolved &&
+          (otSeasonalResolved.config?.seasonalPricingEnabled || otSeasonalResolved.seasonal.isSeasonalOverride) &&
+          otSeasonalResolved.seasonal.isSeasonalOverride
+        ) {
+          const appliedOt = applySeasonalPriceToMixedQuote({
+            baseWniUnitIDR: baseMixedPricing.wniUnitPriceIDR,
+            baseWnaUnitIDR: baseMixedPricing.wnaUnitPriceIDR,
+            baseWniSubtotalIDR: baseMixedPricing.wniSubtotalIDR,
+            baseWnaSubtotalIDR: baseMixedPricing.wnaSubtotalIDR,
+            wniCount: baseMixedPricing.wniCount,
+            wnaCount: baseMixedPricing.wnaCount,
+            seasonal: otSeasonalResolved.seasonal,
+          });
+          mixedPricing = {
+            ...baseMixedPricing,
+            wniUnitPriceIDR: appliedOt.wniUnitPriceIDR,
+            wnaUnitPriceIDR: appliedOt.wnaUnitPriceIDR,
+            wniSubtotalIDR: appliedOt.wniSubtotalIDR,
+            wnaSubtotalIDR: appliedOt.wnaSubtotalIDR,
+            totalPriceIDR: appliedOt.totalPriceIDR,
+            totalPriceUSD: Math.round(appliedOt.totalPriceIDR / 16000),
+          };
+        }
+
         const pricingResult = {
           unitPriceIDR: otWnaCount > 0 && otWniCount === 0 ? mixedPricing.wnaUnitPriceIDR : mixedPricing.wniUnitPriceIDR,
           unitPriceUSD: mixedPricing.totalPax > 0 ? Math.round((mixedPricing.totalPriceIDR / mixedPricing.totalPax) / 16000) : 0,
@@ -3674,16 +3770,43 @@ app.post('/api/bookings', async (req, res) => {
           });
         }
 
-        // Decrement seats atomically in SQL only AFTER validation passes
-        await shareToursRepo.decrementBatchSeats(batch.id, otTotalCount);
-        isSeatsDecremented = true;
-        decrementedBatchId = batch.id;
-        decrementedSeatsCount = otTotalCount;
-
         const allBookings = await bookingsRepo.getAll();
         const bookingCode = (payload.bookingCode && payload.bookingCode.startsWith('SJ-OT-'))
           ? payload.bookingCode
           : generateUniqueOpenTripBookingCode(allBookings.map(b => b.bookingCode));
+        const generatedOtBookingId = payload.id || generateEntityId('book');
+
+        // Atomic 15-minute temporary hold acquisition (prevents overbooking across concurrent requests)
+        let otHoldMeta: any = null;
+        if (batchDateNormalized) {
+          const otHoldRes = await pricingAvailabilityRepo.acquireTemporaryHold({
+            bookingId: generatedOtBookingId,
+            bookingCode,
+            productType: 'share_tour',
+            productId: canonicalTripId,
+            departureDate: batchDateNormalized,
+            participantsCount: otTotalCount,
+            fallbackBatchCapacity: Number(batch.quota) || 10,
+          });
+          if (!otHoldRes.acquired) {
+            return res.status(409).json({
+              error: otHoldRes.message || 'Kuota tanggal keberangkatan ini sudah penuh atau ditutup.',
+              code: otHoldRes.code || 'SLOT_UNAVAILABLE',
+              remainingSlots: otHoldRes.remainingSlots,
+              capacity: otHoldRes.capacity,
+            });
+          }
+          if (otHoldRes.tracked) {
+            acquiredHoldBookingId = generatedOtBookingId;
+            otHoldMeta = otHoldRes.hold || null;
+          }
+        }
+
+        // Decrement seats atomically only AFTER atomic hold passes
+        await shareToursRepo.decrementBatchSeats(batch.id, otTotalCount);
+        isSeatsDecremented = true;
+        decrementedBatchId = batch.id;
+        decrementedSeatsCount = otTotalCount;
 
         const baseAmount = mixedPricing.totalPriceIDR;
 
@@ -3705,6 +3828,10 @@ app.post('/api/bookings', async (req, res) => {
           if (!reserveRes.valid) {
             await shareToursRepo.incrementBatchSeats(batch.id, count);
             isSeatsDecremented = false;
+            if (acquiredHoldBookingId) {
+              await pricingAvailabilityRepo.releaseHoldOrBookingSlot({ bookingId: acquiredHoldBookingId, reason: 'INVALID_PROMO_ROLLBACK' }).catch(() => {});
+              acquiredHoldBookingId = undefined;
+            }
             return res.status(400).json({
               error: reserveRes.message || 'Kode promo tidak valid.',
               code: reserveRes.reason || 'INVALID_PROMO'
@@ -3724,12 +3851,16 @@ app.post('/api/bookings', async (req, res) => {
           }
           await shareToursRepo.incrementBatchSeats(batch.id, count);
           isSeatsDecremented = false;
+          if (acquiredHoldBookingId) {
+            await pricingAvailabilityRepo.releaseHoldOrBookingSlot({ bookingId: acquiredHoldBookingId, reason: 'UNIQUE_CODE_EXHAUSTED_ROLLBACK' }).catch(() => {});
+            acquiredHoldBookingId = undefined;
+          }
           return res.status(503).json({ error: 'Semua kode unik pembayaran (1-99) sedang digunakan oleh transaksi aktif lain. Silakan coba beberapa saat lagi.' });
         }
         const paymentAmount = finalBaseAmount + uniqueCode;
 
         const newBooking = {
-          id: payload.id || generateEntityId('book'),
+          id: generatedOtBookingId,
           bookingCode,
           serviceType: 'shared',
           type: 'tour',
@@ -3773,6 +3904,12 @@ app.post('/api/bookings', async (req, res) => {
             promoCode: verifiedPromoCode,
             discountAmount: verifiedDiscount,
             verifiedDiscount,
+            inventoryHold: otHoldMeta ? {
+              holdId: otHoldMeta.id,
+              expiresAt: otHoldMeta.expiresAt,
+              quantity: otHoldMeta.quantity,
+              quotaUnit: otHoldMeta.quotaUnit
+            } : undefined,
             pricingSnapshot: {
               method: pricingResult.pricingMethod || 'legacy',
               pax: otTotalCount,
@@ -3787,6 +3924,7 @@ app.post('/api/bookings', async (req, res) => {
               unitPriceUSD: pricingResult.unitPriceUSD,
               totalPriceIDR: pricingResult.totalPriceIDR,
               matchedTierLabel: pricingResult.matchedTierLabel,
+              seasonalPricingSnapshot: otSeasonalResolved ? otSeasonalResolved.seasonal : null,
               capturedAt: new Date().toISOString()
             }
           },
@@ -3818,19 +3956,14 @@ app.post('/api/bookings', async (req, res) => {
           }
         }
 
-        // Validate date if provided: Must be valid calendar date, not in the past, and not a blackout date
+        // Validate date strictly in Asia/Jakarta timezone (ZERO UTC shift)
         if (selectedDate) {
-          const parsedDate = new Date(selectedDate);
-          if (isNaN(parsedDate.getTime())) {
+          const normalizedDate = normalizeJakartaDate(selectedDate);
+          if (!normalizedDate) {
             return res.status(400).json({ error: 'Format tanggal keberangkatan tidak valid.' });
           }
-          const yyyy = parsedDate.getFullYear();
-          const mm = String(parsedDate.getMonth() + 1).padStart(2, '0');
-          const dd = String(parsedDate.getDate()).padStart(2, '0');
-          const normalizedDate = `${yyyy}-${mm}-${dd}`;
 
-          const now = new Date();
-          const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+          const todayStr = getTodayJakartaISO();
           if (normalizedDate < todayStr) {
             return res.status(400).json({ error: 'Tanggal keberangkatan tidak boleh di masa lalu.' });
           }
@@ -4436,9 +4569,40 @@ app.post('/api/bookings', async (req, res) => {
             1
           )));
 
-          // Server-authoritative peak / weekend surcharge multiplier from database schedules
+          // Server-authoritative seasonal pricing + legacy schedule fallback
+          const ptDepartureDate = selectedDate || getTodayJakartaISO();
+          const resolvedPricingSource = {
+            startingPrice: Number(resolvedTour.startingPrice || resolvedTour.starting_price_usd || resolvedTour.price || 0),
+            startingPriceIDR: Number(resolvedTour.startingPriceIDR || resolvedTour.starting_price_idr || resolvedTour.wniPrice || resolvedTour.wni_price || 0),
+            wnaPrice: Number(resolvedTour.wnaPrice || resolvedTour.wna_price || 0),
+            wniPrice: Number(resolvedTour.wniPrice || resolvedTour.wni_price || resolvedTour.startingPriceIDR || resolvedTour.starting_price_idr || 0),
+            wnaPriceIDR: Number(resolvedTour.wnaPriceIDR || resolvedTour.wna_price_idr || 0),
+            pricingConfig: Boolean(
+              resolvedTour.pricingConfig &&
+              resolvedTour.pricingConfig.method &&
+              !resolvedTour.pricingConfig.isPricingDraft
+            ) ? resolvedTour.pricingConfig : null
+          };
+
+          const ptFallbackNormalWNI = Math.round(resolvedPricingSource.startingPriceIDR || resolvedPricingSource.wniPrice || 0);
+          const ptFallbackNormalWNA = Math.round(resolvedPricingSource.wnaPriceIDR || (resolvedPricingSource.wnaPrice ? resolvedPricingSource.wnaPrice * 16000 : 0));
+
+          const ptSeasonalResolved = await pricingAvailabilityRepo.resolveProductDatePricing({
+            productType: 'private_tour',
+            productId: resolvedTour.id,
+            departureDate: ptDepartureDate,
+            fallbackNormalWNI: ptFallbackNormalWNI,
+            fallbackNormalWNA: ptFallbackNormalWNA,
+          });
+
+          const usePtSeasonalEngine = Boolean(
+            ptSeasonalResolved.config?.seasonalPricingEnabled ||
+            ptSeasonalResolved.seasonal.isSeasonalOverride
+          );
+
+          // Server-authoritative peak / weekend surcharge multiplier from legacy schedules (ONLY when seasonal pricing is NOT enabled)
           let serverMultiplier = 1.0;
-          if (selectedDate) {
+          if (!usePtSeasonalEngine && selectedDate) {
             const allSchedules = await schedulesRepo.getAll();
             const peakSch = allSchedules.find((s: any) => {
               const sDate = s.startDate || s.date;
@@ -4453,21 +4617,12 @@ app.post('/api/bookings', async (req, res) => {
               serverMultiplier = peakSurcharge > 0 ? (1 + (peakSurcharge / 100)) : 1.15;
             } else {
               const [y, m, d] = selectedDate.split('-').map(Number);
-              const dayOfWeek = new Date(y, m - 1, d).getDay();
+              const dayOfWeek = new Date(Date.UTC(y, m - 1, d)).getUTCDay();
               if (dayOfWeek === 0 || dayOfWeek === 6) {
                 serverMultiplier = 1.15;
               }
             }
           }
-
-          // Server-authoritative calculation using PUBLISHED database tour prices ONLY
-          // NEVER use unpublished draft pricingConfig (isPricingDraft === true)
-          // NEVER multiply WNI price by 1.25x for WNA or fall back WNA -> WNI!
-          const hasPublishedDynamicPricing = Boolean(
-            resolvedTour.pricingConfig &&
-            resolvedTour.pricingConfig.method &&
-            !resolvedTour.pricingConfig.isPricingDraft
-          );
 
           const ptWniCount = hasSplitCounts ? parsedWniCount : (nationalityType === 'WNI' ? participants : 0);
           const ptWnaCount = hasSplitCounts ? parsedWnaCount : (nationalityType === 'WNI' ? 0 : participants);
@@ -4482,21 +4637,35 @@ app.post('/api/bookings', async (req, res) => {
             return res.status(400).json({ error: 'Minimal harus ada 1 peserta WNI atau WNA.' });
           }
 
-          const resolvedPricingSource = {
-            startingPrice: Number(resolvedTour.startingPrice || resolvedTour.starting_price_usd || resolvedTour.price || 0),
-            startingPriceIDR: Number(resolvedTour.startingPriceIDR || resolvedTour.starting_price_idr || resolvedTour.wniPrice || resolvedTour.wni_price || 0),
-            wnaPrice: Number(resolvedTour.wnaPrice || resolvedTour.wna_price || 0),
-            wniPrice: Number(resolvedTour.wniPrice || resolvedTour.wni_price || resolvedTour.startingPriceIDR || resolvedTour.starting_price_idr || 0),
-            wnaPriceIDR: Number(resolvedTour.wnaPriceIDR || resolvedTour.wna_price_idr || 0),
-            pricingConfig: hasPublishedDynamicPricing ? resolvedTour.pricingConfig : null
-          };
-
-          const mixedTourPricing = calculateMixedPrivateTourPricing(
+          const baseMixedTourPricing = calculateMixedPrivateTourPricing(
             resolvedPricingSource,
             ptWniCount,
             ptWnaCount,
             serverMultiplier
           );
+
+          let mixedTourPricing = baseMixedTourPricing;
+          if (usePtSeasonalEngine && ptSeasonalResolved.seasonal.isSeasonalOverride) {
+            const appliedPt = applySeasonalPriceToMixedQuote({
+              baseWniUnitIDR: baseMixedTourPricing.wniUnitPriceIDR,
+              baseWnaUnitIDR: baseMixedTourPricing.wnaUnitPriceIDR,
+              baseWniSubtotalIDR: baseMixedTourPricing.wniSubtotalIDR,
+              baseWnaSubtotalIDR: baseMixedTourPricing.wnaSubtotalIDR,
+              wniCount: baseMixedTourPricing.wniCount,
+              wnaCount: baseMixedTourPricing.wnaCount,
+              seasonal: ptSeasonalResolved.seasonal,
+            });
+            mixedTourPricing = {
+              ...baseMixedTourPricing,
+              wniUnitPriceIDR: appliedPt.wniUnitPriceIDR,
+              wnaUnitPriceIDR: appliedPt.wnaUnitPriceIDR,
+              wniSubtotalIDR: appliedPt.wniSubtotalIDR,
+              wnaSubtotalIDR: appliedPt.wnaSubtotalIDR,
+              totalPriceIDR: appliedPt.totalPriceIDR,
+              totalPriceUSD: Math.round(appliedPt.totalPriceIDR / 16000),
+              surchargeMultiplier: 1.0,
+            };
+          }
 
           if (ptWniCount > 0 && !mixedTourPricing.wniAvailable) {
             return res.status(400).json({
@@ -4530,7 +4699,8 @@ app.post('/api/bookings', async (req, res) => {
                 wniSubtotalIDR: mixedTourPricing.wniSubtotalIDR,
                 wnaSubtotalIDR: mixedTourPricing.wnaSubtotalIDR,
                 totalPriceIDR: mixedTourPricing.totalPriceIDR,
-                surchargeMultiplier: serverMultiplier
+                surchargeMultiplier: mixedTourPricing.surchargeMultiplier,
+                seasonalPricing: ptSeasonalResolved.seasonal
               }
             });
           }
@@ -4566,7 +4736,7 @@ app.post('/api/bookings', async (req, res) => {
             wniSubtotalIDR: mixedTourPricing.wniSubtotalIDR,
             wnaSubtotalIDR: mixedTourPricing.wnaSubtotalIDR,
             nationalityType: effectiveNationalityLabel,
-            surchargeMultiplier: serverMultiplier,
+            surchargeMultiplier: mixedTourPricing.surchargeMultiplier,
             pricingSnapshot: {
               method: mixedTourPricing.pricingMethod || 'legacy',
               pax: ptTotalPax,
@@ -4580,8 +4750,9 @@ app.post('/api/bookings', async (req, res) => {
               unitPriceIDR: effectiveUnitIDR,
               unitPriceUSD: effectiveUnitUSD,
               totalPriceIDR: mixedTourPricing.totalPriceIDR,
-              surchargeMultiplier: serverMultiplier,
+              surchargeMultiplier: mixedTourPricing.surchargeMultiplier,
               matchedTierLabel: mixedTourPricing.matchedTierLabel,
+              seasonalPricingSnapshot: ptSeasonalResolved.seasonal,
               capturedAt: new Date().toISOString()
             },
             highlights: resolvedTour.highlights || [],
@@ -4594,10 +4765,7 @@ app.post('/api/bookings', async (req, res) => {
         // Checks operational capacity limits for tour, airport, taxi, and rental.
         // Rejects with HTTP 409 if active bookings for this service on operationalDate have reached the limit.
         // -------------------------------------------------------------
-        const operationalDate = selectedDate || (() => {
-          const now = new Date();
-          return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-        })();
+        const operationalDate = selectedDate || getTodayJakartaISO();
 
         const currentLimits = await serviceLimitsRepo.getLimits();
         const defaultLimits: Record<string, number> = {
@@ -4633,6 +4801,38 @@ app.post('/api/bookings', async (req, res) => {
           });
         }
 
+        const generatedBookingId = payload.id || generateEntityId('book');
+        const bookingCode = payload.bookingCode || generateUniqueBookingCode(allExistingBookings.map(b => b.bookingCode));
+
+        // -------------------------------------------------------------
+        // Date-Based Booking Availability & Atomic 15-Minute Hold
+        // Prevents overbooking on per-product date inventory atomically.
+        // -------------------------------------------------------------
+        let ptHoldMeta: any = null;
+        if (detectedServiceType === 'tour' && matchedServiceId) {
+          const holdRes = await pricingAvailabilityRepo.acquireTemporaryHold({
+            bookingId: generatedBookingId,
+            bookingCode,
+            productType: 'private_tour',
+            productId: matchedServiceId,
+            departureDate: operationalDate,
+            participantsCount: count,
+          });
+          if (!holdRes.acquired) {
+            return res.status(409).json({
+              error: holdRes.message || 'Kuota untuk tanggal keberangkatan ini sudah penuh atau ditutup.',
+              code: holdRes.code || 'SLOT_UNAVAILABLE',
+              remainingSlots: holdRes.remainingSlots,
+              capacity: holdRes.capacity,
+              date: operationalDate
+            });
+          }
+          if (holdRes.tracked) {
+            acquiredHoldBookingId = generatedBookingId;
+            ptHoldMeta = holdRes.hold || null;
+          }
+        }
+
         // Authoritative Server-Side Promo Code Validation & Atomic Reservation
         const rawPromoCode = String(
           payload.promoCode || 
@@ -4649,6 +4849,10 @@ app.post('/api/bookings', async (req, res) => {
         if (rawPromoCode) {
           const reserveRes = await promoCodesRepo.reservePromoUsage(rawPromoCode, baseAmount);
           if (!reserveRes.valid) {
+            if (acquiredHoldBookingId) {
+              await pricingAvailabilityRepo.releaseHoldOrBookingSlot({ bookingId: acquiredHoldBookingId, reason: 'INVALID_PROMO_ROLLBACK' }).catch(() => {});
+              acquiredHoldBookingId = undefined;
+            }
             return res.status(400).json({
               error: reserveRes.message || 'Kode promo tidak valid.',
               code: reserveRes.reason || 'INVALID_PROMO'
@@ -4661,22 +4865,23 @@ app.post('/api/bookings', async (req, res) => {
 
         const finalBaseAmount = Math.max(0, baseAmount - verifiedDiscount);
 
-        // Authoritative uniqueCode and paymentAmount from SQL
+        // Authoritative uniqueCode and paymentAmount
         const uniqueCode = await generateUniquePaymentCodeAsync();
         if (uniqueCode === -1) {
           if (reservedPromoCode) {
             await promoCodesRepo.decrementUsage(reservedPromoCode).catch(() => {});
             reservedPromoCode = undefined;
           }
+          if (acquiredHoldBookingId) {
+            await pricingAvailabilityRepo.releaseHoldOrBookingSlot({ bookingId: acquiredHoldBookingId, reason: 'UNIQUE_CODE_EXHAUSTED_ROLLBACK' }).catch(() => {});
+            acquiredHoldBookingId = undefined;
+          }
           return res.status(503).json({ error: 'Semua kode unik pembayaran (1-99) sedang digunakan oleh transaksi aktif lain. Silakan coba beberapa saat lagi.' });
         }
         const paymentAmount = finalBaseAmount + uniqueCode;
 
-        const allBookings = await bookingsRepo.getAll();
-        const bookingCode = payload.bookingCode || generateUniqueBookingCode(allBookings.map(b => b.bookingCode));
-
         const newBooking = {
-          id: payload.id || generateEntityId('book'),
+          id: generatedBookingId,
           bookingCode,
           serviceType: detectedServiceType,
           serviceId: matchedServiceId,
@@ -4687,7 +4892,8 @@ app.post('/api/bookings', async (req, res) => {
           bookingType: 'private',
           tourBookingType: 'private',
           batchId: undefined,
-          departureDate: selectedDate || new Date().toISOString().split('T')[0],
+          departureDate: operationalDate,
+          bookingDate: operationalDate,
           fullName: sanitizedName,
           customerName: sanitizedName,
           email: cleanEmail || 'customer@example.com',
@@ -4712,7 +4918,16 @@ app.post('/api/bookings', async (req, res) => {
             ...(payload.nationalityType ? { nationalityType: payload.nationalityType } : {}),
             ...(tourSnapshot ? {
               duration: payload.details?.duration || tourSnapshot.duration,
-              vehicleName: payload.details?.vehicleName || tourSnapshot.vehicleName
+              vehicleName: payload.details?.vehicleName || tourSnapshot.vehicleName,
+              pricingSnapshot: tourSnapshot.pricingSnapshot
+            } : {}),
+            ...(ptHoldMeta ? {
+              inventoryHold: {
+                holdId: ptHoldMeta.id,
+                expiresAt: ptHoldMeta.expiresAt,
+                quantity: ptHoldMeta.quantity,
+                quotaUnit: ptHoldMeta.quotaUnit
+              }
             } : {}),
             ...(rentalBreakdown ? {
               rentalBreakdown,
@@ -4743,6 +4958,9 @@ app.post('/api/bookings', async (req, res) => {
       }
       if (isSeatsDecremented && decrementedBatchId && decrementedSeatsCount > 0) {
         await shareToursRepo.incrementBatchSeats(decrementedBatchId, decrementedSeatsCount).catch(() => {});
+      }
+      if (acquiredHoldBookingId) {
+        await pricingAvailabilityRepo.releaseHoldOrBookingSlot({ bookingId: acquiredHoldBookingId, reason: 'BOOKING_CREATE_ERROR_ROLLBACK' }).catch(() => {});
       }
       console.error('[Error in POST /api/bookings]:', e);
       return res.status(500).json({ error: 'Gagal memproses pendaftaran booking: ' + (e.message || '') });
@@ -4850,9 +5068,28 @@ app.put('/api/bookings/:id', requireAdminAuth, requirePermission('manageBookings
       await promoCodesRepo.decrementUsage(originalPromo).catch(() => {});
     }
 
+    const invTargetPut = extractBookingInventoryTarget(originalBooking);
+    if (isNowRejected && !wasRejected) {
+      await pricingAvailabilityRepo.releaseHoldOrBookingSlot({
+        bookingId,
+        reason: 'ADMIN_CANCELLED',
+        productType: invTargetPut?.productType,
+        productId: invTargetPut?.productId,
+        departureDate: invTargetPut?.departureDate,
+      }).catch(() => {});
+    }
+
     // Persist to DB
     const updated = await bookingsRepo.update(bookingId, updates);
     const updatedStatus = updated ? normalizeBookingStatus(updated) : normalizedUpdateStatus;
+
+    if (wasRejected && !isNowRejected && invTargetPut) {
+      await pricingAvailabilityRepo.reconcileDateInventory(
+        invTargetPut.productType,
+        invTargetPut.productId,
+        invTargetPut.departureDate
+      ).catch(() => {});
+    }
 
     if (updatedStatus === 'Confirmed' || updatedStatus === 'Completed') {
       await syncInvoiceForBooking(updated || originalBooking, 'PAID');
@@ -4935,6 +5172,17 @@ app.all(['/api/bookings/:id/status'], requireAdminAuth, requirePermission('manag
       ? (originalBooking.confirmedAt || new Date().toISOString()) 
       : originalBooking.confirmedAt;
 
+    const invTargetStatus = extractBookingInventoryTarget(originalBooking);
+    if (isNowRejected && !wasRejected) {
+      await pricingAvailabilityRepo.releaseHoldOrBookingSlot({
+        bookingId,
+        reason: 'ADMIN_CANCELLED',
+        productType: invTargetStatus?.productType,
+        productId: invTargetStatus?.productId,
+        departureDate: invTargetStatus?.departureDate,
+      }).catch(() => {});
+    }
+
     const updated = await bookingsRepo.update(bookingId, {
       status: newBookingStatus as any,
       paymentStatus: newPaymentStatus as any,
@@ -4942,6 +5190,14 @@ app.all(['/api/bookings/:id/status'], requireAdminAuth, requirePermission('manag
       adminNotes: adminNotes !== undefined ? adminNotes : (originalBooking?.adminNotes || ''),
       rejectReason: rejectReason !== undefined ? rejectReason : (originalBooking?.rejectReason || '')
     });
+
+    if (wasRejected && !isNowRejected && invTargetStatus) {
+      await pricingAvailabilityRepo.reconcileDateInventory(
+        invTargetStatus.productType,
+        invTargetStatus.productId,
+        invTargetStatus.departureDate
+      ).catch(() => {});
+    }
 
     if (newBookingStatus === 'Confirmed' || newBookingStatus === 'Completed') {
       await syncInvoiceForBooking(updated || originalBooking, 'PAID');
@@ -7536,6 +7792,26 @@ app.post(['/api/artopay/payment-intent', '/artopay/payment-intent', '/api/paymen
       return res.status(400).json({ error: 'Pesanan ini telah dibatalkan atau ditolak. Tidak dapat membuat transaksi pembayaran.' });
     }
 
+    // Ensure 15-minute temporary inventory hold is active when customer enters payment checkout
+    const paymentInvTarget = extractBookingInventoryTarget(existingOrder);
+    if (paymentInvTarget) {
+      const holdCheck = await pricingAvailabilityRepo.ensureHoldForPayment({
+        bookingId: existingOrder.id,
+        bookingCode: existingOrder.bookingCode || existingOrder.id,
+        productType: paymentInvTarget.productType,
+        productId: paymentInvTarget.productId,
+        departureDate: paymentInvTarget.departureDate,
+        participantsCount: paymentInvTarget.participantsCount,
+      });
+      if (!holdCheck.ok) {
+        return res.status(409).json({
+          error: holdCheck.message || 'Slot keberangkatan untuk pesanan ini sudah tidak tersedia atau waktu reservasi 15 menit telah habis.',
+          code: holdCheck.code || 'SLOT_UNAVAILABLE',
+          remainingSlots: holdCheck.remainingSlots
+        });
+      }
+    }
+
     // Backend authoritative amount check (Never trust frontend amount directly)
     // Server Authoritative: paymentAmount = verifiedBaseAmount - verifiedDiscount + uniqueCode (MEDIUM-02D)
     const verifiedDiscount = Math.max(0, Math.round(Number(
@@ -8323,6 +8599,15 @@ app.post(['/api/artopay/webhook', '/artopay/webhook'], async (req, res) => {
             });
           } catch (_) {}
           await shareToursRepo.recalculateBatchSeats();
+          const expInvTarget = extractBookingInventoryTarget(booking);
+          await pricingAvailabilityRepo.releaseHoldOrBookingSlot({
+            bookingId: booking.id,
+            reason: 'ARTOPAY_PAYMENT_EXPIRED',
+            markAsExpired: true,
+            productType: expInvTarget?.productType,
+            productId: expInvTarget?.productId,
+            departureDate: expInvTarget?.departureDate,
+          }).catch(() => {});
         }
         return res.status(200).json({
           success: true,
@@ -8395,6 +8680,14 @@ app.post(['/api/artopay/webhook', '/artopay/webhook'], async (req, res) => {
     } catch (_) {}
 
     await shareToursRepo.recalculateBatchSeats();
+    const paidInvTarget = extractBookingInventoryTarget(booking);
+    await pricingAvailabilityRepo.confirmHoldOnPaymentSuccess({
+      bookingId: booking.id,
+      productType: paidInvTarget?.productType,
+      productId: paidInvTarget?.productId,
+      departureDate: paidInvTarget?.departureDate,
+      participantsCount: paidInvTarget?.participantsCount,
+    }).catch(() => {});
 
     return res.status(200).json({
       success: true,
@@ -8669,6 +8962,14 @@ app.get(['/api/orders/:orderId/payment-status', '/api/artopay/status/:orderId'],
                   });
                 } catch (_) {}
                 await shareToursRepo.recalculateBatchSeats();
+                const pollPaidTarget = extractBookingInventoryTarget(booking);
+                await pricingAvailabilityRepo.confirmHoldOnPaymentSuccess({
+                  bookingId: booking.id,
+                  productType: pollPaidTarget?.productType,
+                  productId: pollPaidTarget?.productId,
+                  departureDate: pollPaidTarget?.departureDate,
+                  participantsCount: pollPaidTarget?.participantsCount,
+                }).catch(() => {});
               } else {
                 const refreshed = await bookingsRepo.getById(booking.id);
                 if (refreshed) booking = refreshed;
@@ -8693,6 +8994,15 @@ app.get(['/api/orders/:orderId/payment-status', '/api/artopay/status/:orderId'],
                   });
                 } catch (_) {}
                 await shareToursRepo.recalculateBatchSeats();
+                const pollExpTarget = extractBookingInventoryTarget(booking);
+                await pricingAvailabilityRepo.releaseHoldOrBookingSlot({
+                  bookingId: booking.id,
+                  reason: `ARTOPAY_STATUS_${nextPayStatus.toUpperCase()}`,
+                  markAsExpired: nextPayStatus === 'Expired',
+                  productType: pollExpTarget?.productType,
+                  productId: pollExpTarget?.productId,
+                  departureDate: pollExpTarget?.departureDate,
+                }).catch(() => {});
               }
             }
           }

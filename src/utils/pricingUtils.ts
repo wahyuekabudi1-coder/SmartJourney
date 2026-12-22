@@ -17,6 +17,13 @@ import {
   calculateMixedGroupServicePricing,
   calculateMixedFromPublicPricing
 } from './servicePricingEngine';
+import type {
+  AvailabilityStatus,
+  EffectiveSeasonalPriceResult,
+  InventoryProductType,
+  PublicDateAvailabilityItem,
+  QuotaUnit
+} from './seasonalPricingEngine';
 
 export const EXCHANGE_RATE_USD_TO_IDR = 16000;
 export const EXCHANGE_RATE_USD_TO_CNY = 7.2;
@@ -302,6 +309,17 @@ export interface MixedTourPricingResult {
   hasTieredPricing: boolean;
   tierPreview: TierPreviewItem[];
   unavailableReasons: string[];
+  seasonalPricing?: EffectiveSeasonalPriceResult | null;
+  dateAvailability?: {
+    status: AvailabilityStatus;
+    capacity: number | null;
+    bookedQuantity?: number;
+    heldQuantity?: number;
+    usedQuantity: number;
+    remainingSlots: number | null;
+    quotaUnit: QuotaUnit;
+    isClosed: boolean;
+  } | null;
 }
 
 function buildPublicTierPreview(
@@ -664,8 +682,52 @@ export async function fetchAuthoritativePricingQuote(
     pricingPublished: Boolean(data?.pricingPublished),
     hasTieredPricing: false,
     tierPreview: [],
-    unavailableReasons: Array.isArray(data?.unavailableReasons) ? data.unavailableReasons : []
+    unavailableReasons: Array.isArray(data?.unavailableReasons) ? data.unavailableReasons : [],
+    seasonalPricing: data?.seasonalPricing || null,
+    dateAvailability: data?.dateAvailability || null
   };
+}
+
+export interface PublicAvailabilityCalendarResponse {
+  productType: InventoryProductType;
+  productId: string;
+  timezone: string;
+  todayJakarta: string;
+  startDate: string;
+  endDate: string;
+  quotaUnit: QuotaUnit;
+  seasonalPricingEnabled: boolean;
+  normalPriceWNI: number;
+  normalPriceWNA: number;
+  dates: PublicDateAvailabilityItem[];
+}
+
+export async function fetchPublicDateAvailability(
+  params: {
+    productType: InventoryProductType;
+    productId: string;
+    year?: number;
+    month?: number;
+    startDate?: string;
+    endDate?: string;
+  },
+  signal?: AbortSignal
+): Promise<PublicAvailabilityCalendarResponse> {
+  const qs = new URLSearchParams();
+  if (params.year) qs.set('year', String(params.year));
+  if (params.month) qs.set('month', String(params.month));
+  if (params.startDate) qs.set('startDate', params.startDate);
+  if (params.endDate) qs.set('endDate', params.endDate);
+
+  const res = await fetch(
+    `/api/availability/${params.productType}/${encodeURIComponent(params.productId)}?${qs.toString()}`,
+    { signal }
+  );
+  if (!res.ok) {
+    const errBody = await res.json().catch(() => ({}));
+    throw new Error(errBody?.error || 'Gagal memuat kalender ketersediaan.');
+  }
+  return (await res.json()) as PublicAvailabilityCalendarResponse;
 }
 
 

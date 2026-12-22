@@ -17,9 +17,15 @@ import { useLanguageCurrency } from "../LanguageCurrencyContext";
 import {
   calculateMixedShareTourPricing,
   fetchAuthoritativePricingQuote,
+  fetchPublicDateAvailability,
   idrToUSD,
   type MixedTourPricingResult
 } from "../../utils/pricingUtils";
+import {
+  getTodayJakartaISO,
+  type PublicDateAvailabilityItem,
+  type QuotaUnit
+} from "../../utils/seasonalPricingEngine";
 import { trackTourDetailView, trackBookNowClick } from "../../lib/analytics";
 import CustomerReviewsSection from "../../components/CustomerReviewsSection";
 import { TourHeroBanner } from "../../components/booking/TourHeroBanner";
@@ -50,11 +56,7 @@ interface TripDetailProps {
 }
 
 function getTodayIsoLocal(): string {
-  const now = new Date();
-  const y = now.getFullYear();
-  const m = String(now.getMonth() + 1).padStart(2, "0");
-  const d = String(now.getDate()).padStart(2, "0");
-  return `${y}-${m}-${d}`;
+  return getTodayJakartaISO();
 }
 
 export default function TripDetail({
@@ -81,6 +83,8 @@ export default function TripDetail({
   const [serverQuote, setServerQuote] = useState<MixedTourPricingResult | null>(null);
   const [isPricingLoading, setIsPricingLoading] = useState(false);
   const [pricingError, setPricingError] = useState<string | null>(null);
+  const [availabilityMap, setAvailabilityMap] = useState<Record<string, PublicDateAvailabilityItem>>({});
+  const [productQuotaUnit, setProductQuotaUnit] = useState<QuotaUnit>("per_participant");
 
   useEffect(() => {
     if (trip?.id) {
@@ -141,7 +145,53 @@ export default function TripDetail({
     setPackedItems({});
     setServerQuote(null);
     setPricingError(null);
+    setAvailabilityMap({});
+    setProductQuotaUnit("per_participant");
   }, [trip?.id]);
+
+  // Fetch live date availability & seasonal pricing for Open Trip departure range
+  useEffect(() => {
+    if (!sanitizedTrip?.id || selectableBatches.length === 0) return;
+    const dates = selectableBatches.map((b) => b.departureDate).filter(Boolean).sort();
+    if (dates.length === 0) return;
+    const startDate = dates[0];
+    const endDate = dates[dates.length - 1];
+    const controller = new AbortController();
+    let active = true;
+
+    fetchPublicDateAvailability(
+      {
+        productType: "share_tour",
+        productId: sanitizedTrip.id,
+        startDate,
+        endDate
+      },
+      controller.signal
+    )
+      .then((res) => {
+        if (!active || !res) return;
+        if (res.quotaUnit) {
+          setProductQuotaUnit(res.quotaUnit);
+        }
+        if (Array.isArray(res.dates) && res.dates.length > 0) {
+          setAvailabilityMap((prev) => {
+            const next = { ...prev };
+            for (const item of res.dates) {
+              if (item?.date) next[item.date] = item;
+            }
+            return next;
+          });
+        }
+      })
+      .catch(() => {
+        // Non-blocking fallback to batch seats
+      });
+
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [sanitizedTrip?.id, selectableBatches]);
 
   // If currently selected batch is no longer selectable, clear it
   useEffect(() => {
@@ -356,8 +406,16 @@ export default function TripDetail({
     .filter((tr) => tr.id !== trip.id && tr.status !== "archived" && tr.status !== "draft")
     .slice(0, 3);
 
+  const selectedDateAvailability = selectedDate ? availabilityMap[selectedDate] : undefined;
+  const isSelectedDateUnavailable =
+    selectedDateAvailability?.status === "sold_out" ||
+    selectedDateAvailability?.status === "closed" ||
+    mixedPricing.dateAvailability?.status === "sold_out" ||
+    mixedPricing.dateAvailability?.status === "closed";
+
   const canProceed =
     Boolean(selectedBatchId) &&
+    !isSelectedDateUnavailable &&
     !isPricingLoading &&
     !pricingError &&
     mixedPricing.totalPax > 0 &&
@@ -371,11 +429,83 @@ export default function TripDetail({
     if (el) el.scrollIntoView({ behavior: "smooth" });
   };
 
-  const handleProceed = () => {
+  const handleProceed = async () => {
     if (!canProceed) {
       scrollToBooking();
       return;
     }
+
+    let finalTotalPriceIDR = mixedPricing.totalPriceIDR;
+
+    // Refresh authoritative price & remaining quota right before entering checkout
+    if (sanitizedTrip?.id && selectedBatchId && (wniCount > 0 || wnaCount > 0)) {
+      setIsPricingLoading(true);
+      setPricingError(null);
+      try {
+        const freshQuote = await fetchAuthoritativePricingQuote({
+          serviceType: "share_tour",
+          serviceId: sanitizedTrip.id,
+          batchId: selectedBatchId,
+          date: selectedDate || undefined,
+          wniCount,
+          wnaCount
+        });
+        setServerQuote(freshQuote);
+        finalTotalPriceIDR = freshQuote.totalPriceIDR;
+        if (freshQuote.dateAvailability && selectedDate) {
+          const da = freshQuote.dateAvailability;
+          setAvailabilityMap((prev) => ({
+            ...prev,
+            [selectedDate]: {
+              ...(prev[selectedDate] || {
+                date: selectedDate,
+                normalPriceWNI: freshQuote.seasonalPricing?.normalPriceWNI || freshQuote.wniUnitPriceIDR || 0,
+                normalPriceWNA: freshQuote.seasonalPricing?.normalPriceWNA || freshQuote.wnaUnitPriceIDR || 0,
+                effectivePriceWNI: freshQuote.seasonalPricing?.effectivePriceWNI || freshQuote.wniUnitPriceIDR || 0,
+                effectivePriceWNA: freshQuote.seasonalPricing?.effectivePriceWNA || freshQuote.wnaUnitPriceIDR || 0,
+                seasonType: freshQuote.seasonalPricing?.seasonType || "normal",
+                seasonLabel: freshQuote.seasonalPricing?.seasonLabel || "Harga Normal",
+                appliedRuleId: freshQuote.seasonalPricing?.appliedRuleId || null,
+                isPast: false
+              }),
+              date: selectedDate,
+              status: da.status,
+              usedQuantity: da.usedQuantity,
+              remainingSlots: da.remainingSlots,
+              capacity: da.capacity,
+              isClosed: da.isClosed,
+              selectable: da.status !== "sold_out" && da.status !== "closed",
+              quotaUnit: da.quotaUnit
+            }
+          }));
+          if (da.status === "sold_out" || da.status === "closed") {
+            setPricingError(
+              da.status === "closed"
+                ? "Jadwal keberangkatan ini sedang ditutup. Silakan pilih jadwal lain."
+                : "Kuota pada jadwal ini sudah penuh (Sold Out). Silakan pilih jadwal lain."
+            );
+            setIsPricingLoading(false);
+            return;
+          }
+          const needed = da.quotaUnit === "per_participant" ? wniCount + wnaCount : 1;
+          if (da.remainingSlots !== null && da.remainingSlots < needed) {
+            setPricingError(
+              `Sisa kuota pada jadwal ini tinggal ${da.remainingSlots} ${
+                da.quotaUnit === "per_participant" ? "kursi" : "booking"
+              }. Kurangi jumlah peserta atau pilih jadwal lain.`
+            );
+            setIsPricingLoading(false);
+            return;
+          }
+        }
+        setIsPricingLoading(false);
+      } catch (err: any) {
+        setPricingError(err?.message || "Gagal memverifikasi harga dan ketersediaan terbaru.");
+        setIsPricingLoading(false);
+        return;
+      }
+    }
+
     trackBookNowClick(trip.title, "Open Trip", trip.id);
     const resolvedNat: OpenTripBookingSelection["nationalityType"] =
       wnaCount > 0 ? wnaRegion : "WNI";
@@ -385,7 +515,7 @@ export default function TripDetail({
       wnaCount: wnaCount > 0 ? wnaCount : 0,
       wnaRegion,
       nationalityType: resolvedNat,
-      expectedTotalPriceIDR: mixedPricing.totalPriceIDR
+      expectedTotalPriceIDR: finalTotalPriceIDR
     });
   };
 
@@ -437,6 +567,8 @@ export default function TripDetail({
         availableBatches={selectableBatches}
         selectedBatchId={selectedBatchId}
         onSelectBatch={handleSelectBatch}
+        dateAvailabilityMap={availabilityMap}
+        quotaUnit={productQuotaUnit}
         wniCount={wniCount}
         wnaCount={wnaCount}
         onChangeWniCount={setWniCount}

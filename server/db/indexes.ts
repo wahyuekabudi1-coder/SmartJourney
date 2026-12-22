@@ -129,6 +129,25 @@ export const REQUIRED_MONGO_INDEXES: IndexSpec[] = [
   // 21. service_pricing_configs
   { collection: COLLECTIONS.SERVICE_PRICING_CONFIGS, keys: { id: 1 }, options: { unique: true, name: 'idx_service_pricing_id_unique' } },
   { collection: COLLECTIONS.SERVICE_PRICING_CONFIGS, keys: { serviceType: 1, serviceId: 1 }, options: { unique: true, name: 'idx_service_pricing_lookup_unique' } },
+
+  // 22. product_inventory_configs
+  { collection: COLLECTIONS.PRODUCT_INVENTORY_CONFIGS, keys: { id: 1 }, options: { unique: true, name: 'idx_prod_inv_cfg_id_unique' } },
+  { collection: COLLECTIONS.PRODUCT_INVENTORY_CONFIGS, keys: { productType: 1, productId: 1 }, options: { unique: true, name: 'idx_prod_inv_cfg_lookup_unique' } },
+
+  // 23. seasonal_pricing_rules
+  { collection: COLLECTIONS.SEASONAL_PRICING_RULES, keys: { id: 1 }, options: { unique: true, name: 'idx_seasonal_rules_id_unique' } },
+  { collection: COLLECTIONS.SEASONAL_PRICING_RULES, keys: { productType: 1, productId: 1, isActive: 1, startDate: 1, endDate: 1 }, options: { name: 'idx_seasonal_rules_product_range' } },
+
+  // 24. date_inventory (Atomic slot lock per product & departure date)
+  { collection: COLLECTIONS.DATE_INVENTORY, keys: { id: 1 }, options: { unique: true, name: 'idx_date_inventory_id_unique' } },
+  { collection: COLLECTIONS.DATE_INVENTORY, keys: { productType: 1, productId: 1, departureDate: 1 }, options: { unique: true, name: 'idx_date_inventory_product_date_unique' } },
+  { collection: COLLECTIONS.DATE_INVENTORY, keys: { departureDate: 1, availabilityStatus: 1 }, options: { name: 'idx_date_inventory_date_status' } },
+
+  // 25. inventory_holds (15-minute temporary payment holds)
+  { collection: COLLECTIONS.INVENTORY_HOLDS, keys: { id: 1 }, options: { unique: true, name: 'idx_inventory_holds_id_unique' } },
+  { collection: COLLECTIONS.INVENTORY_HOLDS, keys: { bookingId: 1 }, options: { unique: true, name: 'idx_inventory_holds_booking_unique' } },
+  { collection: COLLECTIONS.INVENTORY_HOLDS, keys: { productType: 1, productId: 1, departureDate: 1, status: 1, expiresAt: 1 }, options: { name: 'idx_inventory_holds_lookup_expiry' } },
+  { collection: COLLECTIONS.INVENTORY_HOLDS, keys: { status: 1, expiresAt: 1 }, options: { name: 'idx_inventory_holds_active_expiry' } },
 ];
 
 export async function ensureMongoIndexes(force = false): Promise<{ created: number; databaseName: string }> {

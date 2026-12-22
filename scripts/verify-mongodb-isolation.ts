@@ -248,8 +248,8 @@ test('NoSQL operator injection guard blocks object inputs', () => {
   assert.equal(safeEscapeRegex('a.b*(c)+[d]?'), 'a\\.b\\*\\(c\\)\\+\\[d\\]\\?');
 });
 
-test('All 21 collections are registered with MongoDB indexes', () => {
-  assert.equal(ALL_COLLECTION_NAMES.length, 21);
+test('All 25 collections are registered with MongoDB indexes', () => {
+  assert.equal(ALL_COLLECTION_NAMES.length, 25);
   const indexedCollections = new Set(REQUIRED_MONGO_INDEXES.map((i) => i.collection));
   for (const name of ALL_COLLECTION_NAMES) {
     assert.ok(indexedCollections.has(name), `Missing index spec for collection: ${name}`);

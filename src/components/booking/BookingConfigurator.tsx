@@ -16,6 +16,11 @@ import {
   X
 } from 'lucide-react';
 import type { MixedTourPricingResult } from '../../utils/pricingUtils';
+import {
+  getTodayJakartaISO,
+  type PublicDateAvailabilityItem,
+  type QuotaUnit
+} from '../../utils/seasonalPricingEngine';
 
 export interface SelectableBatchOption {
   id: string;
@@ -39,6 +44,10 @@ export interface BookingConfiguratorProps {
   /** Private Tour blackout / peak schedule helpers */
   isDateBlackedOut?: (isoDate: string) => boolean;
   isDatePeakOrWeekend?: (isoDate: string) => { isSurcharge: boolean; label?: string; multiplier: number };
+  /** Date-based availability & seasonal pricing map keyed by YYYY-MM-DD (Asia/Jakarta) */
+  dateAvailabilityMap?: Record<string, PublicDateAvailabilityItem>;
+  onVisibleMonthChange?: (year: number, month1Based: number) => void;
+  quotaUnit?: QuotaUnit;
   /** Split guest counts */
   wniCount: number;
   wnaCount: number;
@@ -102,18 +111,24 @@ const MONTH_NAMES_ID = [
 const WEEKDAY_LABELS_ID = ['Min', 'Sen', 'Sel', 'Rab', 'Kam', 'Jum', 'Sab'];
 
 function getTodayIsoLocal(): string {
-  const now = new Date();
-  const y = now.getFullYear();
-  const m = String(now.getMonth() + 1).padStart(2, '0');
-  const d = String(now.getDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
+  return getTodayJakartaISO();
+}
+
+function formatCompactPriceIDR(amount: number): string {
+  if (!amount || amount <= 0) return '';
+  if (amount >= 1000000) {
+    const jt = amount / 1000000;
+    return `${jt % 1 === 0 ? jt.toFixed(0) : jt.toFixed(2).replace(/0$/, '')}jt`;
+  }
+  if (amount >= 1000) return `${Math.round(amount / 1000)}rb`;
+  return `Rp${amount}`;
 }
 
 function formatDateReadableID(isoDate: string): string {
   if (!isoDate || !/^\d{4}-\d{2}-\d{2}$/.test(isoDate)) return isoDate || 'Belum dipilih';
   const [y, m, d] = isoDate.split('-').map(Number);
-  const dt = new Date(y, m - 1, d);
-  const dayName = ['Minggu', 'Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu'][dt.getDay()];
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  const dayName = ['Minggu', 'Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu'][dt.getUTCDay()];
   return `${dayName}, ${d} ${MONTH_NAMES_ID[m - 1]} ${y}`;
 }
 
@@ -126,6 +141,9 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
   onSelectBatch,
   isDateBlackedOut,
   isDatePeakOrWeekend,
+  dateAvailabilityMap,
+  onVisibleMonthChange,
+  quotaUnit,
   wniCount,
   wnaCount,
   onChangeWniCount,
@@ -144,6 +162,7 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
   children
 }) => {
   const [summaryImgFailed, setSummaryImgFailed] = useState(false);
+  const [dateInputNotice, setDateInputNotice] = useState<string | null>(null);
   useEffect(() => {
     setSummaryImgFailed(false);
   }, [tourMeta?.image]);
@@ -160,9 +179,15 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
       const [y, m] = seed.split('-').map(Number);
       return { year: y, month: m - 1 };
     }
-    const now = new Date();
-    return { year: now.getFullYear(), month: now.getMonth() };
+    const [ty, tm] = todayIso.split('-').map(Number);
+    return { year: ty, month: tm - 1 };
   });
+
+  useEffect(() => {
+    if (onVisibleMonthChange) {
+      onVisibleMonthChange(calMonth.year, calMonth.month + 1);
+    }
+  }, [calMonth.year, calMonth.month, onVisibleMonthChange]);
 
   const batchByDate = useMemo(() => {
     const map = new Map<string, SelectableBatchOption>();
@@ -173,9 +198,50 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
     return map;
   }, [availableBatches]);
 
-  const effectiveMaxPax = mode === 'shared'
-    ? Math.max(0, Number(activeBatch?.availableSeats || 0))
-    : Math.max(1, maxPax);
+  const selectedDateAvailability = useMemo<PublicDateAvailabilityItem | null>(() => {
+    const key = mode === 'shared' ? (activeBatch?.departureDate || selectedDate) : selectedDate;
+    if (!key) return null;
+    return dateAvailabilityMap?.[key] || null;
+  }, [mode, activeBatch?.departureDate, selectedDate, dateAvailabilityMap]);
+
+  const effectiveQuotaUnit: QuotaUnit =
+    selectedDateAvailability?.quotaUnit ||
+    pricing.dateAvailability?.quotaUnit ||
+    quotaUnit ||
+    (mode === 'shared' ? 'per_participant' : 'per_booking');
+
+  const selectedDateRemaining =
+    pricing.dateAvailability?.remainingSlots !== undefined
+      ? pricing.dateAvailability.remainingSlots
+      : selectedDateAvailability?.remainingSlots ?? null;
+
+  const isSelectedDateBlocked = Boolean(
+    selectedDateAvailability &&
+      (selectedDateAvailability.isClosed ||
+        selectedDateAvailability.status === 'closed' ||
+        selectedDateAvailability.status === 'sold_out' ||
+        !selectedDateAvailability.selectable)
+  ) || Boolean(
+    pricing.dateAvailability &&
+      (pricing.dateAvailability.isClosed ||
+        pricing.dateAvailability.status === 'closed' ||
+        pricing.dateAvailability.status === 'sold_out')
+  );
+
+  const effectiveMaxPax = (() => {
+    if (isSelectedDateBlocked) return 0;
+    if (mode === 'shared') {
+      const batchRem = Math.max(0, Number(activeBatch?.availableSeats || 0));
+      if (selectedDateRemaining !== null && selectedDateRemaining !== undefined) {
+        return Math.min(batchRem, Math.max(0, selectedDateRemaining));
+      }
+      return batchRem;
+    }
+    if (effectiveQuotaUnit === 'per_participant' && selectedDateRemaining !== null && selectedDateRemaining !== undefined) {
+      return Math.min(Math.max(1, maxPax), Math.max(0, selectedDateRemaining));
+    }
+    return Math.max(1, maxPax);
+  })();
 
   // Strict mutually exclusive category state: only 'WNI' OR 'WNA' can be active
   const [selectedCategory, setSelectedCategory] = useState<'WNI' | 'WNA' | null>(() => {
@@ -266,6 +332,7 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
 
   const canProceed =
     hasSelectedDate &&
+    !isSelectedDateBlocked &&
     activeCategory !== null &&
     totalPax > 0 &&
     !isPricingLoading &&
@@ -274,10 +341,10 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
     !hasInvalidSelectedCategory &&
     !isProceedDisabled;
 
-  // Build calendar cells
+  // Build calendar cells (pure UTC calendar arithmetic — zero local timezone shift)
   const calendarDays = useMemo(() => {
-    const firstDayOfMonth = new Date(calMonth.year, calMonth.month, 1).getDay();
-    const daysInMonth = new Date(calMonth.year, calMonth.month + 1, 0).getDate();
+    const firstDayOfMonth = new Date(Date.UTC(calMonth.year, calMonth.month, 1)).getUTCDay();
+    const daysInMonth = new Date(Date.UTC(calMonth.year, calMonth.month + 1, 0)).getUTCDate();
     const cells: Array<{ iso: string | null; day: number | null }> = [];
     for (let i = 0; i < firstDayOfMonth; i++) cells.push({ iso: null, day: null });
     for (let d = 1; d <= daysInMonth; d++) {
@@ -300,8 +367,8 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
   };
 
   const isPrevMonthDisabled = (() => {
-    const now = new Date();
-    return calMonth.year < now.getFullYear() || (calMonth.year === now.getFullYear() && calMonth.month <= now.getMonth());
+    const [ty, tm] = todayIso.split('-').map(Number);
+    return calMonth.year < ty || (calMonth.year === ty && calMonth.month <= tm - 1);
   })();
 
   const l = {
@@ -377,12 +444,28 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
                     value={selectedDate}
                     onChange={(e) => {
                       const val = e.target.value;
+                      setDateInputNotice(null);
                       if (!val) {
                         onSelectDate('');
                         return;
                       }
-                      if (val < todayIso) return;
-                      if (isDateBlackedOut?.(val)) return;
+                      if (val < todayIso) {
+                        setDateInputNotice('Tanggal keberangkatan tidak boleh di masa lalu.');
+                        return;
+                      }
+                      if (isDateBlackedOut?.(val)) {
+                        setDateInputNotice('Tanggal yang dipilih sedang tidak tersedia.');
+                        return;
+                      }
+                      const avail = dateAvailabilityMap?.[val];
+                      if (avail && (avail.isClosed || avail.status === 'closed' || avail.status === 'sold_out' || !avail.selectable)) {
+                        setDateInputNotice(
+                          avail.status === 'closed' || avail.isClosed
+                            ? `Tanggal ${val} sedang ditutup (Closed). Silakan pilih tanggal lain.`
+                            : `Kuota tanggal ${val} sudah penuh (Sold Out). Silakan pilih tanggal lain.`
+                        );
+                        return;
+                      }
                       onSelectDate(val);
                       const [y, m] = val.split('-').map(Number);
                       setCalMonth({ year: y, month: m - 1 });
@@ -396,6 +479,13 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
                   </span>
                 )}
               </div>
+
+              {dateInputNotice && (
+                <div className="rounded-xl bg-rose-50 border border-rose-200 px-3 py-2 text-xs text-rose-800 flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0 text-rose-600" />
+                  <span>{dateInputNotice}</span>
+                </div>
+              )}
 
               {/* Modern Month Calendar */}
               <div>
@@ -433,33 +523,106 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
                 <div className="grid grid-cols-7 gap-1">
                   {calendarDays.map((cell, idx) => {
                     if (!cell.iso || !cell.day) {
-                      return <div key={`empty-${idx}`} className="h-11" />;
+                      return <div key={`empty-${idx}`} className="min-h-[58px]" />;
                     }
                     const isPast = cell.iso < todayIso;
                     const isBlackout = Boolean(isDateBlackedOut?.(cell.iso));
-                    const isDisabled = isPast || isBlackout;
+                    const avail = dateAvailabilityMap?.[cell.iso];
+                    const isSoldOut = avail?.status === 'sold_out';
+                    const isClosed = Boolean(avail?.isClosed || avail?.status === 'closed');
+                    const isLimited = !isPast && !isBlackout && avail?.status === 'limited';
+                    const isDisabled = isPast || isBlackout || isSoldOut || isClosed || (avail ? !avail.selectable : false);
                     const isSelected = selectedDate === cell.iso;
-                    const surcharge = !isDisabled ? isDatePeakOrWeekend?.(cell.iso) : null;
+                    const isSeasonalDay = Boolean(avail && avail.seasonType !== 'normal');
+                    const surcharge = !isDisabled && !avail ? isDatePeakOrWeekend?.(cell.iso) : null;
+                    const displayPrice =
+                      avail && avail.effectivePriceWNI > 0
+                        ? formatCompactPriceIDR(
+                            isWnaActive && avail.effectivePriceWNA > 0
+                              ? avail.effectivePriceWNA
+                              : avail.effectivePriceWNI
+                          )
+                        : '';
 
                     return (
                       <button
                         key={cell.iso}
                         type="button"
                         disabled={isDisabled}
-                        onClick={() => onSelectDate(cell.iso!)}
-                        className={`relative h-11 rounded-xl text-xs sm:text-sm font-semibold transition-all tabular-nums flex flex-col items-center justify-center ${
+                        onClick={() => {
+                          setDateInputNotice(null);
+                          onSelectDate(cell.iso!);
+                        }}
+                        title={
+                          isSoldOut
+                            ? `${cell.iso} — Sold Out (Kuota Penuh)`
+                            : isClosed
+                              ? `${cell.iso} — Closed (Ditutup)`
+                              : avail
+                                ? `${cell.iso} — ${avail.seasonLabel} (${formatIDR(avail.effectivePriceWNI)})${
+                                    avail.remainingSlots !== null ? ` · Sisa ${avail.remainingSlots}` : ''
+                                  }`
+                                : cell.iso
+                        }
+                        className={`relative min-h-[58px] rounded-xl px-1 py-1 text-xs font-semibold transition-all tabular-nums flex flex-col items-center justify-between border ${
                           isSelected
-                            ? 'bg-[#315B4F] text-white shadow-xs cursor-pointer'
-                            : isDisabled
-                              ? 'text-gray-300 bg-gray-50/70 line-through cursor-not-allowed'
-                              : 'text-gray-800 hover:bg-[#315B4F]/10 cursor-pointer'
+                            ? 'bg-[#315B4F] text-white border-[#315B4F] shadow-xs cursor-pointer'
+                            : isSoldOut
+                              ? 'bg-rose-50/70 text-rose-400 border-rose-200/70 cursor-not-allowed'
+                              : isClosed || isBlackout || isPast
+                                ? 'text-gray-300 bg-gray-50/70 border-transparent cursor-not-allowed'
+                                : isLimited
+                                  ? 'bg-amber-50/60 text-gray-900 border-amber-300 hover:bg-amber-100/70 cursor-pointer'
+                                  : isSeasonalDay
+                                    ? 'bg-[#F6FAF8] text-gray-900 border-[#315B4F]/25 hover:bg-[#315B4F]/10 cursor-pointer'
+                                    : 'text-gray-800 border-transparent hover:bg-[#315B4F]/10 cursor-pointer'
                         }`}
                       >
-                        <span>{cell.day}</span>
-                        {!isSelected && surcharge?.isSurcharge && (
-                          <span className="text-[9px] leading-none font-bold text-amber-700">
-                            +
+                        <span className={`text-xs font-bold leading-none ${isDisabled && !isSoldOut ? 'line-through' : ''}`}>
+                          {cell.day}
+                        </span>
+
+                        {isSoldOut ? (
+                          <span className="text-[9px] font-bold leading-none text-rose-600">
+                            Penuh
                           </span>
+                        ) : isClosed ? (
+                          <span className="text-[9px] font-bold leading-none text-gray-400">
+                            Tutup
+                          </span>
+                        ) : !isDisabled ? (
+                          <>
+                            {displayPrice ? (
+                              <span
+                                className={`text-[9px] font-bold leading-none ${
+                                  isSelected
+                                    ? 'text-[#FFEC8C]'
+                                    : avail?.seasonType === 'peak_season'
+                                      ? 'text-rose-700'
+                                      : avail?.seasonType === 'high_season'
+                                        ? 'text-amber-700'
+                                        : 'text-[#315B4F]'
+                                }`}
+                              >
+                                {displayPrice}
+                              </span>
+                            ) : surcharge?.isSurcharge && !isSelected ? (
+                              <span className="text-[9px] leading-none font-bold text-amber-700">+</span>
+                            ) : (
+                              <span className="h-[9px]" />
+                            )}
+                            {isLimited && avail?.remainingSlots !== null && (
+                              <span
+                                className={`text-[8px] font-bold leading-none ${
+                                  isSelected ? 'text-white/90' : 'text-amber-700'
+                                }`}
+                              >
+                                Sisa {avail.remainingSlots}
+                              </span>
+                            )}
+                          </>
+                        ) : (
+                          <span className="h-[9px]" />
                         )}
                       </button>
                     );
@@ -468,13 +631,16 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
 
                 <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 mt-3 pt-3 border-t border-gray-100 text-[11px] text-gray-500">
                   <span className="inline-flex items-center gap-1.5">
-                    <span className="w-3 h-3 rounded bg-[#315B4F]" /> Tanggal dipilih
+                    <span className="w-3 h-3 rounded bg-[#315B4F]" /> Dipilih
                   </span>
                   <span className="inline-flex items-center gap-1.5">
-                    <span className="font-bold text-amber-700">+</span> Akhir pekan / Peak season
+                    <span className="w-3 h-3 rounded bg-amber-100 border border-amber-300" /> Kuota Terbatas
                   </span>
                   <span className="inline-flex items-center gap-1.5">
-                    <span className="line-through text-gray-400">12</span> Tidak tersedia
+                    <span className="font-bold text-rose-600">Penuh</span> Sold Out
+                  </span>
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="line-through text-gray-400">Tutup</span> Closed / Tidak Tersedia
                   </span>
                 </div>
               </div>
@@ -493,34 +659,60 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
                   {availableBatches.map((batch) => {
                     const isSelected = batch.id === selectedBatchId;
                     const dateKey = String(batch.departureDate || '').slice(0, 10);
+                    const avail = dateAvailabilityMap?.[dateKey];
+                    const liveRemaining =
+                      avail && avail.remainingSlots !== null ? avail.remainingSlots : batch.availableSeats;
+                    const batchDisabled = Boolean(
+                      avail && (avail.isClosed || avail.status === 'closed' || avail.status === 'sold_out' || liveRemaining <= 0)
+                    );
+                    const effPrice = avail && avail.effectivePriceWNI > 0 ? avail.effectivePriceWNI : batch.wniPriceIDR;
+
                     return (
                       <button
                         key={batch.id}
                         type="button"
+                        disabled={batchDisabled}
                         onClick={() => {
+                          if (batchDisabled) return;
                           onSelectBatch?.(batch.id);
                           onSelectDate(dateKey);
                         }}
-                        className={`text-left p-4 rounded-xl border transition-all cursor-pointer min-h-[72px] flex items-center justify-between gap-3 ${
-                          isSelected
-                            ? 'bg-[#315B4F] border-[#315B4F] text-white shadow-sm'
-                            : 'bg-white border-gray-200 hover:border-[#315B4F] text-gray-900'
+                        className={`text-left p-4 rounded-xl border transition-all min-h-[76px] flex items-center justify-between gap-3 ${
+                          batchDisabled
+                            ? 'bg-gray-50 border-gray-200 text-gray-400 cursor-not-allowed opacity-70'
+                            : isSelected
+                              ? 'bg-[#315B4F] border-[#315B4F] text-white shadow-sm cursor-pointer'
+                              : 'bg-white border-gray-200 hover:border-[#315B4F] text-gray-900 cursor-pointer'
                         }`}
                       >
                         <div className="min-w-0">
-                          <p className={`text-sm font-bold ${isSelected ? 'text-white' : 'text-gray-900'}`}>
+                          <p className={`text-sm font-bold ${isSelected ? 'text-white' : batchDisabled ? 'text-gray-500' : 'text-gray-900'}`}>
                             {formatDateReadableID(dateKey)}
                           </p>
-                          <p className={`text-xs mt-0.5 tabular-nums ${isSelected ? 'text-[#FFEC8C]' : 'text-gray-500'}`}>
-                            Sisa {batch.availableSeats} dari {batch.quota} kursi
+                          <p className={`text-xs mt-0.5 tabular-nums ${isSelected ? 'text-[#FFEC8C]' : batchDisabled ? 'text-rose-500 font-semibold' : 'text-gray-500'}`}>
+                            {batchDisabled
+                              ? avail?.isClosed || avail?.status === 'closed'
+                                ? 'Tanggal Ditutup'
+                                : 'Kuota Penuh (Sold Out)'
+                              : `Sisa ${liveRemaining} dari ${avail?.capacity ?? batch.quota} kursi`}
                           </p>
+                          {effPrice && effPrice > 0 && !batchDisabled && (
+                            <p className={`text-[11px] font-bold mt-1 tabular-nums ${isSelected ? 'text-white/95' : 'text-[#315B4F]'}`}>
+                              {formatIDR(effPrice)}/org
+                              {avail && avail.seasonType !== 'normal' ? ` · ${avail.seasonLabel}` : ''}
+                            </p>
+                          )}
                         </div>
                         <span
                           className={`text-xs font-bold whitespace-nowrap px-2.5 py-1 rounded-lg ${
-                            isSelected ? 'bg-[#FFEC8C] text-[#1A312A]' : 'bg-[#F4F7F5] text-[#315B4F]'
+                            batchDisabled
+                              ? 'bg-gray-200 text-gray-500'
+                              : isSelected
+                                ? 'bg-[#FFEC8C] text-[#1A312A]'
+                                : 'bg-[#F4F7F5] text-[#315B4F]'
                           }`}
                         >
-                          {isSelected ? 'Dipilih' : 'Pilih'}
+                          {batchDisabled ? 'Penuh' : isSelected ? 'Dipilih' : 'Pilih'}
                         </span>
                       </button>
                     );
@@ -998,12 +1190,45 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
               </dd>
             </div>
 
-            {selectedDateInfo?.isSurcharge && (
+            {pricing.seasonalPricing?.isSeasonalOverride ? (
+              <div className="flex items-center gap-1.5 text-xs text-[#315B4F] bg-[#F4F7F5] border border-[#315B4F]/20 rounded-lg px-2.5 py-1.5">
+                <Info className="w-3.5 h-3.5 shrink-0" />
+                <span>
+                  Tarif musim aktif: <strong>{pricing.seasonalPricing.seasonLabel}</strong> (harga final untuk tanggal pilihan).
+                </span>
+              </div>
+            ) : selectedDateAvailability && selectedDateAvailability.seasonType !== 'normal' ? (
+              <div className="flex items-center gap-1.5 text-xs text-[#315B4F] bg-[#F4F7F5] border border-[#315B4F]/20 rounded-lg px-2.5 py-1.5">
+                <Info className="w-3.5 h-3.5 shrink-0" />
+                <span>
+                  Tarif musim aktif: <strong>{selectedDateAvailability.seasonLabel}</strong>.
+                </span>
+              </div>
+            ) : selectedDateInfo?.isSurcharge ? (
               <div className="flex items-center gap-1.5 text-xs text-amber-800 bg-amber-50 rounded-lg px-2.5 py-1.5">
                 <Info className="w-3.5 h-3.5 shrink-0" />
                 <span>
                   Termasuk penyesuaian {selectedDateInfo.label || 'akhir pekan / peak season'} ({Math.round((selectedDateInfo.multiplier - 1) * 100)}%).
                 </span>
+              </div>
+            ) : null}
+
+            {hasSelectedDate && selectedDateRemaining !== null && !isSelectedDateBlocked && (
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="text-gray-500">Sisa Ketersediaan</span>
+                <span
+                  className={`font-bold tabular-nums ${
+                    selectedDateRemaining <= 2 ? 'text-amber-700' : 'text-[#315B4F]'
+                  }`}
+                >
+                  {selectedDateRemaining} {effectiveQuotaUnit === 'per_participant' ? 'kursi' : 'slot booking'} tersisa
+                </span>
+              </div>
+            )}
+
+            {hasSelectedDate && isSelectedDateBlocked && (
+              <div className="rounded-xl bg-rose-50 border border-rose-200 p-2.5 text-xs text-rose-800 font-semibold">
+                Tanggal ini sudah penuh (Sold Out) atau ditutup. Silakan pilih tanggal lain.
               </div>
             )}
 

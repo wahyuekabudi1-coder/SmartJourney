@@ -150,6 +150,8 @@ export function checkModulePermission(
       return Boolean(p.manageBookings);
     case 'services':
       return Boolean(p.manageTours || p.manageFleet);
+    case 'pricing-availability':
+      return Boolean(p.manageTours || p.manageBookings || p.manageSettings);
     case 'finance':
     case 'analytics':
       return Boolean(p.manageFinance);
@@ -209,6 +211,8 @@ export function getRequiredPermissionLabel(module: string): string {
       return 'manageBookings (Pesanan & Operasional)';
     case 'services':
       return 'manageTours / manageFleet (Katalog Layanan & Armada)';
+    case 'pricing-availability':
+      return 'manageTours / manageBookings (Harga Musiman & Kuota Kalender)';
     case 'finance':
     case 'analytics':
       return 'manageFinance (Finansial & Pembukuan)';

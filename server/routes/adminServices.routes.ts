@@ -7,6 +7,7 @@ import { transportRepo } from '../db/repositories/transport.repository';
 import { schedulesRepo } from '../db/repositories/schedules.repository';
 import { servicePricingRepo } from '../db/repositories/servicePricing.repository';
 import { gatheringRepo } from '../db/gatheringRepo';
+import { pricingAvailabilityRepo } from '../db/repositories/pricingAvailability.repository';
 import {
   calculateMixedPrivateTourPricing,
   calculateMixedShareTourPricing
@@ -16,6 +17,11 @@ import {
   generatePricingSimulation,
   validatePricingConfig
 } from '../../src/utils/servicePricingEngine';
+import {
+  applySeasonalPriceToMixedQuote,
+  getTodayJakartaISO,
+  normalizeJakartaDate
+} from '../../src/utils/seasonalPricingEngine';
 
 type AdminPermissionKey =
   | 'manageTours'
@@ -360,31 +366,26 @@ export function createAdminServicesRouter({
         return res.status(400).json({ error: 'serviceId wajib diisi.' });
       }
 
-      const todayIso = (() => {
-        const now = new Date();
-        const y = now.getFullYear();
-        const m = String(now.getMonth() + 1).padStart(2, '0');
-        const d = String(now.getDate()).padStart(2, '0');
-        return `${y}-${m}-${d}`;
-      })();
+      const todayIso = getTodayJakartaISO();
+      const normalizedSelectedDate = normalizeJakartaDate(selectedDate) || '';
 
       let surchargeMultiplier = 1.0;
-      if (selectedDate && /^\d{4}-\d{2}-\d{2}$/.test(selectedDate)) {
+      if (normalizedSelectedDate) {
         const allSchedules = await schedulesRepo.getAll();
         const peakSch = allSchedules.find((s: any) => {
           const sDate = s.startDate || s.date;
           const sType = String(s.category || s.type || '').toLowerCase();
           const isPeak = sType.includes('peak') || sType.includes('high') || s.type === 'peak';
-          if (isPeak && sDate === selectedDate) return true;
-          if (isPeak && s.startDate && s.endDate && selectedDate >= s.startDate && selectedDate <= s.endDate) return true;
+          if (isPeak && sDate === normalizedSelectedDate) return true;
+          if (isPeak && s.startDate && s.endDate && normalizedSelectedDate >= s.startDate && normalizedSelectedDate <= s.endDate) return true;
           return false;
         });
         if (peakSch) {
           const peakSurcharge = Number((peakSch as any).surcharge || 0);
           surchargeMultiplier = peakSurcharge > 0 ? 1 + peakSurcharge / 100 : 1.15;
         } else {
-          const [y, m, d] = selectedDate.split('-').map(Number);
-          const dayOfWeek = new Date(y, m - 1, d).getDay();
+          const [y, m, d] = normalizedSelectedDate.split('-').map(Number);
+          const dayOfWeek = new Date(Date.UTC(y, m - 1, d)).getUTCDay();
           if (dayOfWeek === 0 || dayOfWeek === 6) surchargeMultiplier = 1.15;
         }
       }
@@ -397,13 +398,62 @@ export function createAdminServicesRouter({
         const sanitizedTour = tour.pricingConfig?.isPricingDraft
           ? { ...tour, pricingConfig: undefined }
           : tour;
-        const mixed = calculateMixedPrivateTourPricing(
+
+        let seasonalData: Awaited<ReturnType<typeof pricingAvailabilityRepo.resolveProductDatePricing>> | null = null;
+        if (normalizedSelectedDate) {
+          const catalogNormalWNI = Math.round(Number(sanitizedTour.startingPriceIDR || sanitizedTour.wniPrice) || 0);
+          const catalogNormalWNA = Math.round(Number(sanitizedTour.wnaPriceIDR || (sanitizedTour.wnaPrice ? sanitizedTour.wnaPrice * 16000 : 0)) || 0);
+          seasonalData = await pricingAvailabilityRepo.resolveProductDatePricing({
+            productType: 'private_tour',
+            productId: tour.id,
+            departureDate: normalizedSelectedDate,
+            fallbackNormalWNI: catalogNormalWNI,
+            fallbackNormalWNA: catalogNormalWNA,
+          });
+        }
+
+        const useSeasonalEngine = Boolean(
+          seasonalData &&
+            (seasonalData.config?.seasonalPricingEnabled || seasonalData.seasonal.isSeasonalOverride)
+        );
+
+        // CRITICAL: Never double-stack legacy 1.15x weekend/schedule surcharge when seasonal pricing is active
+        const effectiveMultiplier = useSeasonalEngine ? 1.0 : surchargeMultiplier;
+        const baseMixed = calculateMixedPrivateTourPricing(
           sanitizedTour,
           wniCount,
           wnaCount,
-          surchargeMultiplier
+          effectiveMultiplier
         );
+
+        let mixed = baseMixed;
+        if (useSeasonalEngine && seasonalData && seasonalData.seasonal.isSeasonalOverride) {
+          const applied = applySeasonalPriceToMixedQuote({
+            baseWniUnitIDR: baseMixed.wniUnitPriceIDR,
+            baseWnaUnitIDR: baseMixed.wnaUnitPriceIDR,
+            baseWniSubtotalIDR: baseMixed.wniSubtotalIDR,
+            baseWnaSubtotalIDR: baseMixed.wnaSubtotalIDR,
+            wniCount: baseMixed.wniCount,
+            wnaCount: baseMixed.wnaCount,
+            seasonal: seasonalData.seasonal,
+          });
+          mixed = {
+            ...baseMixed,
+            wniUnitPriceIDR: applied.wniUnitPriceIDR,
+            wnaUnitPriceIDR: applied.wnaUnitPriceIDR,
+            wniSubtotalIDR: applied.wniSubtotalIDR,
+            wnaSubtotalIDR: applied.wnaSubtotalIDR,
+            totalPriceIDR: applied.totalPriceIDR,
+            totalPriceUSD: Math.round(applied.totalPriceIDR / 16000),
+            surchargeMultiplier: 1.0,
+          };
+        }
+
         const legacyUnitIDR = nationalityType === 'WNI' ? mixed.wniUnitPriceIDR : mixed.wnaUnitPriceIDR;
+        const resolvedUnitIDR = hasSplitCounts
+          ? (mixed.wniCount > 0 && mixed.wnaCount === 0 ? mixed.wniUnitPriceIDR : mixed.wnaCount > 0 && mixed.wniCount === 0 ? mixed.wnaUnitPriceIDR : 0)
+          : legacyUnitIDR;
+
         return res.json({
           serviceType: 'private_tour',
           serviceId: tour.id,
@@ -418,13 +468,15 @@ export function createAdminServicesRouter({
           wnaUnitPriceIDR: mixed.wnaUnitPriceIDR,
           wniSubtotalIDR: mixed.wniSubtotalIDR,
           wnaSubtotalIDR: mixed.wnaSubtotalIDR,
-          unitPriceIDR: hasSplitCounts ? (mixed.wniCount > 0 && mixed.wnaCount === 0 ? mixed.wniUnitPriceIDR : mixed.wnaCount > 0 && mixed.wniCount === 0 ? mixed.wnaUnitPriceIDR : 0) : legacyUnitIDR,
-          unitPriceUSD: Math.round((hasSplitCounts ? (mixed.wniCount > 0 && mixed.wnaCount === 0 ? mixed.wniUnitPriceIDR : mixed.wnaCount > 0 && mixed.wniCount === 0 ? mixed.wnaUnitPriceIDR : 0) : legacyUnitIDR) / 16000),
+          unitPriceIDR: resolvedUnitIDR,
+          unitPriceUSD: Math.round(resolvedUnitIDR / 16000),
           totalPriceIDR: mixed.totalPriceIDR,
           totalPriceUSD: mixed.totalPriceUSD,
           surchargeMultiplier: mixed.surchargeMultiplier,
           pricingPublished: mixed.pricingPublished,
-          unavailableReasons: mixed.unavailableReasons
+          unavailableReasons: mixed.unavailableReasons,
+          seasonalPricing: seasonalData ? seasonalData.seasonal : null,
+          dateAvailability: seasonalData ? seasonalData.availability : null
         });
       }
 
@@ -451,13 +503,62 @@ export function createAdminServicesRouter({
         const sanitizedTrip = trip.pricingConfig?.isPricingDraft
           ? { ...trip, pricingConfig: undefined }
           : trip;
-        const mixed = calculateMixedShareTourPricing(
+        const baseMixed = calculateMixedShareTourPricing(
           sanitizedTrip,
           batch,
           wniCount,
           wnaCount
         );
+
+        const shareDepartureDate = normalizeJakartaDate(batch?.departureDate || normalizedSelectedDate) || '';
+        let seasonalData: Awaited<ReturnType<typeof pricingAvailabilityRepo.resolveProductDatePricing>> | null = null;
+        if (shareDepartureDate) {
+          const fallbackNormalWNI = Math.round(
+            Number(batch?.price || sanitizedTrip.startingPriceIDR || sanitizedTrip.wniPrice || sanitizedTrip.price) || 0
+          );
+          const fallbackNormalWNA = Math.round(
+            Number(batch?.wnaPriceIDR || sanitizedTrip.wnaPriceIDR || (sanitizedTrip.startingPrice ? sanitizedTrip.startingPrice * 16000 : 0)) || 0
+          );
+          seasonalData = await pricingAvailabilityRepo.resolveProductDatePricing({
+            productType: 'share_tour',
+            productId: trip.id,
+            departureDate: shareDepartureDate,
+            fallbackNormalWNI,
+            fallbackNormalWNA,
+          });
+        }
+
+        let mixed = baseMixed;
+        if (
+          seasonalData &&
+          (seasonalData.config?.seasonalPricingEnabled || seasonalData.seasonal.isSeasonalOverride) &&
+          seasonalData.seasonal.isSeasonalOverride
+        ) {
+          const applied = applySeasonalPriceToMixedQuote({
+            baseWniUnitIDR: baseMixed.wniUnitPriceIDR,
+            baseWnaUnitIDR: baseMixed.wnaUnitPriceIDR,
+            baseWniSubtotalIDR: baseMixed.wniSubtotalIDR,
+            baseWnaSubtotalIDR: baseMixed.wnaSubtotalIDR,
+            wniCount: baseMixed.wniCount,
+            wnaCount: baseMixed.wnaCount,
+            seasonal: seasonalData.seasonal,
+          });
+          mixed = {
+            ...baseMixed,
+            wniUnitPriceIDR: applied.wniUnitPriceIDR,
+            wnaUnitPriceIDR: applied.wnaUnitPriceIDR,
+            wniSubtotalIDR: applied.wniSubtotalIDR,
+            wnaSubtotalIDR: applied.wnaSubtotalIDR,
+            totalPriceIDR: applied.totalPriceIDR,
+            totalPriceUSD: Math.round(applied.totalPriceIDR / 16000),
+          };
+        }
+
         const legacyUnitIDR = nationalityType === 'WNI' ? mixed.wniUnitPriceIDR : mixed.wnaUnitPriceIDR;
+        const resolvedUnitIDR = hasSplitCounts
+          ? (mixed.wniCount > 0 && mixed.wnaCount === 0 ? mixed.wniUnitPriceIDR : mixed.wnaCount > 0 && mixed.wniCount === 0 ? mixed.wnaUnitPriceIDR : 0)
+          : legacyUnitIDR;
+
         return res.json({
           serviceType: 'share_tour',
           serviceId: trip.id,
@@ -473,13 +574,15 @@ export function createAdminServicesRouter({
           wnaUnitPriceIDR: mixed.wnaUnitPriceIDR,
           wniSubtotalIDR: mixed.wniSubtotalIDR,
           wnaSubtotalIDR: mixed.wnaSubtotalIDR,
-          unitPriceIDR: hasSplitCounts ? (mixed.wniCount > 0 && mixed.wnaCount === 0 ? mixed.wniUnitPriceIDR : mixed.wnaCount > 0 && mixed.wniCount === 0 ? mixed.wnaUnitPriceIDR : 0) : legacyUnitIDR,
-          unitPriceUSD: Math.round((hasSplitCounts ? (mixed.wniCount > 0 && mixed.wnaCount === 0 ? mixed.wniUnitPriceIDR : mixed.wnaCount > 0 && mixed.wniCount === 0 ? mixed.wnaUnitPriceIDR : 0) : legacyUnitIDR) / 16000),
+          unitPriceIDR: resolvedUnitIDR,
+          unitPriceUSD: Math.round(resolvedUnitIDR / 16000),
           totalPriceIDR: mixed.totalPriceIDR,
           totalPriceUSD: mixed.totalPriceUSD,
           surchargeMultiplier: 1.0,
           pricingPublished: mixed.pricingPublished,
-          unavailableReasons: mixed.unavailableReasons
+          unavailableReasons: mixed.unavailableReasons,
+          seasonalPricing: seasonalData ? seasonalData.seasonal : null,
+          dateAvailability: seasonalData ? seasonalData.availability : null
         });
       }
 
