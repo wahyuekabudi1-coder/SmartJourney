@@ -6875,10 +6875,15 @@ interface ArtoPayKeyValidation {
   hadSurroundingQuotesOrWhitespace: boolean;
   length: number;
   expectedLength55: boolean;
+  lengthEnforced: boolean;
   formatValid: boolean;
 }
 
-function validateArtoPaySecretKey(rawVal: string | undefined, apiBaseUrl: string): ArtoPayKeyValidation {
+function validateArtoPaySecretKey(
+  rawVal: string | undefined,
+  apiBaseUrl: string,
+  envMode: 'production' | 'sandbox' = 'sandbox'
+): ArtoPayKeyValidation {
   const raw = typeof rawVal === 'string' ? rawVal : '';
   const clean = normalizeEnvVar(raw);
   const isPresent = clean.length > 0;
@@ -6889,7 +6894,11 @@ function validateArtoPaySecretKey(rawVal: string | undefined, apiBaseUrl: string
   const hadSurroundingQuotesOrWhitespace = raw.length > 0 && raw !== clean;
   const length = clean.length;
   const expectedLength55 = length === 55;
-  const lengthOk = !isOfficialArtoPayHost(apiBaseUrl) || expectedLength55;
+  // In Sandbox, do not block requests solely because key length differs from 55;
+  // record length as a safe diagnostic and let ArtoPay validate the credential.
+  // Keep existing length enforcement strictly unchanged for Production official hosts.
+  const lengthEnforced = envMode === 'production' && isOfficialArtoPayHost(apiBaseUrl);
+  const lengthOk = !lengthEnforced || expectedLength55;
   const formatValid = isPresent && startsWithSk && !isPublishableKey && !isWebhookSecret && !hasInternalWhitespace && lengthOk;
 
   return {
@@ -6901,6 +6910,7 @@ function validateArtoPaySecretKey(rawVal: string | undefined, apiBaseUrl: string
     hadSurroundingQuotesOrWhitespace,
     length,
     expectedLength55,
+    lengthEnforced,
     formatValid
   };
 }
@@ -6945,7 +6955,7 @@ function getArtoPayConfig() {
 
   // Retained for backward compatibility and admin diagnostics; NOT sent as undocumented API header/field on /v1.1/payment-intents
   const businessUnitCode = normalizeEnvVar(process.env.ARTOPAY_BUSINESS_UNIT_CODE || process.env.ARTOPAY_BUSINESS_UNIT);
-  const secretKeyValidation = validateArtoPaySecretKey(rawSecretKey, apiBaseUrl);
+  const secretKeyValidation = validateArtoPaySecretKey(rawSecretKey, apiBaseUrl, envMode);
 
   return {
     secretKey,
@@ -6964,7 +6974,7 @@ function logArtoPayStartupConfig() {
   console.log(`ArtoPay Environment: ${config.envMode}`);
   console.log(`ArtoPay Base URL: ${config.apiBaseUrl}`);
   console.log(`Secret configured: ${config.isConfigured}`);
-  console.log(`Secret length: ${v.length} (expected55=${v.expectedLength55}, startsWithSk=${v.startsWithSk}, hasWhitespace=${v.hasInternalWhitespace}, formatValid=${v.formatValid})`);
+  console.log(`Secret length: ${v.length} (expected55=${v.expectedLength55}, lengthEnforced=${v.lengthEnforced}, startsWithSk=${v.startsWithSk}, hasWhitespace=${v.hasInternalWhitespace}, formatValid=${v.formatValid})`);
   console.log(`Business Unit configured: ${Boolean(config.businessUnitCode)}`);
 }
 
@@ -7170,7 +7180,7 @@ app.post(['/api/artopay/payment-intent', '/artopay/payment-intent', '/api/paymen
         formatReason = 'ARTOPAY_SECRET_KEY harus diawali sk_ sesuai dokumentasi resmi ArtoPay.';
       } else if (secretKeyValidation.hasInternalWhitespace) {
         formatReason = 'ARTOPAY_SECRET_KEY mengandung spasi atau baris baru di tengah nilai.';
-      } else if (isOfficialArtoPayHost(apiBaseUrl) && !secretKeyValidation.expectedLength55) {
+      } else if (secretKeyValidation.lengthEnforced && !secretKeyValidation.expectedLength55) {
         formatReason = `Panjang ARTOPAY_SECRET_KEY (${secretKeyValidation.length} karakter) tidak sesuai panjang resmi 55 karakter.`;
       }
 
@@ -7252,7 +7262,7 @@ app.post(['/api/artopay/payment-intent', '/artopay/payment-intent', '/api/paymen
     const normalizedBaseUrl = apiBaseUrl.replace(/\/+$/, '').replace(/\/v1\.1$/i, '');
     const endpointV11 = `${normalizedBaseUrl}/v1.1/payment-intents`;
     let calledEndpoint = endpointV11;
-    console.log(`[ArtoPay Backend Request] Target: ${endpointV11} | Env: ${envMode} | Amount: ${formattedAmount} | SecretConfigured: true (len:${secretKeyValidation.length}, startsWithSk:${secretKeyValidation.startsWithSk}, expected55:${secretKeyValidation.expectedLength55})`);
+    console.log(`[ArtoPay Backend Request] Target: ${endpointV11} | Env: ${envMode} | Amount: ${formattedAmount} | SecretConfigured: true (len:${secretKeyValidation.length}, startsWithSk:${secretKeyValidation.startsWithSk}, expected55:${secretKeyValidation.expectedLength55}, lengthEnforced:${secretKeyValidation.lengthEnforced})`);
 
     let response: Response;
 
