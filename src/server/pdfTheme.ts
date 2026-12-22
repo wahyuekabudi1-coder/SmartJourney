@@ -22,13 +22,11 @@ export interface ResolvedPdfFonts {
   medium: string;
   bold: string;
   unicode: string | null;
-  unicodeBold: string | null;
   usingCustomFiles: {
     regular: boolean;
     medium: boolean;
     bold: boolean;
     unicode: boolean;
-    unicodeBold: boolean;
   };
 }
 
@@ -49,15 +47,10 @@ export const PDF_THEME = {
       medium: ['public/fonts/Inter-Medium.ttf', 'public/fonts/PlusJakartaSans-Medium.ttf'],
       bold: ['public/fonts/Inter-Bold.ttf', 'public/fonts/PlusJakartaSans-Bold.ttf'],
       unicode: [
-        'public/fonts/NotoSansSC-Regular.otf',
         'public/fonts/NotoSansSC-Regular.ttf',
+        'public/fonts/NotoSansSC-Regular.otf',
         'public/fonts/NotoSans-Regular.ttf',
         '/usr/share/fonts/opentype/unifont/unifont.otf',
-      ],
-      unicodeBold: [
-        'public/fonts/NotoSansSC-Bold.otf',
-        'public/fonts/NotoSansSC-Bold.ttf',
-        'public/fonts/NotoSansSC-Medium.otf',
       ],
     },
   },
@@ -213,13 +206,11 @@ export function resolveThemeFonts(doc: PDFKit.PDFDocument): ResolvedPdfFonts {
     medium: PDF_THEME.fontFamily.medium,
     bold: PDF_THEME.fontFamily.bold,
     unicode: null,
-    unicodeBold: null,
     usingCustomFiles: {
       regular: false,
       medium: false,
       bold: false,
       unicode: false,
-      unicodeBold: false,
     },
   };
 
@@ -254,13 +245,6 @@ export function resolveThemeFonts(doc: PDFKit.PDFDocument): ResolvedPdfFonts {
 
   const uni = tryRegister('unicode', 'SJThemeUnicode', PDF_THEME.fontFamily.optionalFiles.unicode);
   if (uni) resolved.unicode = uni;
-
-  const uniBold = tryRegister(
-    'unicodeBold',
-    'SJThemeUnicodeBold',
-    PDF_THEME.fontFamily.optionalFiles.unicodeBold
-  );
-  if (uniBold) resolved.unicodeBold = uniBold;
 
   return resolved;
 }
