@@ -6508,19 +6508,11 @@ app.get([
           ? (matchedBatch?.departureDate ? `Open Trip (${safePdfStr(matchedBatch.departureDate)})` : 'Open Trip')
           : 'Private Exclusive'
       ),
-      description: safePdfStr(rawSnapshot?.description, ''),
       duration: safePdfStr(rawSnapshot?.duration ?? rawDetails.duration, '1 Day'),
       vehicleName: safePdfStr(
         rawSnapshot?.vehicleName ?? rawDetails.vehicleName,
         isShared ? 'Open Trip Fleet' : 'Standard Private Tourism Vehicle'
       ),
-      highlights: Array.isArray(rawSnapshot?.highlights) ? rawSnapshot.highlights : [],
-      includes: Array.isArray(rawSnapshot?.includes)
-        ? rawSnapshot.includes
-        : (Array.isArray(rawSnapshot?.facilities) ? rawSnapshot.facilities : []),
-      itinerary: Array.isArray(rawSnapshot?.itinerary)
-        ? rawSnapshot.itinerary
-        : (Array.isArray(rawDetails.itinerary) ? rawDetails.itinerary : [])
     };
 
     const verifiedDiscount = Math.max(0, Math.round(safePdfNum(
@@ -6621,7 +6613,6 @@ app.get([
       trip: {
         title: tourSnapshot.tourName,
         package: tourSnapshot.packageName,
-        description: tourSnapshot.description || undefined,
         departureDate: safePdfStr(booking.departureDate ?? matchedBatch?.departureDate ?? rawDetails.date, '-'),
         duration: tourSnapshot.duration,
         participantsCount: Math.max(1, Math.round(safePdfNum(
@@ -6636,9 +6627,6 @@ app.get([
           isShared ? 'Meeting Point Open Trip' : '-'
         ),
         dropoffLocation: safePdfStr(rawDetails.dropoffLocation ?? rawParticipantData.dropoffLocation, '') || undefined,
-        highlights: tourSnapshot.highlights,
-        includes: tourSnapshot.includes,
-        itinerary: tourSnapshot.itinerary,
       },
       items: normalizedItems,
       payment: {

@@ -55,7 +55,6 @@ export interface FinalSummaryPdfInput {
   trip: {
     title: string;
     package: string;
-    description?: string;
     departureDate: string;
     duration: string;
     participantsCount: number;
@@ -64,8 +63,13 @@ export interface FinalSummaryPdfInput {
     vehicleName: string;
     pickupLocation: string;
     dropoffLocation?: string;
+    /** @deprecated Ignored — invoices must never include itinerary or promotional tour details. */
+    description?: string;
+    /** @deprecated Ignored — invoices must never include tour highlights. */
     highlights?: string[];
+    /** @deprecated Ignored — invoices must never include long includes/excludes lists. */
     includes?: string[];
+    /** @deprecated Ignored — invoices must never include itinerary details. */
     itinerary?: any[];
   };
   items?: InvoiceLineItem[];
@@ -126,19 +130,21 @@ interface InvoiceI18n {
   statusPaid: string;
   statusPending: string;
   invoiceNumberLabel: string;
-  sectionBookingInfo: string;
+  invoiceDateLabel: string;
   bookingIdLabel: string;
-  bookingDateLabel: string;
-  travelDateLabel: string;
+  sectionInvoiceInfo: string;
+  sectionCustomerInfo: string;
+  sectionTourInfo: string;
   customerLabel: string;
   phoneLabel: string;
   emailLabel: string;
-  nationalityLabel: string;
+  tourNameLabel: string;
+  travelDateLabel: string;
   paxLabel: string;
   paxUnit: string;
-  pickupLabel: string;
+  categoryLabel: string;
   vehicleLabel: string;
-  durationLabel: string;
+  pickupLabel: string;
   thNo: string;
   thDesc: string;
   thQty: string;
@@ -152,51 +158,51 @@ interface InvoiceI18n {
   statusLabel: string;
   payStatusPaid: string;
   payStatusPending: string;
+  settlementLabel: string;
   sectionPaymentSummary: string;
+  pricePerPersonLabel: string;
   subtotalLabel: string;
+  additionalChargeLabel: string;
   discountLabel: string;
-  uniqueCodeLabel: string;
+  currencyLabel: string;
   baseCurrencyLabel: string;
   exchangeRateLabel: string;
-  bookingCurrencyLabel: string;
   convertedAmountLabel: string;
   totalLabel: string;
   baseIdrRefPrefix: string;
   rateMissingNote: string;
-  sectionTripSummary: string;
-  includesLabel: string;
-  itineraryLabel: string;
-  sectionTerms: string;
-  noteLabel: string;
+  thankYouTitle: string;
+  thankYouBody: string;
   verificationCodeLabel: string;
   officialDocLabel: string;
   pageLabel: (page: number, total: number) => string;
   serviceCategory: (cat: string) => string;
-  terms: readonly string[];
 }
 
 const INVOICE_I18N: Record<SupportedLanguage, InvoiceI18n> = {
   id: {
     invoiceTitle: 'INVOICE',
-    docSubtitle: 'Konfirmasi Pemesanan & Bukti Pembayaran Resmi',
+    docSubtitle: 'Bukti Pemesanan & Tagihan Resmi',
     statusPaid: 'LUNAS',
     statusPending: 'MENUNGGU PEMBAYARAN',
-    invoiceNumberLabel: 'NOMOR INVOICE',
-    sectionBookingInfo: 'Informasi Pemesanan',
-    bookingIdLabel: 'KODE BOOKING',
-    bookingDateLabel: 'TANGGAL PESAN',
-    travelDateLabel: 'TANGGAL PERJALANAN',
-    customerLabel: 'Nama Tamu',
+    invoiceNumberLabel: 'Nomor Invoice',
+    invoiceDateLabel: 'Tanggal Invoice',
+    bookingIdLabel: 'Kode Booking',
+    sectionInvoiceInfo: 'Informasi Invoice',
+    sectionCustomerInfo: 'Informasi Pelanggan',
+    sectionTourInfo: 'Informasi Tour / Booking',
+    customerLabel: 'Nama Pelanggan',
     phoneLabel: 'Telepon / WhatsApp',
     emailLabel: 'Email',
-    nationalityLabel: 'Kewarganegaraan',
+    tourNameLabel: 'Nama Tour',
+    travelDateLabel: 'Tanggal Perjalanan',
     paxLabel: 'Jumlah Peserta',
     paxUnit: 'Orang',
+    categoryLabel: 'Kategori Peserta',
+    vehicleLabel: 'Kendaraan',
     pickupLabel: 'Lokasi Penjemputan',
-    vehicleLabel: 'Armada / Kendaraan',
-    durationLabel: 'Durasi',
     thNo: 'NO.',
-    thDesc: 'DESKRIPSI LAYANAN',
+    thDesc: 'DESKRIPSI',
     thQty: 'QTY',
     thUnitPrice: 'HARGA SATUAN',
     thAmount: 'JUMLAH',
@@ -206,26 +212,25 @@ const INVOICE_I18N: Record<SupportedLanguage, InvoiceI18n> = {
     referenceLabel: 'Referensi',
     payDateLabel: 'Tanggal Bayar',
     statusLabel: 'Status',
-    payStatusPaid: 'LUNAS TERVERIFIKASI',
+    payStatusPaid: 'LUNAS',
     payStatusPending: 'MENUNGGU PEMBAYARAN',
+    settlementLabel: 'Entitas Resmi',
     sectionPaymentSummary: 'Ringkasan Pembayaran',
+    pricePerPersonLabel: 'Harga per Orang',
     subtotalLabel: 'Subtotal',
+    additionalChargeLabel: 'Biaya Tambahan / Kode Unik',
     discountLabel: 'Diskon',
-    uniqueCodeLabel: 'Kode Unik',
+    currencyLabel: 'Mata Uang',
     baseCurrencyLabel: 'Mata Uang Dasar',
-    exchangeRateLabel: 'Kurs Transaksi',
-    bookingCurrencyLabel: 'Mata Uang Pilihan',
+    exchangeRateLabel: 'Kurs Snapshot',
     convertedAmountLabel: 'Nilai Konversi',
     totalLabel: 'TOTAL',
     baseIdrRefPrefix: 'Dasar IDR:',
-    rateMissingNote: 'Kurs historis tidak tersedia; nominal ditampilkan dalam IDR.',
-    sectionTripSummary: 'Ringkasan Perjalanan',
-    includesLabel: 'Sudah Termasuk',
-    itineraryLabel: 'Rencana Perjalanan',
-    sectionTerms: 'Syarat & Catatan',
-    noteLabel: 'Catatan:',
+    rateMissingNote: 'Kurs historis tidak tersedia; nominal dalam IDR.',
+    thankYouTitle: 'Terima kasih atas kepercayaan Anda bersama Smart Journey.',
+    thankYouBody: 'Invoice ini merupakan bukti transaksi resmi. Untuk pertanyaan transaksi, hubungi kontak resmi perusahaan di atas.',
     verificationCodeLabel: 'Kode Verifikasi:',
-    officialDocLabel: 'Dokumen Resmi Sah',
+    officialDocLabel: 'Dokumen Resmi',
     pageLabel: (p, t) => `Halaman ${p} dari ${t}`,
     serviceCategory: (c) => {
       if (c === 'Open Trip') return 'Open Trip';
@@ -235,32 +240,28 @@ const INVOICE_I18N: Record<SupportedLanguage, InvoiceI18n> = {
       if (c === 'Event & Gathering') return 'Event & Gathering';
       return 'Private Tour';
     },
-    terms: [
-      'Dokumen invoice ini merupakan bukti konfirmasi pemesanan dan tanda terima pembayaran resmi yang sah dari Smart Journey (PT Sawah Jaya Trans).',
-      'Rincian penjemputan dan armada telah terjadwal secara resmi. Harap siap di lokasi penjemputan 15 menit sebelum waktu keberangkatan.',
-      'Dokumen ini dapat ditunjukkan langsung kepada pengemudi / tim penjemputan resmi Smart Journey saat hari keberangkatan.',
-      'Bantuan operasional & perubahan jadwal dapat dikonfirmasikan melalui WhatsApp resmi Smart Journey di +62 852-1234-7289.',
-    ],
   },
   en: {
     invoiceTitle: 'INVOICE',
-    docSubtitle: 'Official Booking Confirmation & Receipt',
+    docSubtitle: 'Official Booking Invoice & Receipt',
     statusPaid: 'PAID',
     statusPending: 'PENDING PAYMENT',
-    invoiceNumberLabel: 'INVOICE NUMBER',
-    sectionBookingInfo: 'Booking Information',
-    bookingIdLabel: 'BOOKING ID',
-    bookingDateLabel: 'BOOKING DATE',
-    travelDateLabel: 'TRAVEL DATE',
-    customerLabel: 'Customer',
+    invoiceNumberLabel: 'Invoice Number',
+    invoiceDateLabel: 'Invoice Date',
+    bookingIdLabel: 'Booking ID',
+    sectionInvoiceInfo: 'Invoice Information',
+    sectionCustomerInfo: 'Customer Information',
+    sectionTourInfo: 'Tour / Booking Information',
+    customerLabel: 'Customer Name',
     phoneLabel: 'Phone / WhatsApp',
     emailLabel: 'Email',
-    nationalityLabel: 'Nationality',
-    paxLabel: 'Number of Guests',
+    tourNameLabel: 'Tour Name',
+    travelDateLabel: 'Travel Date',
+    paxLabel: 'Participants',
     paxUnit: 'Pax',
+    categoryLabel: 'Participant Category',
+    vehicleLabel: 'Vehicle Selection',
     pickupLabel: 'Pickup Location',
-    vehicleLabel: 'Vehicle / Fleet',
-    durationLabel: 'Duration',
     thNo: 'NO.',
     thDesc: 'DESCRIPTION',
     thQty: 'QTY',
@@ -272,85 +273,79 @@ const INVOICE_I18N: Record<SupportedLanguage, InvoiceI18n> = {
     referenceLabel: 'Reference',
     payDateLabel: 'Payment Date',
     statusLabel: 'Status',
-    payStatusPaid: 'PAID — Verified',
+    payStatusPaid: 'PAID',
     payStatusPending: 'PENDING PAYMENT',
+    settlementLabel: 'Settlement Entity',
     sectionPaymentSummary: 'Payment Summary',
+    pricePerPersonLabel: 'Price per Person',
     subtotalLabel: 'Subtotal',
+    additionalChargeLabel: 'Additional Charges / Unique Code',
     discountLabel: 'Discount',
-    uniqueCodeLabel: 'Unique Code',
+    currencyLabel: 'Currency',
     baseCurrencyLabel: 'Base Currency',
-    exchangeRateLabel: 'Exchange Rate',
-    bookingCurrencyLabel: 'Booking Currency',
+    exchangeRateLabel: 'Exchange Rate Snapshot',
     convertedAmountLabel: 'Converted Amount',
-    totalLabel: 'TOTAL',
+    totalLabel: 'TOTAL AMOUNT',
     baseIdrRefPrefix: 'Base IDR:',
-    rateMissingNote: 'Historical exchange rate unavailable; amounts displayed in base IDR.',
-    sectionTripSummary: 'Trip Overview & Highlights',
-    includesLabel: 'Included',
-    itineraryLabel: 'Itinerary Summary',
-    sectionTerms: 'Terms & Notes',
-    noteLabel: 'Note:',
+    rateMissingNote: 'Historical rate unavailable; displayed in IDR.',
+    thankYouTitle: 'Thank you for booking with Smart Journey.',
+    thankYouBody: 'This invoice serves as an official transaction record. For billing inquiries, please use the company contact details above.',
     verificationCodeLabel: 'Verification Code:',
-    officialDocLabel: 'Official Verified Document',
+    officialDocLabel: 'Official Document',
     pageLabel: (p, t) => `Page ${p} of ${t}`,
     serviceCategory: (c) => c,
-    terms: [
-      'This invoice serves as official booking confirmation and payment receipt issued by Smart Journey (PT Sawah Jaya Trans).',
-      'Pickup details and vehicle assignment are officially scheduled. Please be ready at your pickup location 15 minutes before departure.',
-      'Please present this document to your assigned Smart Journey driver or team upon pickup.',
-      'For operational assistance or schedule changes, contact Smart Journey official WhatsApp at +62 852-1234-7289.',
-    ],
   },
   zh: {
-    invoiceTitle: '发票 / 确认单',
-    docSubtitle: '官方预订确认单与付款收据',
+    invoiceTitle: '发票',
+    docSubtitle: '官方预订发票与付款收据',
     statusPaid: '已付款',
     statusPending: '待付款',
     invoiceNumberLabel: '发票编号',
-    sectionBookingInfo: '预订信息',
+    invoiceDateLabel: '发票日期',
     bookingIdLabel: '预订编号',
-    bookingDateLabel: '预订日期',
-    travelDateLabel: '出行日期',
-    customerLabel: '游客姓名',
+    sectionInvoiceInfo: '发票信息',
+    sectionCustomerInfo: '客户信息',
+    sectionTourInfo: '行程 / 预订信息',
+    customerLabel: '客户姓名',
     phoneLabel: '电话 / WhatsApp',
     emailLabel: '电子邮箱',
-    nationalityLabel: '国籍 / 地区',
+    tourNameLabel: '行程名称',
+    travelDateLabel: '出行日期',
     paxLabel: '参加人数',
     paxUnit: '人',
+    categoryLabel: '游客类别',
+    vehicleLabel: '所选车辆',
     pickupLabel: '接送地点',
-    vehicleLabel: '行程车辆',
-    durationLabel: '行程时长',
     thNo: '序号',
-    thDesc: '服务项目说明',
+    thDesc: '项目说明',
     thQty: '数量',
     thUnitPrice: '单价',
     thAmount: '金额',
     sectionPaymentInfo: '付款信息',
     payMethodLabel: '付款方式',
     providerLabel: '支付平台',
-    referenceLabel: '交易参考号',
+    referenceLabel: '付款参考号',
     payDateLabel: '付款日期',
     statusLabel: '付款状态',
-    payStatusPaid: '已付款 — 已核实',
+    payStatusPaid: '已付款',
     payStatusPending: '待付款',
+    settlementLabel: '收款主体',
     sectionPaymentSummary: '费用明细',
+    pricePerPersonLabel: '人均价格',
     subtotalLabel: '小计',
+    additionalChargeLabel: '附加费用 / 校验码',
     discountLabel: '优惠折扣',
-    uniqueCodeLabel: '唯一校验码',
+    currencyLabel: '结算货币',
     baseCurrencyLabel: '基础货币',
     exchangeRateLabel: '锁定汇率',
-    bookingCurrencyLabel: '结算货币',
     convertedAmountLabel: '折算金额',
     totalLabel: '应付总额',
     baseIdrRefPrefix: '基础 IDR：',
     rateMissingNote: '未找到历史汇率，暂以基础货币 IDR 显示。',
-    sectionTripSummary: '行程概览',
-    includesLabel: '费用包含',
-    itineraryLabel: '行程安排',
-    sectionTerms: '条款与备注',
-    noteLabel: '备注：',
+    thankYouTitle: '感谢您选择 Smart Journey。',
+    thankYouBody: '本发票为正式交易凭证。如有账单疑问，请通过上方公司官方联系方式咨询。',
     verificationCodeLabel: '验证码：',
-    officialDocLabel: '官方有效电子凭证',
+    officialDocLabel: '官方凭证',
     pageLabel: (p, t) => `第 ${p} 页，共 ${t} 页`,
     serviceCategory: (c) => {
       if (c === 'Open Trip') return '拼团行程';
@@ -360,12 +355,6 @@ const INVOICE_I18N: Record<SupportedLanguage, InvoiceI18n> = {
       if (c === 'Event & Gathering') return '团队活动定制';
       return '私人定制游';
     },
-    terms: [
-      '本发票为 Smart Journey（PT Sawah Jaya Trans）出具的官方预订确认单及付款凭证。',
-      '接送时间与车辆已安排完毕，请于出发前 15 分钟在接送地点等候。',
-      '出行当天请向 Smart Journey 司机或工作人员出示本电子确认单。',
-      '如需行程协助或调整时间，请联系官方 WhatsApp：+62 852-1234-7289。',
-    ],
   },
 };
 
@@ -1101,150 +1090,130 @@ export function generatePrivateTourPdf(
       curY = titleTopY + 66 + sectionSpacing.afterTitle;
 
       // =========================================================================
-      // AREA C — BOOKING INFORMATION (Open Editorial 2-Column Layout, No Card)
+      // AREA B & C — INVOICE INFORMATION + CUSTOMER INFORMATION (Clean 2-Column)
       // =========================================================================
-      const bookingHeadingRuleY = drawEditorialSectionHeading(
+      const topColsGap = spacing.columnGap;
+      const topLeftW = contentWidth * 0.46;
+      const topRightW = contentWidth - topLeftW - topColsGap;
+      const topRightX = leftX + topLeftW + topColsGap;
+
+      // Left column: Invoice Information
+      const invInfoRuleY = drawEditorialSectionHeading(
         doc,
         fonts,
-        i18n.sectionBookingInfo,
+        i18n.sectionInvoiceInfo,
+        leftX,
+        curY,
+        topLeftW
+      );
+      const drawKvBlock = (
+        rows: Array<{ label: string; value: string; strong?: boolean; color?: string }>,
+        startX: number,
+        startY: number,
+        blockW: number,
+        labelW = 92
+      ): number => {
+        let y = startY;
+        const valX = startX + labelW + 8;
+        const valW = blockW - labelW - 8;
+        rows.forEach((row) => {
+          const lbl = renderText(row.label);
+          doc
+            .font(pickFont(lbl, 'regular'))
+            .fontSize(fontSize.body)
+            .fillColor(colors.secondary)
+            .text(lbl, startX, y, { width: labelW, lineBreak: false });
+          const val = renderText(row.value || '-');
+          const vFont = pickFont(val, row.strong ? 'bold' : 'regular');
+          doc.font(vFont).fontSize(fontSize.body);
+          const vH = doc.heightOfString(val, { width: valW, lineGap: 1.3 });
+          doc
+            .fillColor(row.color || colors.text)
+            .text(val, valX, y, { width: valW, lineGap: 1.3 });
+          y += Math.max(15.5, vH + 3.5);
+        });
+        return y;
+      };
+
+      const invInfoEndY = drawKvBlock(
+        [
+          { label: i18n.invoiceNumberLabel, value: invoiceNum, strong: true },
+          { label: i18n.invoiceDateLabel, value: bookingDate },
+          { label: i18n.bookingIdLabel, value: bookingCode, strong: true, color: colors.primary },
+          {
+            label: i18n.statusLabel,
+            value: isPaid ? i18n.payStatusPaid : i18n.payStatusPending,
+            strong: true,
+            color: isPaid ? colors.primary : colors.secondary,
+          },
+        ],
+        leftX,
+        invInfoRuleY + 10,
+        topLeftW,
+        92
+      );
+
+      // Right column: Customer Information
+      const custInfoRuleY = drawEditorialSectionHeading(
+        doc,
+        fonts,
+        i18n.sectionCustomerInfo,
+        topRightX,
+        curY,
+        topRightW
+      );
+      const custInfoEndY = drawKvBlock(
+        [
+          { label: i18n.customerLabel, value: custName, strong: true },
+          { label: i18n.emailLabel, value: custEmail },
+          { label: i18n.phoneLabel, value: custPhone },
+        ],
+        topRightX,
+        custInfoRuleY + 10,
+        topRightW,
+        96
+      );
+
+      curY = Math.max(invInfoEndY, custInfoEndY) + 14;
+
+      // =========================================================================
+      // AREA D — TOUR / BOOKING INFORMATION (Concise Transaction Details Only)
+      // ZERO itinerary, ZERO highlights, ZERO destination/activity descriptions.
+      // =========================================================================
+      const tourInfoRuleY = drawEditorialSectionHeading(
+        doc,
+        fonts,
+        i18n.sectionTourInfo,
         leftX,
         curY,
         contentWidth
       );
-      const infoTopY = bookingHeadingRuleY + 12;
+      const pickupValStr = toSafeString(safeTrip.pickupLocation || safeCustomer.pickupLocation, '-');
+      const vehicleValStr = toSafeString(safeTrip.vehicleName, '');
+      const tourNameStr = toSafeString(safeTrip.title, serviceCategoryTitle);
 
-      const leftInfoW = contentWidth * 0.34;
-      const infoDividerX = leftX + leftInfoW + spacing.columnGap / 2;
-      const rightInfoX = infoDividerX + spacing.columnGap / 2;
-      const rightInfoW = rightX - rightInfoX;
-
-      let lY = infoTopY;
-      const bookingIdLbl = renderText(i18n.bookingIdLabel);
-      doc
-        .font(pickFont(bookingIdLbl, 'regular'))
-        .fontSize(fontSize.label)
-        .fillColor(colors.secondary)
-        .text(bookingIdLbl, leftX, lY, {
-          width: leftInfoW,
-          characterSpacing: hasNonWinAnsiGlyphs(bookingIdLbl) ? 0 : letterSpacing.label,
-          lineBreak: false,
-        });
-      doc
-        .font(fonts.bold)
-        .fontSize(fontSize.valueStrong)
-        .fillColor(colors.primary)
-        .text(bookingCode, leftX, lY + 9.5, { width: leftInfoW, lineBreak: false });
-
-      lY += 29;
-      const bookingDateLbl = renderText(i18n.bookingDateLabel);
-      doc
-        .font(pickFont(bookingDateLbl, 'regular'))
-        .fontSize(fontSize.label)
-        .fillColor(colors.secondary)
-        .text(bookingDateLbl, leftX, lY, {
-          width: leftInfoW,
-          characterSpacing: hasNonWinAnsiGlyphs(bookingDateLbl) ? 0 : letterSpacing.label,
-          lineBreak: false,
-        });
-      doc
-        .font(pickFont(bookingDate, 'regular'))
-        .fontSize(fontSize.value)
-        .fillColor(colors.text)
-        .text(renderText(bookingDate), leftX, lY + 9.5, { width: leftInfoW, lineBreak: false });
-
-      lY += 29;
-      const travelDateLbl = renderText(i18n.travelDateLabel);
-      doc
-        .font(pickFont(travelDateLbl, 'regular'))
-        .fontSize(fontSize.label)
-        .fillColor(colors.secondary)
-        .text(travelDateLbl, leftX, lY, {
-          width: leftInfoW,
-          characterSpacing: hasNonWinAnsiGlyphs(travelDateLbl) ? 0 : letterSpacing.label,
-          lineBreak: false,
-        });
-      const safeTravelDate = renderText(travelDateVal);
-      doc
-        .font(pickFont(safeTravelDate, 'bold'))
-        .fontSize(fontSize.valueStrong)
-        .fillColor(colors.text)
-        .text(safeTravelDate, leftX, lY + 9.5, { width: leftInfoW, lineBreak: false });
-      const travelUnderlineW = Math.min(leftInfoW, doc.widthOfString(safeTravelDate));
-      doc
-        .save()
-        .strokeColor(colors.accent)
-        .lineWidth(2)
-        .moveTo(leftX, lY + 22)
-        .lineTo(leftX + Math.max(40, travelUnderlineW), lY + 22)
-        .stroke()
-        .restore();
-
-      const leftInfoEndY = lY + 24;
-
-      const cLabelW = 98;
-      const cValX = rightInfoX + cLabelW + 10;
-      const cValW = rightInfoW - cLabelW - 10;
-
-      const pickupValStr = renderText(toSafeString(safeTrip.pickupLocation || safeCustomer.pickupLocation, '-'));
-      const vehicleValStr = renderText(toSafeString(safeTrip.vehicleName, '-'));
-      const durationValStr = renderText(toSafeString(safeTrip.duration, '-'));
-
-      const customerRows: Array<{ label: string; value: string; strong?: boolean }> = [
-        { label: i18n.customerLabel, value: renderText(custName), strong: true },
-        { label: i18n.phoneLabel, value: renderText(custPhone) },
-        { label: i18n.emailLabel, value: renderText(custEmail) },
-        { label: i18n.nationalityLabel, value: renderText(custNationality) },
-        { label: i18n.paxLabel, value: `${guestCount} ${i18n.paxUnit}`, strong: true },
-        { label: i18n.durationLabel, value: durationValStr },
-        { label: i18n.vehicleLabel, value: vehicleValStr },
+      const tourLeftRows: Array<{ label: string; value: string; strong?: boolean }> = [
+        { label: i18n.tourNameLabel, value: tourNameStr, strong: true },
+        { label: i18n.travelDateLabel, value: travelDateVal, strong: true },
+        { label: i18n.paxLabel, value: `${guestCount} ${i18n.paxUnit}` },
+      ];
+      const tourRightRows: Array<{ label: string; value: string; strong?: boolean }> = [
+        ...(custNationality && custNationality !== '-'
+          ? [{ label: i18n.categoryLabel, value: custNationality }]
+          : []),
+        ...(vehicleValStr && vehicleValStr !== '-'
+          ? [{ label: i18n.vehicleLabel, value: vehicleValStr }]
+          : []),
         { label: i18n.pickupLabel, value: pickupValStr },
       ];
 
-      let rY = infoTopY;
-      customerRows.forEach((row) => {
-        const lblText = renderText(row.label);
-        doc
-          .font(pickFont(lblText, 'regular'))
-          .fontSize(fontSize.body)
-          .fillColor(colors.secondary)
-          .text(lblText, rightInfoX, rY, { width: cLabelW, lineBreak: false });
+      const tourLeftEndY = drawKvBlock(tourLeftRows, leftX, tourInfoRuleY + 10, topLeftW, 92);
+      const tourRightEndY = drawKvBlock(tourRightRows, topRightX, tourInfoRuleY + 10, topRightW, 96);
 
-        const vFont = pickFont(row.value, row.strong ? 'bold' : 'regular');
-        doc.font(vFont).fontSize(fontSize.body);
-        const vH = doc.heightOfString(row.value, { width: cValW, lineGap: 1.4 });
-        doc
-          .fillColor(colors.text)
-          .text(row.value, cValX, rY, { width: cValW, lineGap: 1.4 });
-
-        rY += Math.max(15, vH + 4);
-      });
-
-      const rightInfoEndY = rY - 2;
-      const infoEndY = Math.max(leftInfoEndY, rightInfoEndY);
-
-      doc
-        .save()
-        .strokeColor(colors.border)
-        .lineWidth(borderWidth.hairline)
-        .moveTo(infoDividerX, infoTopY + 1)
-        .lineTo(infoDividerX, infoEndY - 2)
-        .stroke()
-        .restore();
-
-      const infoBottomY = infoEndY + 10;
-      doc
-        .save()
-        .strokeColor(colors.border)
-        .lineWidth(borderWidth.hairline)
-        .moveTo(leftX, infoBottomY)
-        .lineTo(rightX, infoBottomY)
-        .stroke()
-        .restore();
-
-      curY = infoBottomY + sectionSpacing.afterBookingInfo;
+      curY = Math.max(tourLeftEndY, tourRightEndY) + 16;
 
       // =========================================================================
-      // AREA D — TRANSACTION TABLE (Full-Width Swiss Financial Ledger)
+      // AREA E — PAYMENT SUMMARY TABLE (Clean Financial Ledger)
       // =========================================================================
       const { displayItems, subtotal, discount, uniqueCode, finalTotal } =
         normalizeLineItemsAndTotals(safeData, safeTrip, safePayment, guestCount);
@@ -1311,7 +1280,7 @@ export function generatePrivateTourPdf(
       drawTableHeader();
 
       displayItems.forEach((item, index) => {
-        const descText = renderText(toSafeString(item.description, 'Service Item'));
+        const descText = renderText(toSafeString(item.description, tourNameStr));
         const qtyText = renderText(toSafeString(item.qty, '1'));
         const descWidth = colDescW - tableStyle.cellPaddingX * 2;
         const descFont = pickFont(descText, 'regular');
@@ -1388,14 +1357,13 @@ export function generatePrivateTourPdf(
       curY += sectionSpacing.afterTable;
 
       // =========================================================================
-      // AREA E — PAYMENT AREA (Asymmetric 2-Column Editorial Composition)
-      // Includes immutable currency & exchange rate snapshot details
+      // AREA F — PAYMENT INFORMATION & PAYMENT SUMMARY (2-Column)
       // =========================================================================
-      const estimatedPaymentH = (effectiveCurrency !== 'IDR' ? 168 : 128) + (uniqueCode > 0 ? 16 : 0);
+      const estimatedPaymentH = (effectiveCurrency !== 'IDR' ? 175 : 138) + (uniqueCode > 0 ? 16 : 0);
       ensureSpace(estimatedPaymentH);
 
       const payTopY = curY;
-      const payLeftW = contentWidth * 0.50;
+      const payLeftW = contentWidth * 0.49;
       const payRightW = contentWidth - payLeftW - spacing.columnGap;
       const payRightX = leftX + payLeftW + spacing.columnGap;
 
@@ -1408,33 +1376,27 @@ export function generatePrivateTourPdf(
         payTopY,
         payLeftW
       );
-      const pLabelW = 86;
-      const pValX = leftX + pLabelW + 8;
-      const pValW = payLeftW - pLabelW - 8;
+      const payMethodText = toSafeString(safePayment.paymentMethod, 'ArtoPay Gateway');
+      const payProviderText = toSafeString(safePayment.paymentProvider, 'ArtoPay');
+      const payRefText = toSafeString(safePayment.paymentReference || safePayment.paymentId, bookingCode);
+      const payDateText = toSafeString(safePayment.paymentDate || safePayment.paidAt, '-');
 
-      const payMethodText = renderText(toSafeString(safePayment.paymentMethod, 'ArtoPay Gateway'));
-      const payProviderText = renderText(toSafeString(safePayment.paymentProvider, 'ArtoPay'));
-      const payRefText = renderText(
-        toSafeString(safePayment.paymentReference || safePayment.paymentId, bookingCode)
-      );
-      const payDateText = renderText(toSafeString(safePayment.paymentDate || safePayment.paidAt, '-'));
-      const payStatusLabel = renderText(isPaid ? i18n.payStatusPaid : i18n.payStatusPending);
-
-      const paymentRows: Array<{ label: string; value: string; color?: string; bold?: boolean }> = [
+      const paymentRows: Array<{ label: string; value: string; color?: string; strong?: boolean }> = [
         { label: i18n.payMethodLabel, value: payMethodText },
         { label: i18n.providerLabel, value: payProviderText },
         { label: i18n.referenceLabel, value: payRefText },
         { label: i18n.payDateLabel, value: payDateText },
         {
           label: i18n.statusLabel,
-          value: payStatusLabel,
+          value: isPaid ? i18n.payStatusPaid : i18n.payStatusPending,
           color: isPaid ? colors.primary : colors.secondary,
-          bold: true,
+          strong: true,
         },
-        { label: i18n.baseCurrencyLabel, value: 'IDR' },
-        { label: i18n.bookingCurrencyLabel, value: requestedCurrency },
+        { label: i18n.settlementLabel, value: DEFAULT_COMPANY.legalName },
+        { label: i18n.currencyLabel, value: requestedCurrency },
       ];
       if (requestedCurrency !== 'IDR') {
+        paymentRows.push({ label: i18n.baseCurrencyLabel, value: 'IDR' });
         paymentRows.push({
           label: i18n.exchangeRateLabel,
           value: hasValidSnapshotRate
@@ -1443,26 +1405,9 @@ export function generatePrivateTourPdf(
         });
       }
 
-      let pY = pRuleY + 11;
-      paymentRows.forEach((row) => {
-        const lblText = renderText(row.label);
-        doc
-          .font(pickFont(lblText, 'regular'))
-          .fontSize(fontSize.body)
-          .fillColor(colors.secondary)
-          .text(lblText, leftX, pY, { width: pLabelW, lineBreak: false });
+      const pY = drawKvBlock(paymentRows, leftX, pRuleY + 10, payLeftW, 92);
 
-        const vFont = pickFont(row.value, row.bold ? 'bold' : 'regular');
-        doc.font(vFont).fontSize(fontSize.body);
-        const vH = doc.heightOfString(row.value, { width: pValW, lineGap: 1.4 });
-        doc
-          .fillColor(row.color || colors.text)
-          .text(row.value, pValX, pY, { width: pValW, lineGap: 1.4 });
-
-        pY += Math.max(15.5, vH + 4);
-      });
-
-      // Right — PAYMENT SUMMARY (Hero TOTAL focal point)
+      // Right — PAYMENT SUMMARY (Dominant TOTAL strip)
       const sRuleY = drawEditorialSectionHeading(
         doc,
         fonts,
@@ -1471,7 +1416,7 @@ export function generatePrivateTourPdf(
         payTopY,
         payRightW
       );
-      let sY = sRuleY + 11;
+      let sY = sRuleY + 10;
 
       const drawSummaryLine = (
         label: string,
@@ -1485,28 +1430,28 @@ export function generatePrivateTourPdf(
           .font(pickFont(lText, isStrong ? 'medium' : 'regular'))
           .fontSize(fontSize.body)
           .fillColor(colors.secondary)
-          .text(lText, payRightX, sY, { width: payRightW * 0.52, lineBreak: false });
+          .text(lText, payRightX, sY, { width: payRightW * 0.56, lineBreak: false });
         doc
           .font(pickFont(vText, isStrong ? 'bold' : 'regular'))
           .fontSize(fontSize.body)
           .fillColor(valueColor)
-          .text(vText, payRightX + payRightW * 0.42, sY, {
-            width: payRightW * 0.58,
+          .text(vText, payRightX + payRightW * 0.44, sY, {
+            width: payRightW * 0.56,
             align: 'right',
             lineBreak: false,
           });
-        sY += 16;
+        sY += 15.5;
       };
 
+      const avgUnitIDR = guestCount > 0 ? Math.round(subtotal / guestCount) : subtotal;
+      drawSummaryLine(i18n.pricePerPersonLabel, formatMoneyFromIDR(avgUnitIDR), colors.text, false);
+      drawSummaryLine(i18n.paxLabel, `${guestCount} ${i18n.paxUnit}`, colors.text, false);
       drawSummaryLine(i18n.subtotalLabel, formatMoneyFromIDR(subtotal), colors.text, true);
-      drawSummaryLine(
-        i18n.discountLabel,
-        discount > 0 ? `- ${formatMoneyFromIDR(discount)}` : formatMoneyFromIDR(0),
-        colors.text,
-        false
-      );
       if (uniqueCode > 0) {
-        drawSummaryLine(i18n.uniqueCodeLabel, `+ ${formatMoneyFromIDR(uniqueCode)}`, colors.text, false);
+        drawSummaryLine(i18n.additionalChargeLabel, `+ ${formatMoneyFromIDR(uniqueCode)}`, colors.text, false);
+      }
+      if (discount > 0) {
+        drawSummaryLine(i18n.discountLabel, `- ${formatMoneyFromIDR(discount)}`, colors.text, false);
       }
 
       const finalTotalFormatted = formatMoneyFromIDR(finalTotal);
@@ -1518,7 +1463,6 @@ export function generatePrivateTourPdf(
         drawSummaryLine(i18n.convertedAmountLabel, displayConverted, colors.primary, true);
       }
 
-      // Soft green tint strictly ONLY on TOTAL strip
       const totalStripY = sY + 5;
       const totalStripH = effectiveCurrency !== 'IDR' ? 46 : 38;
       doc.save();
@@ -1552,8 +1496,8 @@ export function generatePrivateTourPdf(
         .font(pickFont(finalTotalText, 'bold'))
         .fontSize(fontSize.totalValue)
         .fillColor(colors.primary)
-        .text(finalTotalText, payRightX + 58, totalStripY + 8, {
-          width: payRightW - 68,
+        .text(finalTotalText, payRightX + 68, totalStripY + 8, {
+          width: payRightW - 78,
           align: 'right',
           lineBreak: false,
         });
@@ -1571,156 +1515,29 @@ export function generatePrivateTourPdf(
           });
       }
 
-      curY = Math.max(pY, totalStripY + totalStripH) + sectionSpacing.afterPayment;
+      curY = Math.max(pY, totalStripY + totalStripH) + 22;
 
       // =========================================================================
-      // AREA E2 — OPTIONAL TRIP DESCRIPTION / INCLUDES / ITINERARY SUMMARY
+      // AREA G — SHORT THANK YOU MESSAGE + VERIFICATION FOOTER (English entity)
       // =========================================================================
-      const tripDescText = renderText(toSafeString(safeTrip.description, ''));
-      const tripIncludes = Array.isArray(safeTrip.includes)
-        ? safeTrip.includes.map((s) => renderText(toSafeString(s, ''))).filter(Boolean).slice(0, 6)
-        : [];
-      const tripItineraryLines: string[] = Array.isArray(safeTrip.itinerary)
-        ? safeTrip.itinerary
-            .slice(0, 6)
-            .map((entry: any) => {
-              if (typeof entry === 'string') return renderText(entry.trim());
-              if (entry && typeof entry === 'object') {
-                if (Array.isArray(entry.activities)) {
-                  const title = toSafeString(entry.title, `Day ${entry.day || 1}`);
-                  const acts = entry.activities
-                    .slice(0, 4)
-                    .map((a: any) => [toSafeString(a?.time, ''), toSafeString(a?.title, '')].filter(Boolean).join(' '))
-                    .filter(Boolean)
-                    .join(' · ');
-                  return renderText([title, acts].filter(Boolean).join(': '));
-                }
-                return renderText([toSafeString(entry.time, ''), toSafeString(entry.title, '')].filter(Boolean).join(' — '));
-              }
-              return '';
-            })
-            .filter(Boolean)
-        : [];
+      const thankTitle = renderText(i18n.thankYouTitle);
+      const thankBody = renderText(i18n.thankYouBody);
+      doc
+        .font(pickFont(thankTitle, 'bold'))
+        .fontSize(fontSize.body + 0.5)
+        .fillColor(colors.primary)
+        .text(thankTitle, leftX, curY, { width: contentWidth, lineGap: 1.5 });
+      curY += 14;
+      doc
+        .font(pickFont(thankBody, 'regular'))
+        .fontSize(fontSize.terms)
+        .fillColor(colors.secondary)
+        .text(thankBody, leftX, curY, { width: contentWidth, lineGap: 1.5 });
+      const thankEndY = curY + doc.heightOfString(thankBody, { width: contentWidth, lineGap: 1.5 });
 
-      if (tripDescText || tripIncludes.length > 0 || tripItineraryLines.length > 0) {
-        const estSummaryH = 40 + (tripDescText ? 26 : 0) + (tripIncludes.length > 0 ? 22 : 0) + tripItineraryLines.length * 13;
-        ensureSpace(Math.min(180, estSummaryH));
-
-        const tripHeadingY = drawEditorialSectionHeading(
-          doc,
-          fonts,
-          i18n.sectionTripSummary,
-          leftX,
-          curY,
-          contentWidth
-        );
-        let tY = tripHeadingY + 9;
-
-        if (tripDescText) {
-          const shortDesc = tripDescText.length > 260 ? `${tripDescText.slice(0, 257)}...` : tripDescText;
-          doc.font(pickFont(shortDesc, 'regular')).fontSize(fontSize.terms);
-          const dH = doc.heightOfString(shortDesc, { width: contentWidth, lineGap: 1.5 });
-          doc.fillColor(colors.secondary).text(shortDesc, leftX, tY, { width: contentWidth, lineGap: 1.5 });
-          tY += dH + 6;
-        }
-
-        if (tripIncludes.length > 0) {
-          const incLine = renderText(`${i18n.includesLabel}: ${tripIncludes.join(' · ')}`);
-          doc.font(pickFont(incLine, 'regular')).fontSize(fontSize.terms);
-          const iH = doc.heightOfString(incLine, { width: contentWidth, lineGap: 1.5 });
-          doc.fillColor(colors.text).text(incLine, leftX, tY, { width: contentWidth, lineGap: 1.5 });
-          tY += iH + 5;
-        }
-
-        if (tripItineraryLines.length > 0) {
-          const itinHdr = renderText(`${i18n.itineraryLabel}:`);
-          doc.font(pickFont(itinHdr, 'bold')).fontSize(fontSize.terms).fillColor(colors.primary).text(itinHdr, leftX, tY, { width: contentWidth });
-          tY += 11;
-          tripItineraryLines.forEach((line) => {
-            doc.font(pickFont(line, 'regular')).fontSize(fontSize.small);
-            const lH = doc.heightOfString(`• ${line}`, { width: contentWidth - 10, lineGap: 1.4 });
-            doc.fillColor(colors.secondary).text(`• ${line}`, leftX + 8, tY, { width: contentWidth - 10, lineGap: 1.4 });
-            tY += lH + 2.5;
-          });
-        }
-
-        curY = tY + 14;
-      }
-
-      // =========================================================================
-      // AREA F — TERMS & NOTES (Simple Full-Width Numbered List, Zero Icons)
-      // =========================================================================
-      const extraNote = renderText(toSafeString(safeData.notes, ''));
-      const localizedTerms = i18n.terms;
-      const measureTermsHeight = (): number => {
-        let totalH = 22;
-        localizedTerms.forEach((t) => {
-          const rt = renderText(t);
-          doc.font(pickFont(rt, 'regular')).fontSize(fontSize.terms);
-          totalH += doc.heightOfString(rt, { width: contentWidth - 16, lineGap: 1.6 }) + 4.5;
-        });
-        if (extraNote) {
-          doc.font(pickFont(extraNote, 'regular')).fontSize(fontSize.terms);
-          totalH += 16 + doc.heightOfString(extraNote, { width: contentWidth - 16, lineGap: 1.6 });
-        }
-        return totalH;
-      };
-
-      ensureSpace(measureTermsHeight());
-
-      const termsRuleY = drawEditorialSectionHeading(
-        doc,
-        fonts,
-        i18n.sectionTerms,
-        leftX,
-        curY,
-        contentWidth
-      );
-      let termY = termsRuleY + 9;
-
-      localizedTerms.forEach((rawTermText, idx) => {
-        const termText = renderText(rawTermText);
-        doc
-          .font(fonts.bold)
-          .fontSize(fontSize.terms)
-          .fillColor(colors.primary)
-          .text(`${idx + 1}.`, leftX, termY, { width: 12, lineBreak: false });
-
-        doc.font(pickFont(termText, 'regular')).fontSize(fontSize.terms);
-        const h = doc.heightOfString(termText, { width: contentWidth - 16, lineGap: 1.6 });
-        doc
-          .fillColor(colors.secondary)
-          .text(termText, leftX + 16, termY, { width: contentWidth - 16, lineGap: 1.6 });
-
-        termY += h + 4.5;
-      });
-
-      if (extraNote) {
-        termY += 4;
-        const noteLbl = renderText(i18n.noteLabel);
-        doc
-          .font(pickFont(noteLbl, 'medium'))
-          .fontSize(fontSize.termsNoteLabel)
-          .fillColor(colors.text)
-          .text(noteLbl, leftX + 16, termY, { lineBreak: false });
-        const noteFont = pickFont(extraNote, 'regular');
-        doc.font(noteFont).fontSize(fontSize.terms);
-        const noteX = leftX + 46;
-        const noteW = contentWidth - 46;
-        const noteH = doc.heightOfString(extraNote, { width: noteW, lineGap: 1.6 });
-        doc.fillColor(colors.secondary).text(extraNote, noteX, termY, {
-          width: noteW,
-          lineGap: 1.6,
-        });
-        termY += noteH;
-      }
-
-      // =========================================================================
-      // AREA G — VERIFICATION FOOTER (English legal entity preserved always)
-      // =========================================================================
       const vHash = toSafeString(safeData.verificationHash, `SJ-VERIFIED-${bookingCode}-0238895Z`);
 
-      if (termY + spacing.footerReserveGap > footerAnchorY) {
+      if (thankEndY + spacing.footerReserveGap > footerAnchorY) {
         doc.addPage();
         drawContinuationHeader();
       }
