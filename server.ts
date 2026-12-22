@@ -6858,29 +6858,72 @@ app.get('/api/analytics/realtime', requireAdminAuth, requirePermission('manageFi
 
 function normalizeEnvVar(val: string | undefined): string {
   if (!val) return '';
-  return val.replace(/^["']|["']$/g, '').trim();
+  return val.trim().replace(/^["']+|["']+$/g, '').trim();
+}
+
+function isOfficialArtoPayHost(urlStr: string): boolean {
+  const lower = (urlStr || '').toLowerCase();
+  return lower.includes('api.arto-pay.com') || lower.includes('api-sandbox.arto-pay.com') || lower.includes('api.artopay.com');
+}
+
+interface ArtoPayKeyValidation {
+  isPresent: boolean;
+  startsWithSk: boolean;
+  isPublishableKey: boolean;
+  isWebhookSecret: boolean;
+  hasInternalWhitespace: boolean;
+  hadSurroundingQuotesOrWhitespace: boolean;
+  length: number;
+  expectedLength55: boolean;
+  formatValid: boolean;
+}
+
+function validateArtoPaySecretKey(rawVal: string | undefined, apiBaseUrl: string): ArtoPayKeyValidation {
+  const raw = typeof rawVal === 'string' ? rawVal : '';
+  const clean = normalizeEnvVar(raw);
+  const isPresent = clean.length > 0;
+  const startsWithSk = isPresent && clean.startsWith('sk_');
+  const isPublishableKey = isPresent && clean.startsWith('pk_');
+  const isWebhookSecret = isPresent && clean.startsWith('whsec_');
+  const hasInternalWhitespace = isPresent && /\s/.test(clean);
+  const hadSurroundingQuotesOrWhitespace = raw.length > 0 && raw !== clean;
+  const length = clean.length;
+  const expectedLength55 = length === 55;
+  const lengthOk = !isOfficialArtoPayHost(apiBaseUrl) || expectedLength55;
+  const formatValid = isPresent && startsWithSk && !isPublishableKey && !isWebhookSecret && !hasInternalWhitespace && lengthOk;
+
+  return {
+    isPresent,
+    startsWithSk,
+    isPublishableKey,
+    isWebhookSecret,
+    hasInternalWhitespace,
+    hadSurroundingQuotesOrWhitespace,
+    length,
+    expectedLength55,
+    formatValid
+  };
 }
 
 function getSafeCredentialInfo(val: string | undefined) {
   const clean = normalizeEnvVar(val);
-  if (!clean) return { exists: false, length: 0, prefix: '-', suffix: '-' };
-  const prefix = clean.substring(0, 4);
-  const suffix = clean.length >= 4 ? clean.substring(clean.length - 4) : clean;
-  return { exists: true, length: clean.length, prefix, suffix };
+  return { exists: Boolean(clean), length: clean.length };
 }
 
 function getArtoPayConfig() {
-  const secretKey = normalizeEnvVar(process.env.ARTOPAY_SECRET_KEY);
+  const rawSecretKey = process.env.ARTOPAY_SECRET_KEY;
+  const secretKey = normalizeEnvVar(rawSecretKey);
   const rawEnv = normalizeEnvVar(process.env.ARTOPAY_ENV).toLowerCase();
+  const rawSandboxFlag = normalizeEnvVar(process.env.ARTOPAY_SANDBOX).toLowerCase();
 
   let envMode: 'production' | 'sandbox';
   if (rawEnv === 'production') {
     envMode = 'production';
   } else if (rawEnv === 'sandbox') {
     envMode = 'sandbox';
-  } else if (normalizeEnvVar(process.env.ARTOPAY_SANDBOX) === 'false') {
+  } else if (rawSandboxFlag === 'false') {
     envMode = 'production';
-  } else if (normalizeEnvVar(process.env.ARTOPAY_SANDBOX) === 'true') {
+  } else if (rawSandboxFlag === 'true') {
     envMode = 'sandbox';
   } else {
     if (secretKey.startsWith('sk_live_')) {
@@ -6888,36 +6931,40 @@ function getArtoPayConfig() {
     } else if (secretKey.startsWith('sk_test_') || secretKey.startsWith('sk_sandbox_')) {
       envMode = 'sandbox';
     } else {
-      envMode = process.env.NODE_ENV === 'production' ? 'production' : 'sandbox';
+      envMode = isProductionRuntime() ? 'production' : 'sandbox';
     }
   }
 
   const rawBaseUrl = normalizeEnvVar(process.env.ARTOPAY_API_BASE_URL);
   let apiBaseUrl: string;
-  if (rawBaseUrl && !rawBaseUrl.includes('api.artopay.com') && !rawBaseUrl.includes('api.arto-pay.com')) {
+  if (rawBaseUrl && !isOfficialArtoPayHost(rawBaseUrl)) {
     apiBaseUrl = rawBaseUrl;
   } else {
     apiBaseUrl = envMode === 'production' ? 'https://api.arto-pay.com' : 'https://api-sandbox.arto-pay.com';
   }
 
+  // Retained for backward compatibility and admin diagnostics; NOT sent as undocumented API header/field on /v1.1/payment-intents
   const businessUnitCode = normalizeEnvVar(process.env.ARTOPAY_BUSINESS_UNIT_CODE || process.env.ARTOPAY_BUSINESS_UNIT);
+  const secretKeyValidation = validateArtoPaySecretKey(rawSecretKey, apiBaseUrl);
 
   return {
     secretKey,
     envMode,
     apiBaseUrl,
     businessUnitCode,
+    secretKeyValidation,
     isConfigured: Boolean(secretKey)
   };
 }
 
 function logArtoPayStartupConfig() {
   const config = getArtoPayConfig();
+  const v = config.secretKeyValidation;
   console.log('[ArtoPay Configuration Check]');
   console.log(`ArtoPay Environment: ${config.envMode}`);
   console.log(`ArtoPay Base URL: ${config.apiBaseUrl}`);
   console.log(`Secret configured: ${config.isConfigured}`);
-  console.log(`Secret length: ${config.secretKey.length}`);
+  console.log(`Secret length: ${v.length} (expected55=${v.expectedLength55}, startsWithSk=${v.startsWithSk}, hasWhitespace=${v.hasInternalWhitespace}, formatValid=${v.formatValid})`);
   console.log(`Business Unit configured: ${Boolean(config.businessUnitCode)}`);
 }
 
@@ -6930,7 +6977,6 @@ app.get('/api/artopay/config', (req, res) => {
       isConfigured: config.isConfigured,
       env: config.envMode,
       apiBaseUrl: config.apiBaseUrl,
-      secretKeyInfo: getSafeCredentialInfo(config.secretKey),
       message: config.isConfigured
         ? "ArtoPay Server Secret Key is configured."
         : "ARTOPAY_SECRET_KEY is missing. Please add ARTOPAY_SECRET_KEY in Server Environment Variables."
@@ -7057,8 +7103,12 @@ app.post(['/api/artopay/payment-intent', '/artopay/payment-intent', '/api/paymen
     } else {
       // First time initialization if missing:
       if (!uniqueCode || uniqueCode < 1 || uniqueCode > 99) {
-        const allBookings = await bookingsRepo.getAll();
-        uniqueCode = generateUniquePaymentCode(allBookings.filter(b => b.id !== existingOrder.id));
+        uniqueCode = await generateUniquePaymentCodeAsync();
+        if (uniqueCode < 1) {
+          return res.status(503).json({
+            error: 'Antrean kode unik pembayaran sedang penuh (1-99). Silakan coba beberapa saat lagi.'
+          });
+        }
       }
       paymentAmount = finalPayableBase + uniqueCode;
       existingOrder.baseAmount = verifiedBaseAmount;
@@ -7081,20 +7131,19 @@ app.post(['/api/artopay/payment-intent', '/artopay/payment-intent', '/api/paymen
     const numericAmount = paymentAmount;
 
     const config = getArtoPayConfig();
-    const { secretKey, envMode, apiBaseUrl, businessUnitCode, isConfigured } = config;
+    const { secretKey, envMode, apiBaseUrl, businessUnitCode, secretKeyValidation, isConfigured } = config;
 
     const publicKey = normalizeEnvVar(process.env.VITE_ARTOPAY_PUBLIC_KEY || process.env.ARTOPAY_PUBLIC_KEY);
-    const secretKeyInfo = getSafeCredentialInfo(secretKey);
-    const publicKeyInfo = getSafeCredentialInfo(publicKey);
+    const envLabel = envMode === 'production' ? 'Production' : 'Sandbox';
 
     // CATEGORY A: SECURITY & CONFIGURATION RULE - Reject request if Secret Key is missing in process.env
     if (!isConfigured || !secretKey) {
-      const configErrorMsg = 'Integrasi ArtoPay belum siap. ARTOPAY_SECRET_KEY belum diisi di Production Server Environment.';
+      const configErrorMsg = `Integrasi ArtoPay belum siap. ARTOPAY_SECRET_KEY belum diisi di ${envLabel} Server Environment.`;
       console.error('[ArtoPay Server Error]', configErrorMsg, {
         envMode,
         apiBaseUrl,
-        secretKeyInfo,
-        publicKeyInfo
+        hasSecretKey: false,
+        hasPublicKey: Boolean(publicKey)
       });
 
       return res.status(500).json({
@@ -7106,6 +7155,41 @@ app.post(['/api/artopay/payment-intent', '/artopay/payment-intent', '/api/paymen
           ARTOPAY_API_BASE_URL: apiBaseUrl,
           hasSecretKey: false,
           hasPublicKey: Boolean(publicKey)
+        }
+      });
+    }
+
+    // Pre-flight format validation (catches pk_, whsec_, whitespace/newline, non-sk_, or invalid length on official hosts)
+    if (!secretKeyValidation.formatValid) {
+      let formatReason = 'Format ARTOPAY_SECRET_KEY tidak sesuai dokumentasi resmi ArtoPay.';
+      if (secretKeyValidation.isPublishableKey) {
+        formatReason = 'ARTOPAY_SECRET_KEY terisi Publishable Key (pk_). Gunakan Secret Key (sk_) dari Business Unit yang sama.';
+      } else if (secretKeyValidation.isWebhookSecret) {
+        formatReason = 'ARTOPAY_SECRET_KEY terisi Webhook Secret (whsec_). Gunakan API Secret Key (sk_).';
+      } else if (!secretKeyValidation.startsWithSk) {
+        formatReason = 'ARTOPAY_SECRET_KEY harus diawali sk_ sesuai dokumentasi resmi ArtoPay.';
+      } else if (secretKeyValidation.hasInternalWhitespace) {
+        formatReason = 'ARTOPAY_SECRET_KEY mengandung spasi atau baris baru di tengah nilai.';
+      } else if (isOfficialArtoPayHost(apiBaseUrl) && !secretKeyValidation.expectedLength55) {
+        formatReason = `Panjang ARTOPAY_SECRET_KEY (${secretKeyValidation.length} karakter) tidak sesuai panjang resmi 55 karakter.`;
+      }
+
+      console.error('[ArtoPay Secret Key Format Error]:', {
+        envMode,
+        apiBaseUrl,
+        keyValidation: secretKeyValidation
+      });
+
+      return res.status(500).json({
+        category: 'ARTOPAY_SECRET_KEY_INVALID_FORMAT',
+        error: formatReason,
+        diagnostic: {
+          environment: envMode,
+          apiBaseUrl,
+          hasSecretKey: true,
+          keyValidation: secretKeyValidation,
+          hasPublicKey: Boolean(publicKey),
+          hasBusinessUnitConfigured: Boolean(businessUnitCode)
         }
       });
     }
@@ -7158,23 +7242,17 @@ app.post(['/api/artopay/payment-intent', '/artopay/payment-intent', '/api/paymen
       }
     };
 
-    if (businessUnitCode) {
-      paymentIntentPayload.businessUnitCode = businessUnitCode;
-    }
-
     const candidateHeaders: Record<string, string> = {
       'Content-Type': 'application/json',
       'X-Secret-Key': secretKey
     };
 
-    if (businessUnitCode) {
-      candidateHeaders['X-Business-Unit-Code'] = businessUnitCode;
-    }
-
     // Primary endpoint: Official ArtoPay Payment Intent endpoint /v1.1/payment-intents
-    const endpointV11 = `${apiBaseUrl.replace(/\/+$/, '')}/v1.1/payment-intents`;
+    // Do NOT send undocumented businessUnitCode body field or X-Business-Unit-Code header.
+    const normalizedBaseUrl = apiBaseUrl.replace(/\/+$/, '').replace(/\/v1\.1$/i, '');
+    const endpointV11 = `${normalizedBaseUrl}/v1.1/payment-intents`;
     let calledEndpoint = endpointV11;
-    console.log(`[ArtoPay Backend Request] Target: ${endpointV11} | Env: ${envMode} | Amount: ${formattedAmount} | SecretKey: ${secretKeyInfo.prefix}...${secretKeyInfo.suffix} (len:${secretKeyInfo.length})`);
+    console.log(`[ArtoPay Backend Request] Target: ${endpointV11} | Env: ${envMode} | Amount: ${formattedAmount} | SecretConfigured: true (len:${secretKeyValidation.length}, startsWithSk:${secretKeyValidation.startsWithSk}, expected55:${secretKeyValidation.expectedLength55})`);
 
     let response: Response;
 
@@ -7199,6 +7277,21 @@ app.post(['/api/artopay/payment-intent', '/artopay/payment-intent', '/api/paymen
     // CATEGORY C & D: HTTP RESPONSE CODES FROM ARTOPAY
     if (!response.ok) {
       const errorText = await response.text();
+      let parsedError: any = null;
+      try {
+        parsedError = errorText ? JSON.parse(errorText) : null;
+      } catch {
+        parsedError = null;
+      }
+      const responseCode = parsedError?.responseCode ?? parsedError?.code ?? null;
+      const responseMessage = parsedError?.responseMessage ?? parsedError?.message ?? null;
+      const requestId =
+        response.headers.get('x-request-id') ||
+        response.headers.get('x-correlation-id') ||
+        response.headers.get('cf-ray') ||
+        parsedError?.requestId ||
+        null;
+
       console.error(`[ArtoPay API Gateway Response Error HTTP ${response.status}]:`, errorText);
 
       let category = 'ARTOPAY_API_ERROR';
@@ -7206,21 +7299,26 @@ app.post(['/api/artopay/payment-intent', '/artopay/payment-intent', '/api/paymen
 
       if (response.status === 401) {
         category = 'ARTOPAY_UNAUTHORIZED_401';
-        userFriendlyError = `Autentikasi ArtoPay gagal (401 Unauthorized). Silakan periksa kembali ARTOPAY_SECRET_KEY dan kesesuaian environment (${envMode}: ${apiBaseUrl}) di Server Environment Anda.`;
-        console.error('[ArtoPay 401 Unauthorized Diagnostic]:');
-        console.error(`HTTP status: ${response.status}`);
-        console.error(`endpoint: ${calledEndpoint}`);
-        console.error(`environment: ${envMode}`);
-        console.error(`secret configured: ${Boolean(secretKey)}`);
-        console.error(`secret length: ${secretKey.length}`);
-        console.error(`business unit configured: ${Boolean(businessUnitCode)}`);
-        console.error(`ArtoPay response body: ${errorText}`);
+        userFriendlyError = `Autentikasi ArtoPay gagal (401 Unauthorized). Silakan periksa kembali ARTOPAY_SECRET_KEY dan kesesuaian environment (${envMode}: ${normalizedBaseUrl}) di Server Environment Anda.`;
+        console.error('[ArtoPay 401 Unauthorized Diagnostic]:', {
+          httpStatus: response.status,
+          responseCode,
+          responseMessage,
+          requestId,
+          environment: envMode,
+          endpoint: calledEndpoint,
+          hasSecretKey: true,
+          keyValidation: secretKeyValidation,
+          hasPublicKey: Boolean(publicKey),
+          hasBusinessUnitConfigured: Boolean(businessUnitCode),
+          businessUnitHeaderSent: false
+        });
       } else if (response.status === 403) {
         category = 'ARTOPAY_FORBIDDEN_403';
         userFriendlyError = 'Akses ArtoPay ditolak (403 Forbidden). Pastikan IP server atau domain Anda diizinkan di dashboard ArtoPay.';
       } else if (response.status === 400) {
         category = 'ARTOPAY_BAD_REQUEST_400';
-        userFriendlyError = `Request pembayaran ditolak ArtoPay (400 Bad Request): ${errorText}`;
+        userFriendlyError = `Request pembayaran ditolak ArtoPay (400 Bad Request): ${responseMessage || errorText}`;
       } else if (response.status >= 500) {
         category = 'ARTOPAY_SERVER_ERROR_500';
         userFriendlyError = 'Server ArtoPay Gateway mengalami gangguan internal (HTTP 500).';
@@ -7230,31 +7328,61 @@ app.post(['/api/artopay/payment-intent', '/artopay/payment-intent', '/api/paymen
         category,
         error: userFriendlyError,
         status: response.status,
+        httpStatus: response.status,
+        responseCode,
+        responseMessage,
+        requestId,
         details: errorText,
         diagnostic: {
+          httpStatus: response.status,
+          responseCode,
+          responseMessage,
+          requestId,
           environment: envMode,
-          apiBaseUrl: apiBaseUrl,
+          apiBaseUrl: normalizedBaseUrl,
           endpoint: calledEndpoint,
-          hasSecretKey: Boolean(secretKey),
-          secretLength: secretKey.length,
-          hasBusinessUnit: Boolean(businessUnitCode)
+          hasSecretKey: true,
+          keyValidation: secretKeyValidation,
+          hasPublicKey: Boolean(publicKey),
+          hasBusinessUnitConfigured: Boolean(businessUnitCode),
+          businessUnitHeaderSent: false
         }
       });
     }
 
     const data: any = await response.json();
     console.log('[ArtoPay API Gateway Response Success]:', {
+      responseCode: data.responseCode,
       id: data.id || data.paymentId || data.responseData?.id,
       orderId: data.orderId || data.responseData?.orderId,
+      hasSecret: Boolean(data.responseData?.secret || data.responseData?.clientSecret || data.secret || data.clientSecret),
       url: data.responseData?.url || data.url
     });
 
-    const resData = data.responseData || data.data || data;
+    if (data.responseCode !== undefined && String(data.responseCode) !== '2002700') {
+      console.error(`[ArtoPay API Unexpected responseCode]: ${data.responseCode}`);
+      return res.status(502).json({
+        category: 'ARTOPAY_INVALID_RESPONSE_CODE',
+        error: `ArtoPay mengembalikan responseCode tidak valid (${data.responseCode}).`,
+        responseCode: data.responseCode,
+        details: data.responseMessage || data.message || undefined
+      });
+    }
 
-    const paymentId = resData.id || resData.paymentId || resData.payment_id;
+    const resData = data.responseData || data.data || data.payload || data;
+
+    const paymentId = resData.id || resData.paymentId || resData.payment_id || resData.paymentIntentId;
     const secret = resData.clientSecret || resData.secret || resData.client_secret;
     const customerToken = resData.customerToken || resData.token || resData.customer_token;
     const checkoutUrl = resData.url || resData.checkoutUrl || resData.paymentUrl || resData.redirectUrl;
+
+    if (!paymentId || (!secret && !checkoutUrl)) {
+      console.error('[ArtoPay API Incomplete Intent Response]: missing paymentId or secret/checkoutUrl');
+      return res.status(502).json({
+        category: 'ARTOPAY_INCOMPLETE_INTENT',
+        error: 'ArtoPay tidak mengembalikan responseData.id dan responseData.secret yang valid.'
+      });
+    }
 
     // Update DB with active paymentIntentId and checkoutUrl
     await bookingsRepo.update(existingOrder.id, {
@@ -7269,6 +7397,9 @@ app.post(['/api/artopay/payment-intent', '/artopay/payment-intent', '/api/paymen
         bookingId: existingOrder.id,
         orderId: existingOrder.bookingCode || existingOrder.id,
         paymentIntentId: paymentId,
+        baseAmount: verifiedBaseAmount,
+        uniqueCode,
+        paymentAmount,
         amount: paymentAmount,
         currency: 'IDR',
         paymentMethod: 'artopay',
@@ -7290,10 +7421,12 @@ app.post(['/api/artopay/payment-intent', '/artopay/payment-intent', '/api/paymen
       checkoutUrl: checkoutUrl,
       url: checkoutUrl,
       orderId: String(orderId),
+      env: envMode,
+      sandbox: envMode === 'sandbox',
       publicKey: publicKey || resData.publicKey || '',
-      baseAmount: existingOrder.baseAmount,
-      uniqueCode: existingOrder.uniqueCode,
-      paymentAmount: existingOrder.paymentAmount
+      baseAmount: verifiedBaseAmount,
+      uniqueCode,
+      paymentAmount
     });
   } catch (error: any) {
     // CATEGORY E: INTERNAL SMART JOURNEY SERVER ERROR
@@ -7534,24 +7667,27 @@ function verifyPayment(booking: any, paymentData: any): PaymentVerificationResul
 app.post(['/api/artopay/webhook', '/artopay/webhook'], async (req, res) => {
   try {
     const body = req.body || {};
-    const logOrderId = body.orderId || body.order_id || body.orderID || body.data?.orderId || body.data?.order_id || '-';
-    const logPaymentId = body.id || body.paymentId || body.payment_id || body.data?.id || body.data?.paymentId || '-';
-    const logStatus = body.status || body.transaction_status || body.payment_status || '-';
-    console.log(`[ArtoPay Webhook Callback Received] orderId=${logOrderId}, paymentId=${logPaymentId}, status=${logStatus}`);
+    const callbackId = typeof req.headers['x-callback-id'] === 'string'
+      ? req.headers['x-callback-id'].trim()
+      : '';
+    const logOrderId = body.orderId || body.order_id || body.orderID || body.data?.orderId || body.data?.order_id || body.responseData?.orderId || '-';
+    const logPaymentId = body.paymentIntentId || body.transactionId || body.id || body.paymentId || body.payment_id || body.data?.paymentIntentId || body.data?.transactionId || body.data?.id || body.data?.paymentId || '-';
+    const logStatus = body.status || body.transaction_status || body.payment_status || body.data?.status || '-';
+    console.log(`[ArtoPay Webhook Callback Received] callbackId=${callbackId || '-'}, orderId=${logOrderId}, paymentId=${logPaymentId}, status=${logStatus}`);
 
-    // Webhook Signature verification if signature header or signature parameter is supplied
-    const incomingSignature = 
-      (req.headers['x-artopay-signature'] as string) || 
-      (req.headers['x-signature'] as string) || 
-      (req.headers['webhook-signature'] as string) || 
-      body.signature || 
+    // Official ArtoPay signature header: X-Signature (with legacy aliases retained)
+    const incomingSignature =
+      (req.headers['x-signature'] as string) ||
+      (req.headers['x-artopay-signature'] as string) ||
+      (req.headers['webhook-signature'] as string) ||
+      body.signature ||
       body.hash;
 
-    const webhookSecret = (process.env.WEBHOOK_SECRET || process.env.ARTOPAY_SECRET_KEY || (process.env.NODE_ENV !== 'production' ? 'artopay_secret_sandbox_mock' : '')).trim();
+    const webhookSecret = (process.env.WEBHOOK_SECRET || process.env.ARTOPAY_SECRET_KEY || (!isProductionRuntime() && !isVercelRuntime() ? 'artopay_secret_sandbox_mock' : '')).trim();
 
     // STRICT HMAC FAIL-CLOSED:
-    // 1. Secret kosong -> HTTP 503 / 401
-    // 2. Signature kosong -> HTTP 401
+    // 1. Secret kosong -> HTTP 503
+    // 2. Signature kosong / bukan 64-char hex -> HTTP 401
     // 3. Signature salah -> HTTP 401
     // Request yang ditolak TIDAK BOLEH mengubah database.
     if (!webhookSecret) {
@@ -7565,24 +7701,32 @@ app.post(['/api/artopay/webhook', '/artopay/webhook'], async (req, res) => {
     }
 
     try {
-      const incomingBuf = Buffer.from(String(incomingSignature).trim().toLowerCase(), 'utf8');
+      const normalizedIncoming = String(incomingSignature).trim().toLowerCase();
+      if (!/^[0-9a-f]{64}$/.test(normalizedIncoming)) {
+        console.error('[ArtoPay Webhook Security] FAIL-CLOSED: Signature is not a 64-char lowercase hexadecimal HMAC-SHA256 digest.');
+        return res.status(401).json({ error: 'Invalid webhook signature format' });
+      }
+
       const rawBodyStr = typeof (req as any).rawBody === 'string' && (req as any).rawBody.length > 0
         ? (req as any).rawBody
         : null;
-      const serializedBodyStr = typeof req.body === 'string' ? req.body : JSON.stringify(req.body);
+      // Always verify strictly against untouched rawBody when present (per ArtoPay docs).
+      // Fall back to JSON.stringify only if rawBody was not captured (e.g. non-HTTP mock invocation).
+      const payloadToSign = rawBodyStr !== null
+        ? rawBodyStr
+        : (typeof req.body === 'string' ? req.body : JSON.stringify(req.body));
 
-      const candidates = rawBodyStr && rawBodyStr !== serializedBodyStr
-        ? [rawBodyStr, serializedBodyStr]
-        : [serializedBodyStr];
+      const expectedSignature = crypto
+        .createHmac('sha256', webhookSecret)
+        .update(payloadToSign)
+        .digest('hex')
+        .toLowerCase();
 
-      const isSignatureValid = candidates.some((candidate) => {
-        const expectedSignature = crypto
-          .createHmac('sha256', webhookSecret)
-          .update(candidate)
-          .digest('hex');
-        const expectedBuf = Buffer.from(expectedSignature.toLowerCase(), 'utf8');
-        return incomingBuf.length === expectedBuf.length && crypto.timingSafeEqual(incomingBuf, expectedBuf);
-      });
+      const incomingBuf = Buffer.from(normalizedIncoming, 'utf8');
+      const expectedBuf = Buffer.from(expectedSignature, 'utf8');
+      const isSignatureValid =
+        incomingBuf.length === expectedBuf.length &&
+        crypto.timingSafeEqual(incomingBuf, expectedBuf);
 
       if (!isSignatureValid) {
         console.error('[ArtoPay Webhook Security] FAIL-CLOSED: Invalid webhook signature received.');
@@ -7594,29 +7738,82 @@ app.post(['/api/artopay/webhook', '/artopay/webhook'], async (req, res) => {
       return res.status(401).json({ error: 'Webhook signature verification failed' });
     }
 
-    const orderId = body.orderId || body.order_id || body.orderID || body.metadata?.orderId || body.data?.orderId || body.data?.order_id;
-    const paymentId = body.id || body.paymentId || body.payment_id || body.transaction_id || body.data?.id || body.data?.paymentId;
-    const rawStatus = String(body.status || body.transaction_status || body.payment_status || body.data?.status || body.data?.transaction_status || '').toUpperCase();
+    const orderId =
+      body.orderId ||
+      body.order_id ||
+      body.orderID ||
+      body.metadata?.orderId ||
+      body.data?.orderId ||
+      body.data?.order_id ||
+      body.data?.metadata?.orderId ||
+      body.responseData?.orderId;
+    const paymentIntentId =
+      body.paymentIntentId ||
+      body.payment_intent_id ||
+      body.data?.paymentIntentId ||
+      body.data?.payment_intent_id ||
+      body.responseData?.paymentIntentId;
+    const paymentId =
+      body.transactionId ||
+      body.transaction_id ||
+      body.id ||
+      body.paymentId ||
+      body.payment_id ||
+      body.data?.transactionId ||
+      body.data?.transaction_id ||
+      body.data?.id ||
+      body.data?.paymentId ||
+      body.responseData?.transactionId ||
+      body.responseData?.id;
 
-    if (!orderId && !paymentId) {
-      return res.status(400).json({ error: 'Missing orderId or paymentId in webhook payload' });
+    if (!orderId && !paymentIntentId && !paymentId) {
+      return res.status(400).json({ error: 'Missing orderId, paymentIntentId, or transactionId in webhook payload' });
     }
 
     let booking: any = null;
     if (orderId) {
       booking = await bookingsRepo.getByCode(orderId);
     }
+    if (!booking && paymentIntentId) {
+      booking = await bookingsRepo.getByPaymentIntentId(paymentIntentId);
+    }
     if (!booking && paymentId) {
       booking = await bookingsRepo.getByPaymentIntentId(paymentId);
     }
 
     if (!booking) {
-      console.warn(`[ArtoPay Webhook] Order ${orderId || paymentId} not found in database.`);
-      return res.status(404).json({ error: 'Order not found in database', orderId: orderId || paymentId });
+      console.warn(`[ArtoPay Webhook] Order ${orderId || paymentIntentId || paymentId} not found in database.`);
+      return res.status(404).json({ error: 'Order not found in database', orderId: orderId || paymentIntentId || paymentId });
+    }
+
+    const bookingsCol = await getCollection<any>(COLLECTIONS.BOOKINGS);
+
+    // Durable X-Callback-Id deduplication check across serverless instances
+    if (callbackId) {
+      const existingRaw = await bookingsCol.findOne(
+        { id: booking.id, processedCallbackIds: callbackId },
+        { projection: { _id: 0, id: 1, paymentStatus: 1, status: 1 } }
+      );
+      if (existingRaw) {
+        console.log(`[ArtoPay Webhook IDEMPOTENT X-Callback-Id] Duplicate callbackId=${callbackId} for order ${booking.bookingCode || booking.id}.`);
+        return res.status(200).json({
+          success: true,
+          message: 'Callback already processed (Idempotent X-Callback-Id).',
+          orderId: booking.bookingCode || booking.id,
+          paymentStatus: existingRaw.paymentStatus || booking.paymentStatus,
+          bookingStatus: existingRaw.status || booking.status
+        });
+      }
     }
 
     // IDEMPOTENCY CHECK: If already paid, do not re-process or revert status
     if (booking.paymentStatus === 'Paid') {
+      if (callbackId) {
+        await bookingsCol.updateOne(
+          { id: booking.id },
+          { $addToSet: { processedCallbackIds: callbackId } }
+        ).catch(() => {});
+      }
       console.log(`[ArtoPay Webhook IDEMPOTENT] Order ${orderId || booking.id} is already Paid. Retaining booking status (${booking.status}).`);
       return res.status(200).json({
         success: true,
@@ -7645,8 +7842,25 @@ app.post(['/api/artopay/webhook', '/artopay/webhook'], async (req, res) => {
         if (booking.status !== 'Confirmed' && booking.status !== 'Completed') {
           updateData.status = 'Cancelled';
         }
-        await bookingsRepo.update(booking.id, updateData);
-        await shareToursRepo.recalculateBatchSeats();
+        const expiredUpdate: Record<string, any> = { $set: updateData };
+        if (callbackId) {
+          expiredUpdate.$addToSet = { processedCallbackIds: callbackId };
+        }
+        const expFilter: Record<string, any> = { id: booking.id, paymentStatus: { $not: /^paid$/i } };
+        if (callbackId) {
+          expFilter.processedCallbackIds = { $ne: callbackId };
+        }
+        const expRes = await bookingsCol.updateOne(expFilter, expiredUpdate);
+        if (expRes.modifiedCount > 0) {
+          try {
+            await paymentsRepo.updateByOrderId(booking.bookingCode || booking.id, {
+              paymentStatus: 'Expired',
+              paymentId: paymentIntentId || paymentId || undefined,
+              rawCallbackPayload: body
+            });
+          } catch (_) {}
+          await shareToursRepo.recalculateBatchSeats();
+        }
         return res.status(200).json({
           success: true,
           orderId: booking.bookingCode || booking.id,
@@ -7669,28 +7883,30 @@ app.post(['/api/artopay/webhook', '/artopay/webhook'], async (req, res) => {
 
     // Status is verified PAID with matching amount and IDR currency
     const paidAt = booking.paidAt || new Date().toISOString();
-    const finalPaymentId = paymentId || booking.paymentIntentId;
+    const finalPaymentId = paymentId || paymentIntentId || booking.paymentIntentId;
     let newBookingStatus = booking.status;
     if (booking.status !== 'Confirmed' && booking.status !== 'Completed') {
       newBookingStatus = 'Pending Confirmation';
     }
 
     // Atomic conditional transition prevents duplicate processing under concurrent webhook deliveries across serverless instances
-    const bookingsCol = await getCollection<any>(COLLECTIONS.BOOKINGS);
-    const atomicRes = await bookingsCol.updateOne(
-      {
-        id: booking.id,
-        paymentStatus: { $not: /^paid$/i }
-      },
-      {
-        $set: {
-          paymentStatus: 'Paid',
-          status: newBookingStatus,
-          paidAt,
-          paymentId: finalPaymentId || undefined
-        }
+    const atomicFilter: Record<string, any> = {
+      id: booking.id,
+      paymentStatus: { $not: /^paid$/i }
+    };
+    const atomicUpdate: Record<string, any> = {
+      $set: {
+        paymentStatus: 'Paid',
+        status: newBookingStatus,
+        paidAt,
+        paymentId: finalPaymentId || undefined
       }
-    );
+    };
+    if (callbackId) {
+      atomicFilter.processedCallbackIds = { $ne: callbackId };
+      atomicUpdate.$addToSet = { processedCallbackIds: callbackId };
+    }
+    const atomicRes = await bookingsCol.updateOne(atomicFilter, atomicUpdate);
 
     if (atomicRes.modifiedCount === 0) {
       const refreshed = await bookingsRepo.getById(booking.id);
@@ -7709,6 +7925,8 @@ app.post(['/api/artopay/webhook', '/artopay/webhook'], async (req, res) => {
     try {
       await paymentsRepo.updateByOrderId(booking.bookingCode || booking.id, {
         paymentStatus: 'Paid',
+        paymentId: finalPaymentId || undefined,
+        paidAt,
         rawCallbackPayload: body
       });
     } catch (_) {}
@@ -7738,7 +7956,7 @@ app.post(['/api/artopay/webhook', '/artopay/webhook'], async (req, res) => {
 app.post('/api/artopay/simulate-webhook', async (req, res) => {
   try {
     const config = getArtoPayConfig();
-    const isSandboxOrDev = config.envMode === 'sandbox' || process.env.NODE_ENV !== 'production';
+    const isSandboxOrDev = config.envMode === 'sandbox' || !isProductionRuntime();
 
     // Strictly forbidden in production
     if (!isSandboxOrDev) {
@@ -7795,7 +8013,12 @@ app.post('/api/artopay/simulate-webhook', async (req, res) => {
       (booking.uniqueCode ? (payableBase + booking.uniqueCode) : (Number(booking.totalPriceIDR) || payableBase))
     );
 
-    const webhookSecret = (process.env.WEBHOOK_SECRET || process.env.ARTOPAY_SECRET_KEY || (process.env.NODE_ENV !== 'production' ? 'artopay_secret_sandbox_mock' : '')).trim();
+    const webhookSecret = (process.env.WEBHOOK_SECRET || process.env.ARTOPAY_SECRET_KEY || (!isProductionRuntime() && !isVercelRuntime() ? 'artopay_secret_sandbox_mock' : '')).trim();
+    if (!webhookSecret) {
+      return res.status(503).json({
+        error: 'WEBHOOK_SECRET or ARTOPAY_SECRET_KEY is not configured on server (Fail Closed)'
+      });
+    }
 
     const webhookPayload = {
       orderId: booking.bookingCode || booking.id,
@@ -7839,29 +8062,45 @@ app.post('/api/artopay/simulate-webhook', async (req, res) => {
     }
 
     if (!webhookExecuted) {
-      // Direct state transition fallback on the EXACT same booking entity without creating new booking or altering pricing/unique code
+      // Atomic conditional state transition on the EXACT same booking entity without creating new booking or altering pricing/unique code
       const paidAt = booking.paidAt || new Date().toISOString();
-      const finalPaymentId = `SIM-PAY-${Date.now()}`;
+      const finalPaymentId = webhookPayload.id;
       let newBookingStatus = booking.status;
       if (booking.status !== 'Confirmed' && booking.status !== 'Completed') {
         newBookingStatus = 'Pending Confirmation';
       }
 
-      await bookingsRepo.update(booking.id, {
-        paymentStatus: 'Paid',
-        status: newBookingStatus,
-        paidAt,
-        paymentId: finalPaymentId
-      });
+      const bookingsCol = await getCollection<any>(COLLECTIONS.BOOKINGS);
+      const atomicRes = await bookingsCol.updateOne(
+        {
+          id: booking.id,
+          paymentStatus: { $not: /^paid$/i }
+        },
+        {
+          $set: {
+            paymentStatus: 'Paid',
+            status: newBookingStatus,
+            paidAt,
+            paymentId: finalPaymentId
+          }
+        }
+      );
 
-      try {
-        await paymentsRepo.updateByOrderId(booking.bookingCode || booking.id, {
-          paymentStatus: 'Paid',
-          rawCallbackPayload: webhookPayload
-        });
-      } catch (_) {}
+      if (atomicRes.modifiedCount > 0) {
+        try {
+          await paymentsRepo.updateByOrderId(booking.bookingCode || booking.id, {
+            paymentStatus: 'Paid',
+            paymentId: finalPaymentId,
+            paidAt,
+            rawCallbackPayload: webhookPayload
+          });
+        } catch (_) {}
 
-      await shareToursRepo.recalculateBatchSeats();
+        await shareToursRepo.recalculateBatchSeats();
+      } else {
+        const refreshed = await bookingsRepo.getById(booking.id);
+        newBookingStatus = refreshed?.status || newBookingStatus;
+      }
 
       webhookResult = {
         success: true,
@@ -7910,18 +8149,16 @@ app.get(['/api/orders/:orderId/payment-status', '/api/artopay/status/:orderId'],
     // Out-of-band active status check against ArtoPay API if still pending
     if (booking.paymentStatus === 'Pending' && booking.paymentIntentId) {
       const config = getArtoPayConfig();
-      const { secretKey, apiBaseUrl, businessUnitCode } = config;
+      const { secretKey, apiBaseUrl, secretKeyValidation } = config;
 
-      if (secretKey) {
-        const checkUrl = `${apiBaseUrl.replace(/\/+$/, '')}/v1.1/payment-intents/${booking.paymentIntentId}`;
+      if (secretKey && secretKeyValidation.formatValid) {
+        const normalizedBaseUrl = apiBaseUrl.replace(/\/+$/, '').replace(/\/v1\.1$/i, '');
+        const checkUrl = `${normalizedBaseUrl}/v1.1/payment-intents/${encodeURIComponent(booking.paymentIntentId)}/status`;
 
         try {
           const verifyHeaders: Record<string, string> = {
             'X-Secret-Key': secretKey
           };
-          if (businessUnitCode) {
-            verifyHeaders['X-Business-Unit-Code'] = businessUnitCode;
-          }
 
           const verifyRes = await fetch(checkUrl, {
             headers: verifyHeaders
@@ -7932,22 +8169,53 @@ app.get(['/api/orders/:orderId/payment-status', '/api/artopay/status/:orderId'],
             const verification = verifyPayment(booking, statusData);
 
             if (verification.valid && verification.status === 'PAID') {
-              booking.paymentStatus = 'Paid';
-              if (booking.status !== 'Confirmed' && booking.status !== 'Completed') {
-                booking.status = 'Pending Confirmation';
+              const resData = statusData.responseData || statusData.data || statusData.payload || statusData;
+              const paidAt = booking.paidAt || new Date().toISOString();
+              const resolvedPaymentId = resData.id || resData.paymentId || resData.payment_id || booking.paymentIntentId;
+              const nextStatus = (booking.status !== 'Confirmed' && booking.status !== 'Completed')
+                ? 'Pending Confirmation'
+                : booking.status;
+
+              const bookingsCol = await getCollection<any>(COLLECTIONS.BOOKINGS);
+              const atomicRes = await bookingsCol.updateOne(
+                {
+                  id: booking.id,
+                  paymentStatus: { $not: /^paid$/i }
+                },
+                {
+                  $set: {
+                    paymentStatus: 'Paid',
+                    status: nextStatus,
+                    paidAt,
+                    paymentId: resolvedPaymentId || undefined
+                  }
+                }
+              );
+
+              if (atomicRes.modifiedCount > 0) {
+                booking.paymentStatus = 'Paid';
+                booking.status = nextStatus;
+                booking.paidAt = paidAt;
+                booking.paymentId = resolvedPaymentId || booking.paymentId;
+                try {
+                  await paymentsRepo.updateByOrderId(booking.bookingCode || booking.id, {
+                    paymentStatus: 'Paid',
+                    paymentId: resolvedPaymentId || undefined,
+                    paidAt,
+                    rawCallbackPayload: statusData
+                  });
+                } catch (_) {}
+                await shareToursRepo.recalculateBatchSeats();
+              } else {
+                const refreshed = await bookingsRepo.getById(booking.id);
+                if (refreshed) booking = refreshed;
               }
-              booking.paidAt = booking.paidAt || new Date().toISOString();
-              await bookingsRepo.update(booking.id, {
-                paymentStatus: 'Paid',
-                status: booking.status,
-                paidAt: booking.paidAt
-              });
-              await shareToursRepo.recalculateBatchSeats();
             } else if (verification.status === 'FAILED' || verification.status === 'EXPIRED') {
-              const resData = statusData.responseData || statusData;
+              const resData = statusData.responseData || statusData.data || statusData.payload || statusData;
               const remoteStatus = String(resData.status || resData.transaction_status || '').toUpperCase();
               if (['FAILED', 'CANCELLED', 'EXPIRED'].includes(remoteStatus) || verification.status === 'EXPIRED') {
-                booking.paymentStatus = remoteStatus === 'EXPIRED' || verification.status === 'EXPIRED' ? 'Expired' : 'Failed';
+                const nextPayStatus = remoteStatus === 'EXPIRED' || verification.status === 'EXPIRED' ? 'Expired' : 'Failed';
+                booking.paymentStatus = nextPayStatus;
                 if (booking.status !== 'Confirmed' && booking.status !== 'Completed') {
                   booking.status = 'Cancelled';
                 }
@@ -7955,6 +8223,12 @@ app.get(['/api/orders/:orderId/payment-status', '/api/artopay/status/:orderId'],
                   paymentStatus: booking.paymentStatus,
                   status: booking.status
                 });
+                try {
+                  await paymentsRepo.updateByOrderId(booking.bookingCode || booking.id, {
+                    paymentStatus: nextPayStatus,
+                    rawCallbackPayload: statusData
+                  });
+                } catch (_) {}
                 await shareToursRepo.recalculateBatchSeats();
               }
             }

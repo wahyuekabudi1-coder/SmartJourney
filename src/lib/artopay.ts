@@ -28,6 +28,8 @@ export interface PaymentIntentResponse {
   url?: string;
   publicKey?: string;
   orderId?: string;
+  env?: 'production' | 'sandbox';
+  sandbox?: boolean;
   error?: string;
   details?: string;
 }
@@ -54,6 +56,7 @@ export async function processArtoPayPayment({
   onError,
   onClose,
 }: ArtoPayPaymentParams) {
+  let errorNotified = false;
   try {
     if (!orderId) {
       throw new Error('Order ID is required for payment processing.');
@@ -89,7 +92,10 @@ export async function processArtoPayPayment({
       const errorJson = await response.json().catch(() => ({}));
       const errorMsg = errorJson.error || `Gagal membuat Payment Intent (${response.status})`;
       console.error('[ArtoPay Gateway Error]', errorMsg);
-      if (onError) onError({ message: errorMsg, details: errorJson.details });
+      if (onError) {
+        errorNotified = true;
+        onError({ message: errorMsg, details: errorJson.details });
+      }
       throw new Error(errorMsg);
     }
 
@@ -112,13 +118,20 @@ export async function processArtoPayPayment({
     const publicKey = data.publicKey || (import.meta as any).env?.VITE_ARTOPAY_PUBLIC_KEY || '';
 
     const isSandbox =
-      (import.meta as any).env?.VITE_ARTOPAY_ENV !== 'live' &&
-      (import.meta as any).env?.VITE_ARTOPAY_ENV !== 'production' &&
-      (import.meta as any).env?.VITE_ARTOPAY_SANDBOX !== 'false';
+      typeof data.sandbox === 'boolean'
+        ? data.sandbox
+        : data.env
+          ? data.env !== 'production'
+          : (import.meta as any).env?.VITE_ARTOPAY_ENV !== 'live' &&
+            (import.meta as any).env?.VITE_ARTOPAY_ENV !== 'production' &&
+            (import.meta as any).env?.VITE_ARTOPAY_SANDBOX !== 'false';
 
     if (!paymentId || !clientSecret) {
       const msg = 'ArtoPay Gateway tidak mengembalikan paymentId atau clientSecret yang valid.';
-      if (onError) onError({ message: msg });
+      if (onError) {
+        errorNotified = true;
+        onError({ message: msg });
+      }
       throw new Error(msg);
     }
 
@@ -132,8 +145,9 @@ export async function processArtoPayPayment({
       }
     }
 
-    // Configure ArtoPay SDK
+    // Configure ArtoPay SDK (v1.0.5 supports publicKey directly in configure)
     ArtoPay.configure({
+      publicKey: publicKey || undefined,
       sandbox: isSandbox,
     });
 
@@ -166,7 +180,7 @@ export async function processArtoPayPayment({
     return data;
   } catch (error: any) {
     console.error('[ArtoPay Process Exception]:', error);
-    if (onError) {
+    if (onError && !errorNotified) {
       onError({ message: error.message || 'Gagal memproses pembayaran ArtoPay.' });
     }
     throw error;

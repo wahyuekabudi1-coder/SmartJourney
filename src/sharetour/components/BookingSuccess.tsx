@@ -66,28 +66,38 @@ export default function BookingSuccess({ booking: initialBooking, onNavigateToTr
         orderId,
         amount: amountInIDR,
         currency: "IDR",
-        onSuccess: async (res) => {
+        onSuccess: async () => {
           setPayError("");
           try {
-            const check = await fetch(`/api/orders/${booking.id}/payment-status`);
+            const check = await fetch(`/api/orders/${encodeURIComponent(orderId)}/payment-status`);
             if (check.ok) {
               const data = await check.json();
-              if (data.booking) {
-                setBooking(data.booking);
+              if (data.found) {
+                setBooking(prev => ({
+                  ...prev,
+                  paymentStatus: (data.paymentStatus as any) || prev.paymentStatus,
+                  status: (data.bookingStatus || data.orderStatus || prev.status) as any,
+                  paidAt: data.paidAt || prev.paidAt
+                }));
               }
             }
           } catch (e) {
             console.warn("Status verify catch:", e);
           }
         },
-        onPending: async (res) => {
+        onPending: async () => {
           setPayError("");
           try {
-            const check = await fetch(`/api/orders/${booking.id}/payment-status`);
+            const check = await fetch(`/api/orders/${encodeURIComponent(orderId)}/payment-status`);
             if (check.ok) {
               const data = await check.json();
-              if (data.booking) {
-                setBooking(data.booking);
+              if (data.found) {
+                setBooking(prev => ({
+                  ...prev,
+                  paymentStatus: (data.paymentStatus as any) || prev.paymentStatus,
+                  status: (data.bookingStatus || data.orderStatus || prev.status) as any,
+                  paidAt: data.paidAt || prev.paidAt
+                }));
               }
             }
           } catch (e) {
@@ -136,8 +146,13 @@ export default function BookingSuccess({ booking: initialBooking, onNavigateToTr
             const check = await fetch(`/api/orders/${encodeURIComponent(booking.id)}/payment-status`);
             if (check.ok) {
               const checkData = await check.json();
-              if (checkData.booking) {
-                setBooking(checkData.booking);
+              if (checkData.found) {
+                setBooking(prev => ({
+                  ...prev,
+                  paymentStatus: (checkData.paymentStatus as any) || 'Paid',
+                  status: (checkData.bookingStatus || checkData.orderStatus || 'Pending Confirmation') as any,
+                  paidAt: checkData.paidAt || prev.paidAt
+                }));
                 refreshed = true;
               }
             }

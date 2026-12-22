@@ -81,7 +81,9 @@ export class PaymentsRepository {
   async create(payment: Partial<PaymentEntity>): Promise<PaymentEntity> {
     const col = await this.col();
     const now = new Date().toISOString();
-    const id = assertSafeString(payment.id, 'id') || `pay-${Date.now()}`;
+    const id =
+      assertSafeString(payment.id, 'id') ||
+      `pay-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
     const doc: PaymentEntity = {
       id,
@@ -110,9 +112,9 @@ export class PaymentsRepository {
       orderId: payment.orderId,
       paymentId: payment.paymentId || payment.paymentIntentId,
       gateway: payment.gateway || payment.paymentMethod || 'artopay',
-      baseAmount: Number(payment.baseAmount || payment.amount) || 0,
+      baseAmount: Number(payment.baseAmount ?? payment.amount) || 0,
       uniqueCode: Number(payment.uniqueCode) || 0,
-      paymentAmount: Number(payment.paymentAmount || payment.amount) || 0,
+      paymentAmount: Number(payment.paymentAmount ?? payment.amount) || 0,
       paymentMethod: payment.paymentMethod,
       paymentStatus: payment.paymentStatus || 'Pending',
       rawPayload: payment.rawPayload || payment.rawCallbackPayload,
@@ -125,23 +127,30 @@ export class PaymentsRepository {
     orderId: string,
     updates: Partial<PaymentEntity> & { rawCallbackPayload?: any }
   ): Promise<boolean> {
-    const existing = await this.getByOrderId(orderId);
+    const existing =
+      (updates.paymentId ? await this.getByOrderId(updates.paymentId) : null) ||
+      (await this.getByOrderId(orderId));
     if (!existing) return false;
     const now = new Date().toISOString();
     const newStatus = updates.paymentStatus || existing.paymentStatus;
     const paidAt = updates.paidAt || (newStatus === 'Paid' ? existing.paidAt || now : existing.paidAt);
     const rawPayload = updates.rawPayload || updates.rawCallbackPayload || existing.rawPayload;
 
+    const setDoc: Record<string, any> = {
+      paymentStatus: newStatus,
+      rawPayload: parsePayload(rawPayload),
+    };
+    if (paidAt) {
+      setDoc.paidAt = paidAt;
+    }
+    if (updates.paymentId) {
+      setDoc.paymentId = updates.paymentId;
+    }
+
     const col = await this.col();
     const res = await col.updateOne(
       { id: existing.id },
-      {
-        $set: {
-          paymentStatus: newStatus,
-          paidAt: paidAt || undefined,
-          rawPayload: parsePayload(rawPayload),
-        },
-      }
+      { $set: setDoc }
     );
     return res.matchedCount > 0;
   }
