@@ -1,6 +1,12 @@
 import PDFDocument from 'pdfkit';
 import path from 'path';
 import fs from 'fs';
+import {
+  PDF_THEME,
+  hasNonWinAnsiGlyphs,
+  resolveThemeFonts,
+  ResolvedPdfFonts,
+} from './pdfTheme';
 
 export interface InvoiceLineItem {
   no?: number;
@@ -79,6 +85,24 @@ export interface GeneratePdfOptions {
   disableLogo?: boolean;
 }
 
+const DEFAULT_COMPANY = {
+  legalName: 'PT Sawah Jaya Trans',
+  npwp: '20.876.765.7-657.000',
+  address: 'Jl. Puntadewa No. 192, Tumpang, Malang, Jawa Timur',
+  whatsapp: '+62 852-1234-7289',
+  email: 'Info@sawahjayatrans.com',
+  website: 'www.smartjourney.id',
+  brand: 'Smart Journey',
+  tagline: 'Go Beyond',
+} as const;
+
+const DEFAULT_TERMS: readonly string[] = [
+  'Dokumen invoice ini merupakan bukti konfirmasi pemesanan dan tanda terima pembayaran resmi yang sah dari Smart Journey (PT Sawah Jaya Trans).',
+  'Rincian penjemputan dan armada telah terjadwal secara resmi. Harap siap di lokasi penjemputan 15 menit sebelum waktu keberangkatan.',
+  'Dokumen ini dapat ditunjukkan langsung kepada pengemudi / tim penjemputan resmi Smart Journey saat hari keberangkatan.',
+  'Bantuan operasional & perubahan jadwal dapat dikonfirmasikan melalui WhatsApp resmi Smart Journey di +62 852-1234-7289.',
+];
+
 function toSafeString(value: unknown, fallback = ''): string {
   if (value === null || value === undefined) return fallback;
   if (typeof value === 'string') {
@@ -132,8 +156,13 @@ function formatRupiah(amount: unknown): string {
   return 'Rp ' + Math.max(0, Math.round(safe)).toLocaleString('id-ID');
 }
 
-function hasNonWinAnsiChars(text: string): boolean {
-  return /[^\x00-\x7F\u00A0-\u00FF\u2013\u2014\u2018-\u201E\u2022\u2026\u20AC]/.test(text);
+function normalizeWinAnsiPunctuation(text: string): string {
+  return text
+    .replace(/\u2192|\u2794|\u27A1/g, 'to')
+    .replace(/\u2190/g, '<-')
+    .replace(/\u2194/g, '<->')
+    .replace(/\u2011/g, '-')
+    .replace(/\u202F/g, ' ');
 }
 
 function resolveExistingFile(candidates: string[]): string | null {
@@ -175,28 +204,6 @@ function resolveLogoPath(options?: GeneratePdfOptions): string | null {
   return resolveExistingFile(candidates);
 }
 
-function resolveOptionalProjectUnicodeFont(): string | null {
-  const cwd = (() => {
-    try {
-      return process.cwd();
-    } catch {
-      return '.';
-    }
-  })();
-  const candidates = [
-    path.join(cwd, 'public', 'fonts', 'NotoSansSC-Regular.ttf'),
-    path.join(cwd, 'public', 'fonts', 'NotoSansSC-Regular.otf'),
-    path.join(cwd, 'public', 'fonts', 'NotoSans-Regular.ttf'),
-  ];
-  if (typeof __dirname === 'string') {
-    candidates.push(
-      path.resolve(__dirname, '../public/fonts/NotoSansSC-Regular.ttf'),
-      path.resolve(__dirname, '../../public/fonts/NotoSansSC-Regular.ttf')
-    );
-  }
-  return resolveExistingFile(candidates);
-}
-
 function safeDrawImage(
   doc: PDFKit.PDFDocument,
   logoPath: string,
@@ -215,6 +222,197 @@ function safeDrawImage(
   }
 }
 
+function resolveServiceCategoryTitle(trip: Record<string, any>): string {
+  const typeStr = toSafeString(trip?.type, '').toLowerCase();
+  const categoryStr = toSafeString(trip?.category, '').toLowerCase();
+  const pkgStr = toSafeString(trip?.package, '').toLowerCase();
+  const titleStr = toSafeString(trip?.title, '').toLowerCase();
+  const combined = `${typeStr} ${categoryStr} ${pkgStr} ${titleStr}`;
+
+  if (typeStr === 'shared' || combined.includes('open trip') || combined.includes('share tour')) {
+    return 'Open Trip';
+  }
+  if (combined.includes('airport transfer') || combined.includes('airport')) {
+    return 'Airport Transfer';
+  }
+  if (combined.includes('car rental') || combined.includes('sewa mobil') || combined.includes('rental')) {
+    return 'Car Rental';
+  }
+  if (combined.includes('taxi')) {
+    return 'Taxi Service';
+  }
+  if (combined.includes('event') || combined.includes('gathering') || combined.includes('corporate')) {
+    return 'Event & Gathering';
+  }
+  return 'Private Tour';
+}
+
+function isUniqueCodeDescription(desc: string): boolean {
+  const lower = desc.toLowerCase();
+  return lower.includes('unique') || lower.includes('kode unik');
+}
+
+function normalizeLineItemsAndTotals(
+  safeData: FinalSummaryPdfInput,
+  safeTrip: FinalSummaryPdfInput['trip'],
+  safePayment: FinalSummaryPdfInput['payment'],
+  guestCount: number
+): {
+  displayItems: InvoiceLineItem[];
+  subtotal: number;
+  discount: number;
+  uniqueCode: number;
+  finalTotal: number;
+} {
+  const payBaseAmount = toSafeNumber(safePayment.baseAmount, 0);
+  const payUniqueCode = Math.max(0, Math.round(toSafeNumber(safePayment.uniqueCode, 0)));
+  const payDiscount = Math.max(0, Math.round(toSafeNumber(safePayment.discount, 0)));
+  const payTotalPaid = Math.max(0, Math.round(toSafeNumber(safePayment.totalPaid, 0)));
+
+  const tripTitle = toSafeString(safeTrip.title, 'Private Tour');
+  const tripPackage = toSafeString(safeTrip.package, '');
+  const tripVehicleName = toSafeString(safeTrip.vehicleName, '');
+
+  let rawItems: InvoiceLineItem[] = [];
+  if (Array.isArray(safeData.items) && safeData.items.length > 0) {
+    rawItems = safeData.items
+      .filter((it) => it && typeof it === 'object')
+      .map((it, idx) => {
+        const itemDesc = toSafeString(it.description, 'Service Item');
+        const rawQty = it.qty;
+        const qtyDisplay =
+          rawQty === null || rawQty === undefined || String(rawQty).trim() === ''
+            ? 1
+            : typeof rawQty === 'number' && Number.isFinite(rawQty)
+              ? rawQty
+              : toSafeString(rawQty, '1');
+        const qtyNumeric = parseQtyNumber(rawQty, 1);
+        const unitPriceNum = toSafeNumber(it.unitPrice, 0);
+        const amountRaw = toSafeNumber(it.amount, Number.NaN);
+        const amountNum =
+          Number.isFinite(amountRaw) && amountRaw > 0
+            ? amountRaw
+            : Math.round(qtyNumeric * unitPriceNum);
+
+        return {
+          no: Math.max(1, Math.round(toSafeNumber(it.no, idx + 1))),
+          description: itemDesc,
+          qty: qtyDisplay,
+          unitPrice: unitPriceNum,
+          amount: amountNum,
+        };
+      });
+  }
+
+  // Isolate unique payment verification code into Payment Summary to prevent double counting.
+  let extractedUniqueFromItems = 0;
+  const serviceItems: InvoiceLineItem[] = [];
+  for (const item of rawItems) {
+    if (isUniqueCodeDescription(item.description)) {
+      extractedUniqueFromItems += Math.max(0, Math.round(toSafeNumber(item.amount, 0)));
+    } else {
+      serviceItems.push(item);
+    }
+  }
+
+  if (serviceItems.length === 0) {
+    const paxCount = Math.max(1, guestCount);
+    const baseAmount =
+      payBaseAmount > 0
+        ? payBaseAmount
+        : Math.max(0, payTotalPaid - payUniqueCode + payDiscount);
+    const packageDesc = `${tripTitle}${tripPackage ? ` — ${tripPackage}` : ''}`;
+    const fleetDetail = tripVehicleName ? `\nFleet: ${tripVehicleName}` : '';
+
+    serviceItems.push({
+      no: 1,
+      description: `${packageDesc}${fleetDetail}`,
+      qty: paxCount > 1 ? `${paxCount} Pax` : '1 Package',
+      unitPrice: paxCount > 1 ? Math.round(baseAmount / paxCount) : baseAmount,
+      amount: baseAmount,
+    });
+  }
+
+  const displayItems = serviceItems.map((item, idx) => ({
+    ...item,
+    no: idx + 1,
+  }));
+
+  const uniqueCode = payUniqueCode > 0 ? payUniqueCode : extractedUniqueFromItems;
+  const subtotal = Math.round(displayItems.reduce((sum, it) => sum + toSafeNumber(it.amount, 0), 0));
+  const computedTotal = Math.max(0, subtotal - payDiscount + uniqueCode);
+  const finalTotal = payTotalPaid > 0 ? payTotalPaid : computedTotal;
+
+  return {
+    displayItems,
+    subtotal,
+    discount: payDiscount,
+    uniqueCode,
+    finalTotal,
+  };
+}
+
+function drawEditorialSectionHeading(
+  doc: PDFKit.PDFDocument,
+  fonts: ResolvedPdfFonts,
+  title: string,
+  x: number,
+  y: number,
+  width: number
+): number {
+  const { colors, fontSize, letterSpacing, borderWidth } = PDF_THEME;
+  doc
+    .font(fonts.bold)
+    .fontSize(fontSize.section)
+    .fillColor(colors.primary)
+    .text(title.toUpperCase(), x, y, {
+      width,
+      characterSpacing: letterSpacing.section,
+      lineBreak: false,
+    });
+
+  const lineY = y + fontSize.section + 5.5;
+  doc
+    .save()
+    .strokeColor(colors.border)
+    .lineWidth(borderWidth.hairline)
+    .moveTo(x, lineY)
+    .lineTo(x + width, lineY)
+    .stroke()
+    .restore();
+
+  return lineY;
+}
+
+function drawMinimalVerificationSeal(
+  doc: PDFKit.PDFDocument,
+  cx: number,
+  cy: number,
+  radius: number
+): void {
+  const { colors, borderWidth } = PDF_THEME;
+  doc.save();
+  doc
+    .circle(cx, cy, radius)
+    .lineWidth(borderWidth.accent)
+    .strokeColor(colors.primary)
+    .stroke();
+  doc
+    .strokeColor(colors.primary)
+    .lineWidth(borderWidth.accent)
+    .lineCap('round')
+    .lineJoin('round')
+    .moveTo(cx - radius * 0.4, cy + radius * 0.05)
+    .lineTo(cx - radius * 0.08, cy + radius * 0.36)
+    .lineTo(cx + radius * 0.44, cy - radius * 0.3)
+    .stroke();
+  doc.restore();
+}
+
+/**
+ * Production Invoice PDF Generator — Luxury Minimalist Corporate Editorial Layout.
+ * Visual tokens are centralized inside `PDF_THEME` (`src/server/pdfTheme.ts`).
+ */
 export function generatePrivateTourPdf(
   data: FinalSummaryPdfInput,
   options?: GeneratePdfOptions
@@ -234,31 +432,32 @@ export function generatePrivateTourPdf(
 
     try {
       const safeData = data && typeof data === 'object' ? data : ({} as FinalSummaryPdfInput);
-      const safeCustomer = safeData.customer && typeof safeData.customer === 'object'
-        ? safeData.customer
-        : ({} as FinalSummaryPdfInput['customer']);
-      const safeTrip = safeData.trip && typeof safeData.trip === 'object'
-        ? safeData.trip
-        : ({} as FinalSummaryPdfInput['trip']);
-      const safePayment = safeData.payment && typeof safeData.payment === 'object'
-        ? safeData.payment
-        : ({} as FinalSummaryPdfInput['payment']);
+      const safeCustomer =
+        safeData.customer && typeof safeData.customer === 'object'
+          ? safeData.customer
+          : ({} as FinalSummaryPdfInput['customer']);
+      const safeTrip =
+        safeData.trip && typeof safeData.trip === 'object'
+          ? safeData.trip
+          : ({} as FinalSummaryPdfInput['trip']);
+      const safePayment =
+        safeData.payment && typeof safeData.payment === 'object'
+          ? safeData.payment
+          : ({} as FinalSummaryPdfInput['payment']);
+      const rawCompany = (safeData.company || {}) as Record<string, any>;
 
       const bookingCode = toSafeString(safeData.bookingCode, 'BOOKING');
       const bookingDate = toSafeString(safeData.bookingDate, '-');
       const paymentStatusStr = toSafeString(safeData.paymentStatus, 'Pending');
+      const isPaid = paymentStatusStr.toLowerCase() === 'paid';
       const invoiceNum = toSafeString(safeData.invoiceNumber, `INV-${bookingCode}`);
-      const tripTitle = toSafeString(safeTrip.title, 'Private Tour');
-      const tripPackage = toSafeString(safeTrip.package, '');
       const travelDateVal = toSafeString(safeTrip.departureDate, '-');
-      const tripVehicleName = toSafeString(safeTrip.vehicleName, '');
       const rawTrip = safeTrip as Record<string, any>;
+      const serviceCategoryTitle = resolveServiceCategoryTitle(rawTrip);
 
-      const rawPhone = toSafeString(safeCustomer.phone, '-');
-      const custPhone = rawPhone !== '-' ? rawPhone : '-';
-      const rawEmail = toSafeString(safeCustomer.email, '-');
-      const custEmail = rawEmail !== '-' ? rawEmail : '-';
       const custName = toSafeString(safeCustomer.name, '-');
+      const custPhone = toSafeString(safeCustomer.phone, '-');
+      const custEmail = toSafeString(safeCustomer.email, '-');
       const custNationality = toSafeString(safeCustomer.nationality, 'Indonesia (Domestic)');
       const safeParticipantsNames = Array.isArray(safeTrip.participantsNames)
         ? safeTrip.participantsNames
@@ -268,18 +467,44 @@ export function generatePrivateTourPdf(
         Math.round(toSafeNumber(safeTrip.participantsCount, safeParticipantsNames.length || 1))
       );
 
-      // Setup PDFKit document strictly formatted for exactly 1 page A4 portrait
+      const companyLegalName = toSafeString(
+        rawCompany.legalName || rawCompany.name,
+        DEFAULT_COMPANY.legalName
+      );
+      const companyNpwp = toSafeString(rawCompany.npwp, DEFAULT_COMPANY.npwp);
+      const companyAddress = toSafeString(rawCompany.address, DEFAULT_COMPANY.address);
+      const companyWhatsapp = toSafeString(rawCompany.phone, DEFAULT_COMPANY.whatsapp);
+      const companyEmail = toSafeString(rawCompany.email, DEFAULT_COMPANY.email);
+      const companyWebsite = toSafeString(rawCompany.website, DEFAULT_COMPANY.website);
+
+      const {
+        colors,
+        fontSize,
+        letterSpacing,
+        page,
+        pageMargin,
+        spacing,
+        sectionSpacing,
+        tableStyle,
+        borderWidth,
+      } = PDF_THEME;
+
       const doc = new PDFDocument({
-        size: 'A4',
-        margins: { top: 20, bottom: 15, left: 28, right: 28 },
+        size: page.size,
+        margins: {
+          top: pageMargin.top,
+          bottom: pageMargin.bottom,
+          left: pageMargin.left,
+          right: pageMargin.right,
+        },
         bufferPages: true,
         autoFirstPage: true,
         info: {
           Title: `SmartJourney-Invoice-${bookingCode}`,
-          Author: 'Smart Journey (PT Sawah Jaya Trans)',
-          Subject: 'INVOICE - PRIVATE TOUR - Official Booking Confirmation & Receipt - Booking Summary & Payment Receipt',
-          Keywords: 'Smart Journey, Invoice, Private Tour, Booking Summary, Payment Receipt, Official, Hotline 24/7'
-        }
+          Author: `${DEFAULT_COMPANY.brand} (${companyLegalName})`,
+          Subject: `INVOICE - ${serviceCategoryTitle} - Official Booking Confirmation & Receipt`,
+          Keywords: 'Smart Journey, Invoice, Booking Confirmation, Payment Receipt, Official',
+        },
       });
 
       const chunks: Buffer[] = [];
@@ -291,602 +516,877 @@ export function generatePrivateTourPdf(
       doc.on('end', () => {
         if (settled) return;
         const pdfBuffer = Buffer.concat(chunks);
-        if (!pdfBuffer || pdfBuffer.length < 8 || pdfBuffer.subarray(0, 5).toString('ascii') !== '%PDF-') {
-          safeReject(new Error(`Generated PDF stream produced invalid or empty buffer (length=${pdfBuffer?.length || 0})`));
+        if (
+          !pdfBuffer ||
+          pdfBuffer.length < 8 ||
+          pdfBuffer.subarray(0, 5).toString('ascii') !== '%PDF-'
+        ) {
+          safeReject(
+            new Error(
+              `Generated PDF stream produced invalid or empty buffer (length=${pdfBuffer?.length || 0})`
+            )
+          );
           return;
         }
         safeResolve(pdfBuffer);
       });
       doc.on('error', (err) => safeReject(err));
 
-      // Optional Unicode font registration (ONLY if bundled in project)
-      let unicodeFontName: string | null = null;
-      const unicodeFontPath = resolveOptionalProjectUnicodeFont();
-      if (unicodeFontPath) {
-        try {
-          doc.registerFont('SJUnicode', unicodeFontPath);
-          unicodeFontName = 'SJUnicode';
-        } catch (fontErr: any) {
-          console.warn('[PDF Font Fallback]', {
-            message: fontErr?.message || String(fontErr),
-          });
-          unicodeFontName = null;
+      const fonts = resolveThemeFonts(doc);
+      const pickFont = (text: string, weight: 'regular' | 'medium' | 'bold' = 'regular'): string => {
+        if (fonts.unicode && hasNonWinAnsiGlyphs(text)) {
+          return fonts.unicode;
         }
-      }
-
-      const pickFont = (text: string, defaultFont: 'Helvetica' | 'Helvetica-Bold'): string => {
-        if (unicodeFontName && hasNonWinAnsiChars(text)) {
-          return unicodeFontName;
-        }
-        return defaultFont;
+        return fonts[weight];
+      };
+      const renderText = (text: string): string => {
+        return fonts.unicode ? text : normalizeWinAnsiPunctuation(text);
       };
 
-      // =========================================================================
-      // PALET WARNA VISUAL PERSIS GAMBAR REFERENSI (1 (4).png)
-      // =========================================================================
-      const primaryGreen = '#0f766e';     // Deep Brand Teal / Green (#0f766e / #0d5c55)
-      const titleGreen = '#0d9488';       // Medium Emerald Green untuk "Private Tour"
-      const darkEmerald = '#044e47';      // Forest Dark Emerald
-      const paidGreen = '#15803d';        // Solid Green Status Check (#15803d)
-      const mintBg = '#dcfce7';           // Light Mint Green Background (#dcfce7)
-      const mintBorder = '#86efac';       // Mint Green Border (#86efac)
-      const darkSlate = '#0f172a';        // Slate 900 (Teks Utama & Heading)
-      const bodySlate = '#334155';        // Slate 700 (Teks Body & Nilai)
-      const mutedSlate = '#64748b';       // Slate 500 (Label Muted)
-      const borderSlate = '#cbd5e1';      // Slate 300 (Border Container Halus)
-      const lightBorder = '#e2e8f0';      // Slate 200 (Divider Halus)
-      const cardBg = '#f8fafc';           // Slate 50 (Off-White Card Background)
+      const leftX = pageMargin.left;
+      const rightX = page.width - pageMargin.right;
+      const contentWidth = rightX - leftX;
+      const footerAnchorY = page.height - pageMargin.bottom - spacing.footerHeight;
+      const contentMaxY = footerAnchorY - spacing.footerReserveGap;
 
-      const pageWidth = 595.28;
-      const leftMargin = 28;
-      const rightMargin = pageWidth - 28; // 567.28 pt
-      const contentWidth = rightMargin - leftMargin; // 539.28 pt
+      let curY = pageMargin.top;
 
+      const paintPageBackground = () => {
+        doc.save();
+        doc.rect(0, 0, page.width, page.height).fill(colors.white);
+        doc.restore();
+      };
+
+      const drawContinuationHeader = () => {
+        paintPageBackground();
+        const headerY = pageMargin.top - 4;
+        doc
+          .font(fonts.bold)
+          .fontSize(fontSize.runningHeader)
+          .fillColor(colors.primary)
+          .text(DEFAULT_COMPANY.brand.toUpperCase(), leftX, headerY, {
+            characterSpacing: letterSpacing.section,
+            lineBreak: false,
+          });
+        doc
+          .font(fonts.regular)
+          .fontSize(fontSize.runningHeader)
+          .fillColor(colors.secondary)
+          .text(`Invoice ${invoiceNum}  ·  Booking ${bookingCode}`, leftX, headerY, {
+            width: contentWidth,
+            align: 'right',
+            lineBreak: false,
+          });
+        const sepY = headerY + 13;
+        doc
+          .save()
+          .strokeColor(colors.border)
+          .lineWidth(borderWidth.hairline)
+          .moveTo(leftX, sepY)
+          .lineTo(rightX, sepY)
+          .stroke()
+          .restore();
+        curY = sepY + 18;
+      };
+
+      const ensureSpace = (neededHeight: number, onNewPage?: () => void) => {
+        if (curY + neededHeight > contentMaxY) {
+          doc.addPage();
+          drawContinuationHeader();
+          if (onNewPage) onNewPage();
+        }
+      };
+
+      paintPageBackground();
+
+      // =========================================================================
+      // AREA A — HEADER (Horizontal Asymmetric Corporate Masthead)
+      // Left: Logo + Smart Journey + subtle Gold rule + Go Beyond
+      // Right: Right-aligned PT Sawah Jaya Trans corporate details (zero bullets/icons)
+      // =========================================================================
       const logoPath = resolveLogoPath(options);
-
-      // =========================================================================
-      // 0. WATERMARK LOGO SMART JOURNEY BESAR DI TENGAH (DI BELAKANG KONTEN)
-      // =========================================================================
-      if (logoPath) {
-        doc.save();
-        doc.opacity(0.065);
-        const watermarkSize = 260;
-        const watermarkX = (pageWidth - watermarkSize) / 2;
-        const watermarkY = 260;
-        safeDrawImage(doc, logoPath, watermarkX, watermarkY, { fit: [watermarkSize, watermarkSize] });
-        doc.restore();
-      }
-
-      // =========================================================================
-      // 1. HEADER (PERSIS GAMBAR REFERENSI SEBAGAI MASTER TEMPLATE)
-      // =========================================================================
-      const headerTopY = 22;
-
-      // KIRI: Logo & Brand Typography (fallback ke teks jika logo tidak tersedia/rusak)
+      const headerTopY = curY;
       let headerLogoDrawn = false;
+
       if (logoPath) {
-        headerLogoDrawn = safeDrawImage(doc, logoPath, leftMargin, headerTopY, { fit: [48, 48] });
+        headerLogoDrawn = safeDrawImage(doc, logoPath, leftX, headerTopY + 6, {
+          fit: [spacing.logoSize, spacing.logoSize],
+        });
       }
 
-      if (headerLogoDrawn) {
-        const brandTextX = leftMargin + 54;
-        doc.font('Helvetica-Bold').fontSize(21).fillColor(darkSlate)
-          .text('Smart Journey', brandTextX, headerTopY + 2);
+      const brandTextX = headerLogoDrawn ? leftX + spacing.logoSize + spacing.logoGap : leftX;
+      doc
+        .font(fonts.bold)
+        .fontSize(fontSize.brandTitle)
+        .fillColor(colors.text)
+        .text(DEFAULT_COMPANY.brand, brandTextX, headerTopY + 11, { lineBreak: false });
 
-        // Garis Aksen Emas / Warm di Bawah Brand
-        doc.strokeColor('#ca8a04').lineWidth(1.5)
-          .moveTo(brandTextX, headerTopY + 26).lineTo(brandTextX + 76, headerTopY + 26).stroke();
+      const goldDashY = headerTopY + 31;
+      doc
+        .save()
+        .rect(brandTextX, goldDashY, spacing.goldDashWidth, spacing.goldDashHeight)
+        .fill(colors.accent)
+        .restore();
 
-        doc.font('Helvetica-Bold').fontSize(10.5).fillColor('#854d0e')
-          .text('Go Beyond', brandTextX, headerTopY + 28);
-      } else {
-        doc.font('Helvetica-Bold').fontSize(21).fillColor(darkSlate)
-          .text('Smart Journey', leftMargin, headerTopY + 2);
-        doc.font('Helvetica-Bold').fontSize(10.5).fillColor('#854d0e')
-          .text('Go Beyond', leftMargin, headerTopY + 28);
-      }
-
-      // 4. GARIS PEMISAH VERTIKAL ANTARA BRAND DAN INFORMASI PERUSAHAAN
-      const vertSepX = 276;
-      doc.strokeColor('#e2e8f0').lineWidth(0.8)
-        .moveTo(vertSepX, headerTopY + 2).lineTo(vertSepX, headerTopY + 54).stroke();
-
-      // KANAN: Blok Informasi Perusahaan PT. Sawah Jaya Trans
-      const companyX = 292;
-      const companyW = rightMargin - companyX;
-
-      const drawSmallGreenBullet = (x: number, y: number) => {
-        doc.save();
-        doc.circle(x, y, 2.5).fill(primaryGreen);
-        doc.restore();
-      };
-
-      let compY = headerTopY - 2;
-
-      // Baris 1: PT. Sawah Jaya Trans (Bold)
-      drawSmallGreenBullet(companyX + 6, compY + 5);
-      doc.font('Helvetica-Bold').fontSize(9.5).fillColor(darkSlate)
-        .text('PT. Sawah Jaya Trans', companyX + 14, compY, { width: companyW - 14, align: 'left' });
-
-      // Baris 2: NPWP / Nomor Resmi
-      compY += 11;
-      doc.font('Helvetica-Bold').fontSize(8).fillColor(darkSlate)
-        .text('20.876.765.7-657.000', companyX + 14, compY, { width: companyW - 14, align: 'left' });
-
-      // Baris 3: Alamat Kantor
-      compY += 10;
-      drawSmallGreenBullet(companyX + 6, compY + 4);
-      doc.font('Helvetica').fontSize(7.2).fillColor(bodySlate)
-        .text('Jl. Puntadewa No. 192, Tumpang, Malang, Jawa Timur', companyX + 14, compY, { width: companyW - 14, align: 'left' });
-
-      // Baris 4: Nomor WhatsApp & Badge Centang Biru Vector
-      compY += 10;
-      drawSmallGreenBullet(companyX + 6, compY + 4);
-      const waNumberText = '+62 852-1234-7289';
-      doc.font('Helvetica-Bold').fontSize(7.5).fillColor(darkSlate)
-        .text(waNumberText, companyX + 14, compY);
-
-      const waWidth = doc.widthOfString(waNumberText);
-      const checkBadgeX = companyX + 14 + waWidth + 5;
-      const checkBadgeY = compY + 4;
-      doc.circle(checkBadgeX, checkBadgeY, 3.5).fill('#0284c7');
-      doc.strokeColor('#ffffff').lineWidth(1)
-        .moveTo(checkBadgeX - 1.5, checkBadgeY)
-        .lineTo(checkBadgeX - 0.3, checkBadgeY + 1.3)
-        .lineTo(checkBadgeX + 1.8, checkBadgeY - 1.2)
-        .stroke();
-
-      // Baris 5: Email
-      compY += 10;
-      drawSmallGreenBullet(companyX + 6, compY + 4);
-      doc.font('Helvetica').fontSize(7.2).fillColor(bodySlate)
-        .text('Email: Info@sawahjayatrans.com', companyX + 14, compY, { width: companyW - 14, align: 'left' });
-
-      // Baris 6: Website
-      compY += 10;
-      drawSmallGreenBullet(companyX + 6, compY + 4);
-      doc.font('Helvetica-Bold').fontSize(7.2).fillColor(primaryGreen)
-        .text('www.smartjourney.id', companyX + 14, compY, { width: companyW - 14, align: 'left' });
-
-      // 5. GARIS HORIZONTAL / HEADER SEPARATOR
-      const headerSepY = 82;
-      doc.strokeColor('#cbd5e1').lineWidth(0.8)
-        .moveTo(leftMargin, headerSepY).lineTo(rightMargin, headerSepY).stroke();
-      doc.roundedRect(leftMargin, headerSepY - 0.5, 90, 2, 1).fill(primaryGreen);
-
-      // =========================================================================
-      // 2. JUDUL DOKUMEN (INVOICE + PRIVATE TOUR) & BADGE PAID
-      // =========================================================================
-      const titleY = 92;
-
-      // Bar Aksen Vertikal Hijau di Sisi Kiri
-      doc.roundedRect(leftMargin, titleY + 1, 4.5, 46, 2).fill(darkEmerald);
-
-      const titleTextX = leftMargin + 11;
-      doc.font('Helvetica-Bold').fontSize(26).fillColor(darkSlate)
-        .text('INVOICE', titleTextX, titleY - 2, { characterSpacing: 0.5 });
-
-      const tripPkgLower = tripPackage.toLowerCase();
-      const tripTitleLower = tripTitle.toLowerCase();
-      const isSharedTrip = toSafeString(rawTrip?.type, '').toLowerCase() === 'shared' ||
-        tripPkgLower.includes('open trip') ||
-        tripTitleLower.includes('open trip') ||
-        tripPkgLower.includes('share tour');
-      const tripCategoryTitle = isSharedTrip ? 'Open Trip' : 'Private Tour';
-
-      doc.font('Helvetica-Bold').fontSize(16).fillColor(titleGreen)
-        .text(tripCategoryTitle, titleTextX, titleY + 23);
-
-      doc.font('Helvetica-Bold').fontSize(7.5).fillColor(bodySlate)
-        .text('Official Booking Confirmation & Receipt', titleTextX, titleY + 41);
-
-      doc.font('Helvetica').fontSize(7.2).fillColor(mutedSlate)
-        .text('Booking Summary & Payment Receipt', titleTextX, titleY + 51);
-
-      // KANAN: BADGE PAID / LUNAS
-      const isPaid = paymentStatusStr.toLowerCase() === 'paid';
-      const badgeW = 125;
-      const badgeH = 38;
-      const badgeX = rightMargin - badgeW;
-      const badgeY = titleY + 2;
-
-      doc.roundedRect(badgeX, badgeY, badgeW, badgeH, 12).fill(mintBg);
-      doc.roundedRect(badgeX, badgeY, badgeW, badgeH, 12).strokeColor(mintBorder).lineWidth(1).stroke();
-
-      const checkCircleX = badgeX + 22;
-      const checkCircleY = badgeY + (badgeH / 2);
-      const checkCircleR = 11;
-
-      doc.circle(checkCircleX, checkCircleY, checkCircleR).fill(paidGreen);
-
-      doc.strokeColor('#ffffff').lineWidth(2.2)
-        .moveTo(checkCircleX - 4.5, checkCircleY)
-        .lineTo(checkCircleX - 1, checkCircleY + 4)
-        .lineTo(checkCircleX + 5, checkCircleY - 3.5)
-        .stroke();
-
-      doc.font('Helvetica-Bold').fontSize(16).fillColor(darkEmerald)
-        .text(isPaid ? 'PAID' : 'PENDING', badgeX + 38, badgeY + 6, { width: badgeW - 42, align: 'center' });
-
-      doc.font('Helvetica-Bold').fontSize(7.5).fillColor(darkEmerald)
-        .text(isPaid ? 'LUNAS' : 'MENUNGGU', badgeX + 38, badgeY + 23, { width: badgeW - 42, align: 'center', characterSpacing: 0.5 });
-
-      doc.font('Helvetica-Bold').fontSize(9).fillColor(darkSlate)
-        .text(`Invoice No: ${invoiceNum}`, rightMargin - 200, titleY + 46, { width: 200, align: 'right' });
-
-      // =========================================================================
-      // 3. BOOKING INFORMATION CARD
-      // =========================================================================
-      const cardY = 154;
-      const cardH = 82;
-
-      doc.roundedRect(leftMargin, cardY, contentWidth, cardH, 8).fill(cardBg);
-      doc.roundedRect(leftMargin, cardY, contentWidth, cardH, 8).strokeColor(borderSlate).lineWidth(0.8).stroke();
-
-      doc.circle(leftMargin + 16, cardY + 11.5, 2.5).fill(primaryGreen);
-      doc.font('Helvetica-Bold').fontSize(8.5).fillColor(primaryGreen)
-        .text('BOOKING INFORMATION', leftMargin + 23, cardY + 7, { characterSpacing: 0.4 });
-
-      const midColX = leftMargin + (contentWidth / 2) - 10;
-      doc.strokeColor(lightBorder).lineWidth(0.6)
-        .moveTo(midColX, cardY + 22).lineTo(midColX, cardY + cardH - 8).stroke();
-
-      const col1LabelX = leftMargin + 14;
-      const col1ColonX = leftMargin + 76;
-      const col1ValX = leftMargin + 84;
-
-      doc.font('Helvetica-Bold').fontSize(7.8).fillColor(darkSlate).text('Booking ID', col1LabelX, cardY + 25);
-      doc.font('Helvetica').fontSize(7.8).fillColor(darkSlate).text(':', col1ColonX, cardY + 25);
-      doc.font('Helvetica-Bold').fontSize(8.5).fillColor(primaryGreen).text(bookingCode, col1ValX, cardY + 24);
-
-      doc.font('Helvetica-Bold').fontSize(7.8).fillColor(darkSlate).text('Booking Date', col1LabelX, cardY + 42);
-      doc.font('Helvetica').fontSize(7.8).fillColor(darkSlate).text(':', col1ColonX, cardY + 42);
-      doc.font('Helvetica').fontSize(7.8).fillColor(darkSlate).text(bookingDate, col1ValX, cardY + 42);
-
-      doc.font('Helvetica-Bold').fontSize(7.8).fillColor(darkSlate).text('Travel Date', col1LabelX, cardY + 59);
-      doc.font('Helvetica').fontSize(7.8).fillColor(darkSlate).text(':', col1ColonX, cardY + 59);
-
-      const travelBoxW = 140;
-      const travelBoxH = 21;
-      const travelBoxY = cardY + 55;
-      doc.roundedRect(col1ValX, travelBoxY, travelBoxW, travelBoxH, 5).fill(mintBg);
-      doc.roundedRect(col1ValX, travelBoxY, travelBoxW, travelBoxH, 5).strokeColor(mintBorder).lineWidth(0.8).stroke();
-
-      doc.font(pickFont(travelDateVal, 'Helvetica-Bold')).fontSize(8.5).fillColor(darkEmerald)
-        .text(travelDateVal, col1ValX, travelBoxY + 6, { width: travelBoxW, align: 'center' });
-
-      // --- KOLOM KANAN (Customer, Phone, Email, Nationality, No. of Pax) ---
-      const col2LabelX = midColX + 16;
-      const col2ColonX = col2LabelX + 104;
-      const col2ValX = col2ColonX + 8;
-      const col2ValW = rightMargin - col2ValX - 10;
-
-      doc.font('Helvetica').fontSize(7.5).fillColor(mutedSlate).text('Customer', col2LabelX, cardY + 23);
-      doc.font('Helvetica').fontSize(7.5).fillColor(darkSlate).text(':', col2ColonX, cardY + 23);
-      doc.font(pickFont(custName, 'Helvetica-Bold')).fontSize(7.8).fillColor(darkSlate).text(custName, col2ValX, cardY + 23, { width: col2ValW });
-
-      doc.font('Helvetica').fontSize(7.5).fillColor(mutedSlate).text('Customer Phone / WhatsApp', col2LabelX, cardY + 35);
-      doc.font('Helvetica').fontSize(7.5).fillColor(darkSlate).text(':', col2ColonX, cardY + 35);
-      doc.font(pickFont(custPhone, 'Helvetica')).fontSize(7.5).fillColor(darkSlate).text(custPhone, col2ValX, cardY + 35, { width: col2ValW });
-
-      doc.font('Helvetica').fontSize(7.5).fillColor(mutedSlate).text('Customer Email', col2LabelX, cardY + 47);
-      doc.font('Helvetica').fontSize(7.5).fillColor(darkSlate).text(':', col2ColonX, cardY + 47);
-      doc.font(pickFont(custEmail, 'Helvetica')).fontSize(7.5).fillColor(darkSlate).text(custEmail, col2ValX, cardY + 47, { width: col2ValW, ellipsis: true });
-
-      doc.font('Helvetica').fontSize(7.5).fillColor(mutedSlate).text('Nationality', col2LabelX, cardY + 59);
-      doc.font('Helvetica').fontSize(7.5).fillColor(darkSlate).text(':', col2ColonX, cardY + 59);
-      doc.font(pickFont(custNationality, 'Helvetica')).fontSize(7.5).fillColor(darkSlate).text(custNationality, col2ValX, cardY + 59, { width: col2ValW });
-
-      doc.font('Helvetica').fontSize(7.5).fillColor(mutedSlate).text('No. of Pax', col2LabelX, cardY + 71);
-      doc.font('Helvetica').fontSize(7.5).fillColor(darkSlate).text(':', col2ColonX, cardY + 71);
-      doc.font('Helvetica-Bold').fontSize(8).fillColor(darkSlate).text(`${guestCount} Pax`, col2ValX, cardY + 71, { width: col2ValW });
-
-      // =========================================================================
-      // 4. TABEL TRANSAKSI
-      // =========================================================================
-      let curY = 244;
-
-      const payBaseAmount = toSafeNumber(safePayment.baseAmount, 0);
-      const payUniqueCode = toSafeNumber(safePayment.uniqueCode, 0);
-      const payDiscount = Math.max(0, toSafeNumber(safePayment.discount, 0));
-      const payTotalPaid = toSafeNumber(safePayment.totalPaid, 0);
-
-      let lineItems: InvoiceLineItem[] = [];
-
-      if (Array.isArray(safeData.items) && safeData.items.length > 0) {
-        const validItems = safeData.items.filter((it) => it && typeof it === 'object');
-        lineItems = validItems.map((it, idx) => {
-          const itemDesc = toSafeString(it.description, 'Private Tour Service Item');
-          const rawQty = it.qty;
-          const qtyDisplay = rawQty === null || rawQty === undefined || String(rawQty).trim() === ''
-            ? 1
-            : (typeof rawQty === 'number' && Number.isFinite(rawQty) ? rawQty : toSafeString(rawQty, '1'));
-          const qtyNumeric = parseQtyNumber(rawQty, 1);
-          const unitPriceNum = toSafeNumber(it.unitPrice, 0);
-          const amountRaw = toSafeNumber(it.amount, Number.NaN);
-          const amountNum = Number.isFinite(amountRaw) && amountRaw > 0
-            ? amountRaw
-            : Math.round(qtyNumeric * unitPriceNum);
-
-          return {
-            no: Math.max(1, Math.round(toSafeNumber(it.no, idx + 1))),
-            description: itemDesc,
-            qty: qtyDisplay,
-            unitPrice: unitPriceNum,
-            amount: amountNum,
-          };
+      doc
+        .font(fonts.regular)
+        .fontSize(fontSize.brandTagline)
+        .fillColor(colors.secondary)
+        .text(DEFAULT_COMPANY.tagline.toUpperCase(), brandTextX, goldDashY + 6, {
+          characterSpacing: letterSpacing.tagline,
+          lineBreak: false,
         });
 
-        if (lineItems.length > 0 && payUniqueCode > 0) {
-          const hasUnique = lineItems.some((it) => {
-            const descLower = toSafeString(it.description, '').toLowerCase();
-            return descLower.includes('unique') || descLower.includes('kode unik');
-          });
-          if (!hasUnique) {
-            lineItems.push({
-              no: lineItems.length + 1,
-              description: 'Payment Verification Code (Kode Unik Pembayaran Otomatis)',
-              qty: '1 Transaksi',
-              unitPrice: payUniqueCode,
-              amount: payUniqueCode
-            });
-          }
-        }
-      }
+      const companyBlockW = 248;
+      const companyX = rightX - companyBlockW;
+      let compY = headerTopY;
 
-      if (lineItems.length === 0) {
-        const paxCount = guestCount || 1;
-        const baseAmount = payBaseAmount > 0 ? payBaseAmount : payTotalPaid;
-        const packageDesc = `${tripTitle}${tripPackage ? ' - ' + tripPackage : ''}`;
-        const fleetDetail = tripVehicleName ? ` (Fleet: ${tripVehicleName})` : '';
-
-        lineItems.push({
-          no: 1,
-          description: `${packageDesc}${fleetDetail}`,
-          qty: paxCount > 1 ? `${paxCount} Pax` : '1 Package',
-          unitPrice: paxCount > 1 ? Math.round(baseAmount / paxCount) : baseAmount,
-          amount: baseAmount
+      doc
+        .font(fonts.bold)
+        .fontSize(fontSize.companyName)
+        .fillColor(colors.text)
+        .text(companyLegalName, companyX, compY, {
+          width: companyBlockW,
+          align: 'right',
+          lineBreak: false,
         });
 
-        if (payUniqueCode > 0) {
-          lineItems.push({
-            no: 2,
-            description: 'Payment Verification Code (Kode Unik Pembayaran Otomatis)',
-            qty: '1 Transaksi',
-            unitPrice: payUniqueCode,
-            amount: payUniqueCode
-          });
-        }
-      }
+      compY += 11.5;
+      doc
+        .font(fonts.regular)
+        .fontSize(fontSize.companyMeta)
+        .fillColor(colors.secondary)
+        .text(`NPWP ${companyNpwp}`, companyX, compY, {
+          width: companyBlockW,
+          align: 'right',
+          lineBreak: false,
+        });
 
-      const colNoW = 34;
-      const colDescW = 275;
-      const colQtyW = 52;
-      const colUnitW = 86;
-      const colAmtW = contentWidth - (colNoW + colDescW + colQtyW + colUnitW); // 92.28 pt
+      compY += 9.5;
+      doc
+        .font(fonts.regular)
+        .fontSize(fontSize.companyMeta)
+        .fillColor(colors.secondary)
+        .text(companyAddress, companyX, compY, {
+          width: companyBlockW,
+          align: 'right',
+          lineBreak: false,
+        });
 
-      const colNoX = leftMargin;
+      compY += 9.5;
+      doc
+        .font(fonts.regular)
+        .fontSize(fontSize.companyMeta)
+        .fillColor(colors.text)
+        .text(`WhatsApp: ${companyWhatsapp}`, companyX, compY, {
+          width: companyBlockW,
+          align: 'right',
+          lineBreak: false,
+        });
+
+      compY += 9.5;
+      doc
+        .font(fonts.regular)
+        .fontSize(fontSize.companyMeta)
+        .fillColor(colors.secondary)
+        .text(companyEmail, companyX, compY, {
+          width: companyBlockW,
+          align: 'right',
+          lineBreak: false,
+        });
+
+      compY += 9.5;
+      doc
+        .font(fonts.medium)
+        .fontSize(fontSize.companyMeta)
+        .fillColor(colors.primary)
+        .text(companyWebsite, companyX, compY, {
+          width: companyBlockW,
+          align: 'right',
+          lineBreak: false,
+        });
+
+      const headerRuleY = Math.max(headerTopY + spacing.logoSize + 18, compY + 15);
+      doc
+        .save()
+        .strokeColor(colors.border)
+        .lineWidth(borderWidth.hairline)
+        .moveTo(leftX, headerRuleY)
+        .lineTo(rightX, headerRuleY)
+        .stroke()
+        .restore();
+
+      curY = headerRuleY + sectionSpacing.afterHeader;
+
+      // =========================================================================
+      // AREA B — INVOICE TITLE (Pure Editorial Balance — No Boxes / No Banners)
+      // Left: Large INVOICE + Service Subtitle + Description
+      // Right: Minimalist Status Typographic Mark + Invoice Number below
+      // =========================================================================
+      const titleTopY = curY;
+      const titleLeftW = contentWidth * 0.62;
+      const titleRightW = contentWidth * 0.36;
+      const titleRightX = rightX - titleRightW;
+
+      doc
+        .font(fonts.bold)
+        .fontSize(fontSize.invoiceTitle)
+        .fillColor(colors.text)
+        .text('INVOICE', leftX, titleTopY - 3, {
+          width: titleLeftW,
+          characterSpacing: letterSpacing.title,
+          lineBreak: false,
+        });
+
+      doc
+        .font(fonts.medium)
+        .fontSize(fontSize.serviceSubtitle)
+        .fillColor(colors.primary)
+        .text(serviceCategoryTitle, leftX, titleTopY + 33, {
+          width: titleLeftW,
+          lineBreak: false,
+        });
+
+      doc
+        .font(fonts.regular)
+        .fontSize(fontSize.docSubtitle)
+        .fillColor(colors.secondary)
+        .text('Official Booking Confirmation & Receipt', leftX, titleTopY + 50, {
+          width: titleLeftW,
+          lineBreak: false,
+        });
+
+      // Right: Clean typographic status line (NO rounded card, NO button badge)
+      const statusText = isPaid ? 'PAID  /  LUNAS' : 'PENDING  /  MENUNGGU';
+      const statusColor = isPaid ? colors.primary : colors.secondary;
+      const statusY = titleTopY + 4;
+      doc
+        .font(fonts.bold)
+        .fontSize(fontSize.statusLabel)
+        .fillColor(statusColor)
+        .text(statusText, titleRightX, statusY, {
+          width: titleRightW,
+          align: 'right',
+          characterSpacing: letterSpacing.status,
+          lineBreak: false,
+        });
+
+      const statusTextW = doc.widthOfString(statusText, {
+        characterSpacing: letterSpacing.status,
+      });
+      const statusRuleW = Math.max(52, statusTextW);
+      doc
+        .save()
+        .strokeColor(isPaid ? colors.primary : colors.accent)
+        .lineWidth(borderWidth.accent)
+        .moveTo(rightX - statusRuleW, statusY + 13)
+        .lineTo(rightX, statusY + 13)
+        .stroke()
+        .restore();
+
+      doc
+        .font(fonts.regular)
+        .fontSize(fontSize.invoiceNumberLabel)
+        .fillColor(colors.secondary)
+        .text('INVOICE NUMBER', titleRightX, statusY + 23, {
+          width: titleRightW,
+          align: 'right',
+          characterSpacing: letterSpacing.label,
+          lineBreak: false,
+        });
+
+      doc
+        .font(fonts.bold)
+        .fontSize(fontSize.invoiceNumberValue)
+        .fillColor(colors.text)
+        .text(invoiceNum, titleRightX, statusY + 33, {
+          width: titleRightW,
+          align: 'right',
+          lineBreak: false,
+        });
+
+      curY = titleTopY + 66 + sectionSpacing.afterTitle;
+
+      // =========================================================================
+      // AREA C — BOOKING INFORMATION (Open Editorial 2-Column Layout, No Card)
+      // =========================================================================
+      const bookingHeadingRuleY = drawEditorialSectionHeading(
+        doc,
+        fonts,
+        'Booking Information',
+        leftX,
+        curY,
+        contentWidth
+      );
+      const infoTopY = bookingHeadingRuleY + 12;
+
+      const leftInfoW = contentWidth * 0.34;
+      const infoDividerX = leftX + leftInfoW + spacing.columnGap / 2;
+      const rightInfoX = infoDividerX + spacing.columnGap / 2;
+      const rightInfoW = rightX - rightInfoX;
+
+      // Left Column: Stacked Swiss metadata (Booking ID, Booking Date, Travel Date)
+      let lY = infoTopY;
+      doc
+        .font(fonts.regular)
+        .fontSize(fontSize.label)
+        .fillColor(colors.secondary)
+        .text('BOOKING ID', leftX, lY, {
+          width: leftInfoW,
+          characterSpacing: letterSpacing.label,
+          lineBreak: false,
+        });
+      doc
+        .font(fonts.bold)
+        .fontSize(fontSize.valueStrong)
+        .fillColor(colors.primary)
+        .text(bookingCode, leftX, lY + 9.5, { width: leftInfoW, lineBreak: false });
+
+      lY += 29;
+      doc
+        .font(fonts.regular)
+        .fontSize(fontSize.label)
+        .fillColor(colors.secondary)
+        .text('BOOKING DATE', leftX, lY, {
+          width: leftInfoW,
+          characterSpacing: letterSpacing.label,
+          lineBreak: false,
+        });
+      doc
+        .font(pickFont(bookingDate, 'regular'))
+        .fontSize(fontSize.value)
+        .fillColor(colors.text)
+        .text(renderText(bookingDate), leftX, lY + 9.5, { width: leftInfoW, lineBreak: false });
+
+      lY += 29;
+      doc
+        .font(fonts.regular)
+        .fontSize(fontSize.label)
+        .fillColor(colors.secondary)
+        .text('TRAVEL DATE', leftX, lY, {
+          width: leftInfoW,
+          characterSpacing: letterSpacing.label,
+          lineBreak: false,
+        });
+      const safeTravelDate = renderText(travelDateVal);
+      doc
+        .font(pickFont(safeTravelDate, 'bold'))
+        .fontSize(fontSize.valueStrong)
+        .fillColor(colors.text)
+        .text(safeTravelDate, leftX, lY + 9.5, { width: leftInfoW, lineBreak: false });
+      const travelUnderlineW = Math.min(leftInfoW, doc.widthOfString(safeTravelDate));
+      doc
+        .save()
+        .strokeColor(colors.accent)
+        .lineWidth(2)
+        .moveTo(leftX, lY + 22)
+        .lineTo(leftX + Math.max(40, travelUnderlineW), lY + 22)
+        .stroke()
+        .restore();
+
+      const leftInfoEndY = lY + 24;
+
+      // Right Column: Clean horizontal ledger (Customer, Phone, Email, Nationality, Pax)
+      const cLabelW = 98;
+      const cValX = rightInfoX + cLabelW + 10;
+      const cValW = rightInfoW - cLabelW - 10;
+
+      const customerRows: Array<{ label: string; value: string; strong?: boolean }> = [
+        { label: 'Customer', value: renderText(custName), strong: true },
+        { label: 'Phone / WhatsApp', value: renderText(custPhone) },
+        { label: 'Email', value: renderText(custEmail) },
+        { label: 'Nationality', value: renderText(custNationality) },
+        { label: 'Number of Pax', value: `${guestCount} Pax`, strong: true },
+      ];
+
+      let rY = infoTopY;
+      customerRows.forEach((row) => {
+        doc
+          .font(fonts.regular)
+          .fontSize(fontSize.body)
+          .fillColor(colors.secondary)
+          .text(row.label, rightInfoX, rY, { width: cLabelW, lineBreak: false });
+
+        const vFont = pickFont(row.value, row.strong ? 'bold' : 'regular');
+        doc.font(vFont).fontSize(fontSize.body);
+        const vH = doc.heightOfString(row.value, { width: cValW, lineGap: 1.4 });
+        doc
+          .fillColor(colors.text)
+          .text(row.value, cValX, rY, { width: cValW, lineGap: 1.4 });
+
+        rY += Math.max(17, vH + 5);
+      });
+
+      const rightInfoEndY = rY - 2;
+      const infoEndY = Math.max(leftInfoEndY, rightInfoEndY);
+
+      // Subtle vertical separator between the two editorial columns
+      doc
+        .save()
+        .strokeColor(colors.border)
+        .lineWidth(borderWidth.hairline)
+        .moveTo(infoDividerX, infoTopY + 1)
+        .lineTo(infoDividerX, infoEndY - 2)
+        .stroke()
+        .restore();
+
+      const infoBottomY = infoEndY + 12;
+      doc
+        .save()
+        .strokeColor(colors.border)
+        .lineWidth(borderWidth.hairline)
+        .moveTo(leftX, infoBottomY)
+        .lineTo(rightX, infoBottomY)
+        .stroke()
+        .restore();
+
+      curY = infoBottomY + sectionSpacing.afterBookingInfo;
+
+      // =========================================================================
+      // AREA D — TRANSACTION TABLE (Full-Width Swiss Financial Ledger)
+      // Slim Deep Green Header (#315B4F), White Rows, Hairline Horizontal Dividers
+      // =========================================================================
+      const { displayItems, subtotal, discount, uniqueCode, finalTotal } =
+        normalizeLineItemsAndTotals(safeData, safeTrip, safePayment, guestCount);
+
+      const colNoW = contentWidth * tableStyle.columnWidths.no;
+      const colDescW = contentWidth * tableStyle.columnWidths.description;
+      const colQtyW = contentWidth * tableStyle.columnWidths.qty;
+      const colUnitW = contentWidth * tableStyle.columnWidths.unitPrice;
+      const colAmtW = contentWidth - (colNoW + colDescW + colQtyW + colUnitW);
+
+      const colNoX = leftX;
       const colDescX = colNoX + colNoW;
       const colQtyX = colDescX + colDescW;
       const colUnitX = colQtyX + colQtyW;
       const colAmtX = colUnitX + colUnitW;
 
-      const tableHeaderH = 23;
-      doc.roundedRect(leftMargin, curY, contentWidth, tableHeaderH, 5).fill(primaryGreen);
-
-      doc.font('Helvetica-Bold').fontSize(8).fillColor('#ffffff');
-      doc.text('No.', colNoX, curY + 7, { width: colNoW, align: 'center' });
-      doc.text('Description / Detail Transaksi', colDescX + 10, curY + 7, { width: colDescW - 14, align: 'left' });
-      doc.text('Qty', colQtyX, curY + 7, { width: colQtyW, align: 'center' });
-      doc.text('Unit Price', colUnitX, curY + 7, { width: colUnitW - 10, align: 'right' });
-      doc.text('Amount', colAmtX, curY + 7, { width: colAmtW - 10, align: 'right' });
-
-      curY += tableHeaderH;
-
-      lineItems.forEach((item, index) => {
-        const rowH = 26;
-
-        if (index % 2 === 1) {
-          doc.rect(leftMargin, curY, contentWidth, rowH).fill('#fafbfd');
-        } else {
-          doc.rect(leftMargin, curY, contentWidth, rowH).fill('#ffffff');
-        }
-        doc.rect(leftMargin, curY, contentWidth, rowH).strokeColor(borderSlate).lineWidth(0.5).stroke();
-
-        const textY = curY + 8;
-        const itemDescText = toSafeString(item.description, 'Private Tour Service Item');
-        doc.font('Helvetica').fontSize(8).fillColor(darkSlate)
-          .text(String(item.no || index + 1), colNoX, textY, { width: colNoW, align: 'center' });
-
-        doc.font(pickFont(itemDescText, 'Helvetica')).fontSize(7.8).fillColor(darkSlate)
-          .text(itemDescText, colDescX + 10, textY, { width: colDescW - 16, ellipsis: true });
-
-        doc.font('Helvetica').fontSize(8).fillColor(bodySlate)
-          .text(toSafeString(item.qty, '1'), colQtyX, textY, { width: colQtyW, align: 'center' });
-
-        doc.font('Helvetica').fontSize(8).fillColor(bodySlate)
-          .text(formatRupiah(item.unitPrice), colUnitX, textY, { width: colUnitW - 10, align: 'right' });
-
-        doc.font('Helvetica-Bold').fontSize(8).fillColor(darkSlate)
-          .text(formatRupiah(item.amount), colAmtX, textY, { width: colAmtW - 10, align: 'right' });
-
-        curY += rowH;
-      });
-
-      // =========================================================================
-      // 5. PAYMENT INFORMATION & PAYMENT SUMMARY
-      // =========================================================================
-      curY += 12;
-
-      const blockTopY = curY;
-      const leftColW = 276;
-      const rightColW = contentWidth - leftColW - 12; // 251.28 pt
-      const rightColX = leftMargin + leftColW + 12;
-      const payBoxH = 96;
-
-      const drawPanelRowIcon = (cx: number, cy: number) => {
+      const drawTableHeader = () => {
         doc.save();
-        doc.circle(cx, cy, 6).fill(primaryGreen);
-        doc.circle(cx, cy, 2.8).fill('#ffffff');
+        doc.rect(leftX, curY, contentWidth, tableStyle.headerHeight).fill(colors.primary);
         doc.restore();
+
+        const headerTextY = curY + (tableStyle.headerHeight - fontSize.tableHeader) / 2 - 0.5;
+        doc.font(fonts.bold).fontSize(fontSize.tableHeader).fillColor(colors.tableHeaderText);
+        doc.text('NO.', colNoX, headerTextY, {
+          width: colNoW,
+          align: 'center',
+          characterSpacing: letterSpacing.tableHeader,
+          lineBreak: false,
+        });
+        doc.text('DESCRIPTION', colDescX + tableStyle.cellPaddingX, headerTextY, {
+          width: colDescW - tableStyle.cellPaddingX * 2,
+          align: 'left',
+          characterSpacing: letterSpacing.tableHeader,
+          lineBreak: false,
+        });
+        doc.text('QTY', colQtyX, headerTextY, {
+          width: colQtyW,
+          align: 'center',
+          characterSpacing: letterSpacing.tableHeader,
+          lineBreak: false,
+        });
+        doc.text('UNIT PRICE', colUnitX, headerTextY, {
+          width: colUnitW - tableStyle.cellPaddingX,
+          align: 'right',
+          characterSpacing: letterSpacing.tableHeader,
+          lineBreak: false,
+        });
+        doc.text('AMOUNT', colAmtX, headerTextY, {
+          width: colAmtW - tableStyle.cellPaddingX,
+          align: 'right',
+          characterSpacing: letterSpacing.tableHeader,
+          lineBreak: false,
+        });
+
+        curY += tableStyle.headerHeight;
       };
 
-      doc.roundedRect(leftMargin, blockTopY, leftColW, payBoxH, 8).fill(cardBg);
-      doc.roundedRect(leftMargin, blockTopY, leftColW, payBoxH, 8).strokeColor(borderSlate).lineWidth(0.8).stroke();
+      drawTableHeader();
 
-      doc.circle(leftMargin + 16, blockTopY + 12, 2.5).fill(primaryGreen);
-      doc.font('Helvetica-Bold').fontSize(8.5).fillColor(darkSlate)
-        .text('PAYMENT INFORMATION', leftMargin + 23, blockTopY + 8, { characterSpacing: 0.4 });
+      displayItems.forEach((item, index) => {
+        const descText = renderText(toSafeString(item.description, 'Service Item'));
+        const qtyText = renderText(toSafeString(item.qty, '1'));
+        const descWidth = colDescW - tableStyle.cellPaddingX * 2;
+        const descFont = pickFont(descText, 'regular');
 
-      const pRowStartX = leftMargin + 12;
-      const pLabelX = pRowStartX + 16;
-      const pColonX = pLabelX + 76;
-      const pValX = pColonX + 8;
-      const pValW = leftColW - (pValX - leftMargin) - 10;
+        doc.font(descFont).fontSize(fontSize.tableCell);
+        const measuredDescH = doc.heightOfString(descText, {
+          width: descWidth,
+          lineGap: 2,
+        });
+        const rowH = Math.max(tableStyle.rowMinHeight, measuredDescH + tableStyle.cellPaddingY * 2);
 
-      let pRowY = blockTopY + 23;
-      const payMethodText = toSafeString(safePayment.paymentMethod, 'ArtoPay Gateway');
-      const payProviderText = toSafeString(safePayment.paymentProvider, 'ArtoPay');
-      const payRefText = toSafeString(
-        safePayment.paymentReference || safePayment.paymentId,
-        bookingCode
-      );
-      const payDateText = toSafeString(safePayment.paymentDate || safePayment.paidAt, '-');
+        ensureSpace(rowH + 6, drawTableHeader);
 
-      drawPanelRowIcon(pRowStartX + 6, pRowY + 4);
-      doc.font('Helvetica').fontSize(7.5).fillColor(bodySlate).text('Payment Method', pLabelX, pRowY);
-      doc.font('Helvetica').fontSize(7.5).fillColor(bodySlate).text(':', pColonX, pRowY);
-      doc.font(pickFont(payMethodText, 'Helvetica')).fontSize(7.5).fillColor(darkSlate)
-        .text(payMethodText, pValX, pRowY, { width: pValW });
+        const textY = curY + tableStyle.cellPaddingY + 0.5;
+        doc
+          .font(fonts.regular)
+          .fontSize(fontSize.tableCell)
+          .fillColor(colors.secondary)
+          .text(String(item.no || index + 1), colNoX, textY, {
+            width: colNoW,
+            align: 'center',
+            lineBreak: false,
+          });
 
-      pRowY += 14;
-      drawPanelRowIcon(pRowStartX + 6, pRowY + 4);
-      doc.font('Helvetica').fontSize(7.5).fillColor(bodySlate).text('Payment Provider', pLabelX, pRowY);
-      doc.font('Helvetica').fontSize(7.5).fillColor(bodySlate).text(':', pColonX, pRowY);
-      doc.font(pickFont(payProviderText, 'Helvetica')).fontSize(7.5).fillColor(darkSlate)
-        .text(payProviderText, pValX, pRowY, { width: pValW });
+        doc
+          .font(descFont)
+          .fontSize(fontSize.tableCell)
+          .fillColor(colors.text)
+          .text(descText, colDescX + tableStyle.cellPaddingX, textY, {
+            width: descWidth,
+            lineGap: 2,
+          });
 
-      pRowY += 14;
-      drawPanelRowIcon(pRowStartX + 6, pRowY + 4);
-      doc.font('Helvetica').fontSize(7.5).fillColor(bodySlate).text('Payment Reference', pLabelX, pRowY);
-      doc.font('Helvetica').fontSize(7.5).fillColor(bodySlate).text(':', pColonX, pRowY);
-      doc.font(pickFont(payRefText, 'Helvetica')).fontSize(7.5).fillColor(darkSlate)
-        .text(payRefText, pValX, pRowY, { width: pValW, ellipsis: true });
+        doc
+          .font(pickFont(qtyText, 'regular'))
+          .fontSize(fontSize.tableCell)
+          .fillColor(colors.secondary)
+          .text(qtyText, colQtyX, textY, { width: colQtyW, align: 'center', lineBreak: false });
 
-      pRowY += 14;
-      drawPanelRowIcon(pRowStartX + 6, pRowY + 4);
-      doc.font('Helvetica').fontSize(7.5).fillColor(bodySlate).text('Payment Date', pLabelX, pRowY);
-      doc.font('Helvetica').fontSize(7.5).fillColor(bodySlate).text(':', pColonX, pRowY);
-      doc.font(pickFont(payDateText, 'Helvetica')).fontSize(7.5).fillColor(darkSlate)
-        .text(payDateText, pValX, pRowY, { width: pValW });
+        doc
+          .font(fonts.regular)
+          .fontSize(fontSize.tableCell)
+          .fillColor(colors.text)
+          .text(formatRupiah(item.unitPrice), colUnitX, textY, {
+            width: colUnitW - tableStyle.cellPaddingX,
+            align: 'right',
+            lineBreak: false,
+          });
 
-      pRowY += 14;
-      drawPanelRowIcon(pRowStartX + 6, pRowY + 4);
-      doc.font('Helvetica').fontSize(7.5).fillColor(bodySlate).text('Payment Status', pLabelX, pRowY);
-      doc.font('Helvetica').fontSize(7.5).fillColor(bodySlate).text(':', pColonX, pRowY);
-      doc.font('Helvetica-Bold').fontSize(7.5).fillColor(paidGreen)
-        .text(isPaid ? 'PAID (Lunas Terverifikasi)' : 'PENDING PAYMENT', pValX, pRowY, { width: pValW });
+        doc
+          .font(fonts.medium)
+          .fontSize(fontSize.tableCell)
+          .fillColor(colors.text)
+          .text(formatRupiah(item.amount), colAmtX, textY, {
+            width: colAmtW - tableStyle.cellPaddingX,
+            align: 'right',
+            lineBreak: false,
+          });
 
-      // --- PANEL KANAN: PAYMENT SUMMARY ---
-      const subtotal = lineItems.reduce((sum, it) => sum + toSafeNumber(it.amount, 0), 0);
-      const discount = payDiscount;
-      const finalTotal = payTotalPaid > 0 ? payTotalPaid : Math.max(0, subtotal - discount);
-
-      doc.roundedRect(rightColX, blockTopY, rightColW, payBoxH, 8).fill('#ffffff');
-      doc.roundedRect(rightColX, blockTopY, rightColW, payBoxH, 8).strokeColor(borderSlate).lineWidth(0.8).stroke();
-
-      doc.circle(rightColX + 16, blockTopY + 12, 2.5).fill(primaryGreen);
-      doc.font('Helvetica-Bold').fontSize(8.5).fillColor(darkSlate)
-        .text('PAYMENT SUMMARY', rightColX + 23, blockTopY + 8, { characterSpacing: 0.4 });
-
-      const totValW = 100;
-      const totValX = rightColX + rightColW - totValW - 12;
-
-      doc.font('Helvetica-Bold').fontSize(8).fillColor(darkSlate).text('Subtotal', rightColX + 14, blockTopY + 26);
-      doc.font('Helvetica-Bold').fontSize(8).fillColor(darkSlate)
-        .text(formatRupiah(subtotal), totValX, blockTopY + 26, { width: totValW, align: 'right' });
-
-      doc.font('Helvetica-Bold').fontSize(8).fillColor(darkSlate).text('Discount', rightColX + 14, blockTopY + 41);
-      doc.font('Helvetica-Bold').fontSize(8).fillColor(discount > 0 ? '#dc2626' : darkSlate)
-        .text(discount > 0 ? ('- ' + formatRupiah(discount)) : 'Rp 0', totValX, blockTopY + 41, { width: totValW, align: 'right' });
-
-      const totalBoxY = blockTopY + 56;
-      const totalBoxH = 34;
-      doc.roundedRect(rightColX + 8, totalBoxY, rightColW - 16, totalBoxH, 6).fill(mintBg);
-      doc.roundedRect(rightColX + 8, totalBoxY, rightColW - 16, totalBoxH, 6).strokeColor(mintBorder).lineWidth(0.8).stroke();
-
-      doc.font('Helvetica-Bold').fontSize(12).fillColor(darkSlate)
-        .text('TOTAL', rightColX + 16, totalBoxY + 11);
-
-      doc.font('Helvetica-Bold').fontSize(14).fillColor(darkSlate)
-        .text(formatRupiah(finalTotal), totValX - 10, totalBoxY + 10, { width: totValW + 10, align: 'right' });
-
-      curY = blockTopY + payBoxH + 12;
-
-      // =========================================================================
-      // 6. TERMS & NOTES
-      // =========================================================================
-      const notesH = 88;
-      doc.roundedRect(leftMargin, curY, contentWidth, notesH, 8).fill(cardBg);
-      doc.roundedRect(leftMargin, curY, contentWidth, notesH, 8).strokeColor(borderSlate).lineWidth(0.8).stroke();
-
-      doc.circle(leftMargin + 16, curY + 12, 2.5).fill(primaryGreen);
-      doc.font('Helvetica-Bold').fontSize(8.5).fillColor(darkSlate)
-        .text('TERMS & NOTES', leftMargin + 23, curY + 8, { characterSpacing: 0.4 });
-
-      const termsList = [
-        'Dokumen invoice ini merupakan bukti konfirmasi pemesanan dan tanda terima pembayaran resmi yang sah dari Smart Journey (PT Sawah Jaya Trans).',
-        'Rincian penjemputan dan armada telah terjadwal secara resmi. Harap siap di lokasi penjemputan 15 menit sebelum waktu keberangkatan.',
-        'Dokumen ini dapat ditunjukkan langsung kepada pengemudi / tim penjemputan resmi Smart Journey saat hari keberangkatan.'
-      ];
-
-      let termY = curY + 24;
-      termsList.forEach((termText, idx) => {
-        const numCircleX = leftMargin + 18;
-        const numCircleY = termY + 4;
-        const numCircleR = 6;
-
-        doc.circle(numCircleX, numCircleY, numCircleR).fill(primaryGreen);
-
-        doc.font('Helvetica-Bold').fontSize(6.5).fillColor('#ffffff')
-          .text(String(idx + 1), numCircleX - 4, numCircleY - 3.2, { width: 8, align: 'center' });
-
-        doc.font('Helvetica').fontSize(7).fillColor(bodySlate)
-          .text(termText, leftMargin + 30, termY, { width: contentWidth - 40 });
-
-        termY += 14;
+        curY += rowH;
+        doc
+          .save()
+          .strokeColor(colors.border)
+          .lineWidth(tableStyle.borderWidth)
+          .moveTo(leftX, curY)
+          .lineTo(rightX, curY)
+          .stroke()
+          .restore();
       });
 
-      doc.font('Helvetica').fontSize(7).fillColor(bodySlate)
-        .text('Bantuan operasional & perubahan jadwal dapat dikonfirmasikan melalui WhatsApp resmi Smart Journey di +62 852-1234-7289.', leftMargin + 30, termY + 1, { width: contentWidth - 40 });
+      curY += sectionSpacing.afterTable;
 
       // =========================================================================
-      // 7. BOTTOM DECORATION / FADE & FOOTER
+      // AREA E — PAYMENT AREA (Asymmetric 2-Column Editorial Composition)
+      // Left: Payment Information ledger (zero icons/cards)
+      // Right: Payment Summary with dominant bold Deep Green TOTAL focal point
       // =========================================================================
-      const footerY = 746;
+      const estimatedPaymentH = uniqueCode > 0 ? 128 : 112;
+      ensureSpace(estimatedPaymentH);
 
-      doc.roundedRect(leftMargin, footerY, contentWidth, 54, 8).fill('#e8f8f0');
+      const payTopY = curY;
+      const payLeftW = contentWidth * 0.51;
+      const payRightW = contentWidth - payLeftW - spacing.columnGap;
+      const payRightX = leftX + payLeftW + spacing.columnGap;
 
-      const centerShieldX = leftMargin + (contentWidth / 2) - 86;
-      const centerShieldY = footerY + 27;
+      // Left — PAYMENT INFORMATION
+      const pRuleY = drawEditorialSectionHeading(
+        doc,
+        fonts,
+        'Payment Information',
+        leftX,
+        payTopY,
+        payLeftW
+      );
+      const pLabelW = 86;
+      const pValX = leftX + pLabelW + 8;
+      const pValW = payLeftW - pLabelW - 8;
 
-      doc.circle(centerShieldX, centerShieldY, 11).fill(mintBg);
-      doc.circle(centerShieldX, centerShieldY, 11).strokeColor(paidGreen).lineWidth(1.5).stroke();
-      doc.strokeColor(paidGreen).lineWidth(2)
-        .moveTo(centerShieldX - 4.5, centerShieldY)
-        .lineTo(centerShieldX - 1, centerShieldY + 3.8)
-        .lineTo(centerShieldX + 5, centerShieldY - 3.5)
+      const payMethodText = renderText(toSafeString(safePayment.paymentMethod, 'ArtoPay Gateway'));
+      const payProviderText = renderText(toSafeString(safePayment.paymentProvider, 'ArtoPay'));
+      const payRefText = renderText(
+        toSafeString(safePayment.paymentReference || safePayment.paymentId, bookingCode)
+      );
+      const payDateText = renderText(toSafeString(safePayment.paymentDate || safePayment.paidAt, '-'));
+      const payStatusLabel = isPaid ? 'PAID — Lunas Terverifikasi' : 'PENDING PAYMENT';
+
+      const paymentRows: Array<{ label: string; value: string; color?: string; bold?: boolean }> = [
+        { label: 'Payment Method', value: payMethodText },
+        { label: 'Provider', value: payProviderText },
+        { label: 'Reference', value: payRefText },
+        { label: 'Payment Date', value: payDateText },
+        {
+          label: 'Status',
+          value: payStatusLabel,
+          color: isPaid ? colors.primary : colors.secondary,
+          bold: true,
+        },
+      ];
+
+      let pY = pRuleY + 11;
+      paymentRows.forEach((row) => {
+        doc
+          .font(fonts.regular)
+          .fontSize(fontSize.body)
+          .fillColor(colors.secondary)
+          .text(row.label, leftX, pY, { width: pLabelW, lineBreak: false });
+
+        const vFont = pickFont(row.value, row.bold ? 'bold' : 'regular');
+        doc.font(vFont).fontSize(fontSize.body);
+        const vH = doc.heightOfString(row.value, { width: pValW, lineGap: 1.4 });
+        doc
+          .fillColor(row.color || colors.text)
+          .text(row.value, pValX, pY, { width: pValW, lineGap: 1.4 });
+
+        pY += Math.max(16.5, vH + 4.5);
+      });
+
+      // Right — PAYMENT SUMMARY (Hero TOTAL focal point)
+      const sRuleY = drawEditorialSectionHeading(
+        doc,
+        fonts,
+        'Payment Summary',
+        payRightX,
+        payTopY,
+        payRightW
+      );
+      let sY = sRuleY + 11;
+
+      const drawSummaryLine = (
+        label: string,
+        value: string,
+        valueColor: string,
+        isStrong = false
+      ) => {
+        doc
+          .font(isStrong ? fonts.medium : fonts.regular)
+          .fontSize(fontSize.body)
+          .fillColor(colors.secondary)
+          .text(label, payRightX, sY, { width: payRightW * 0.52, lineBreak: false });
+        doc
+          .font(isStrong ? fonts.bold : fonts.regular)
+          .fontSize(fontSize.body)
+          .fillColor(valueColor)
+          .text(value, payRightX + payRightW * 0.42, sY, {
+            width: payRightW * 0.58,
+            align: 'right',
+            lineBreak: false,
+          });
+        sY += 16.5;
+      };
+
+      drawSummaryLine('Subtotal', formatRupiah(subtotal), colors.text, true);
+      drawSummaryLine(
+        'Discount',
+        discount > 0 ? `- ${formatRupiah(discount)}` : 'Rp 0',
+        colors.text,
+        false
+      );
+      if (uniqueCode > 0) {
+        drawSummaryLine('Unique Code', `+ ${formatRupiah(uniqueCode)}`, colors.text, false);
+      }
+
+      // Soft green tint strictly ONLY on TOTAL strip (top accent hairline + clean bottom rule)
+      const totalStripY = sY + 5;
+      const totalStripH = 38;
+      doc.save();
+      doc.rect(payRightX, totalStripY, payRightW, totalStripH).fill(colors.softGreenBg);
+      doc
+        .strokeColor(colors.primary)
+        .lineWidth(borderWidth.accent)
+        .moveTo(payRightX, totalStripY)
+        .lineTo(payRightX + payRightW, totalStripY)
         .stroke();
+      doc
+        .strokeColor(colors.border)
+        .lineWidth(borderWidth.hairline)
+        .moveTo(payRightX, totalStripY + totalStripH)
+        .lineTo(payRightX + payRightW, totalStripY + totalStripH)
+        .stroke();
+      doc.restore();
 
+      doc
+        .font(fonts.bold)
+        .fontSize(fontSize.totalLabel)
+        .fillColor(colors.primary)
+        .text('TOTAL', payRightX + 10, totalStripY + 14.5, {
+          characterSpacing: letterSpacing.label,
+          lineBreak: false,
+        });
+
+      doc
+        .font(fonts.bold)
+        .fontSize(fontSize.totalValue)
+        .fillColor(colors.primary)
+        .text(formatRupiah(finalTotal), payRightX + 58, totalStripY + 10, {
+          width: payRightW - 68,
+          align: 'right',
+          lineBreak: false,
+        });
+
+      curY = Math.max(pY, totalStripY + totalStripH) + sectionSpacing.afterPayment;
+
+      // =========================================================================
+      // AREA F — TERMS & NOTES (Simple Full-Width Numbered List, Zero Icons)
+      // =========================================================================
+      const extraNote = renderText(toSafeString(safeData.notes, ''));
+      const measureTermsHeight = (): number => {
+        let totalH = 22;
+        doc.font(fonts.regular).fontSize(fontSize.terms);
+        DEFAULT_TERMS.forEach((t) => {
+          totalH += doc.heightOfString(t, { width: contentWidth - 16, lineGap: 1.6 }) + 4.5;
+        });
+        if (extraNote) {
+          totalH += 16 + doc.heightOfString(extraNote, { width: contentWidth - 16, lineGap: 1.6 });
+        }
+        return totalH;
+      };
+
+      ensureSpace(measureTermsHeight());
+
+      const termsRuleY = drawEditorialSectionHeading(
+        doc,
+        fonts,
+        'Terms & Notes',
+        leftX,
+        curY,
+        contentWidth
+      );
+      let termY = termsRuleY + 9;
+
+      DEFAULT_TERMS.forEach((termText, idx) => {
+        doc
+          .font(fonts.bold)
+          .fontSize(fontSize.terms)
+          .fillColor(colors.primary)
+          .text(`${idx + 1}.`, leftX, termY, { width: 12, lineBreak: false });
+
+        doc.font(fonts.regular).fontSize(fontSize.terms);
+        const h = doc.heightOfString(termText, { width: contentWidth - 16, lineGap: 1.6 });
+        doc
+          .fillColor(colors.secondary)
+          .text(termText, leftX + 16, termY, { width: contentWidth - 16, lineGap: 1.6 });
+
+        termY += h + 4.5;
+      });
+
+      if (extraNote) {
+        termY += 4;
+        doc
+          .font(fonts.medium)
+          .fontSize(fontSize.termsNoteLabel)
+          .fillColor(colors.text)
+          .text('Note:', leftX + 16, termY, { lineBreak: false });
+        const noteFont = pickFont(extraNote, 'regular');
+        doc.font(noteFont).fontSize(fontSize.terms);
+        const noteX = leftX + 42;
+        const noteW = contentWidth - 42;
+        const noteH = doc.heightOfString(extraNote, { width: noteW, lineGap: 1.6 });
+        doc.fillColor(colors.secondary).text(extraNote, noteX, termY, {
+          width: noteW,
+          lineGap: 1.6,
+        });
+        termY += noteH;
+      }
+
+      // =========================================================================
+      // AREA G — VERIFICATION FOOTER (Minimalist, Hairline Rule Only, Bottom Anchor)
+      // =========================================================================
       const vHash = toSafeString(safeData.verificationHash, `SJ-VERIFIED-${bookingCode}-0238895Z`);
-      const vTextX = centerShieldX + 18;
 
-      doc.font('Helvetica-Bold').fontSize(8.5).fillColor(darkSlate)
-        .text('Kode Verifikasi:', vTextX, footerY + 13);
-      doc.font('Helvetica-Bold').fontSize(8.5).fillColor(darkSlate)
-        .text(vHash, vTextX, footerY + 24);
-      doc.font('Helvetica').fontSize(7.2).fillColor(mutedSlate)
-        .text('Dokumen Resmi Sah', vTextX, footerY + 36);
+      if (termY + spacing.footerReserveGap > footerAnchorY) {
+        doc.addPage();
+        drawContinuationHeader();
+      }
+
+      const finalRange = doc.bufferedPageRange();
+      const finalTotalPages = finalRange.count;
+      doc.switchToPage(finalRange.start + finalTotalPages - 1);
+
+      const footerY = footerAnchorY;
+      doc.save();
+      doc
+        .strokeColor(colors.border)
+        .lineWidth(borderWidth.subtle)
+        .moveTo(leftX, footerY)
+        .lineTo(rightX, footerY)
+        .stroke();
+      doc.restore();
+
+      const sealX = leftX + 9;
+      const sealY = footerY + 23;
+      drawMinimalVerificationSeal(doc, sealX, sealY, 8);
+
+      const vTextX = sealX + 16;
+      doc
+        .font(fonts.regular)
+        .fontSize(fontSize.small)
+        .fillColor(colors.secondary)
+        .text('Kode Verifikasi:', vTextX, footerY + 13.5, {
+          characterSpacing: letterSpacing.label,
+          lineBreak: false,
+        });
+
+      doc
+        .font(fonts.bold)
+        .fontSize(fontSize.verificationCode)
+        .fillColor(colors.text)
+        .text(vHash, vTextX, footerY + 23.5, {
+          width: contentWidth * 0.56,
+          lineBreak: false,
+        });
+
+      doc
+        .font(fonts.bold)
+        .fontSize(fontSize.footerStatus)
+        .fillColor(colors.primary)
+        .text('Dokumen Resmi Sah', rightX - 180, footerY + 14, {
+          width: 180,
+          align: 'right',
+          lineBreak: false,
+        });
+
+      doc
+        .save()
+        .rect(rightX - 24, footerY + 25.5, 24, 1.8)
+        .fill(colors.accent)
+        .restore();
+
+      doc
+        .font(fonts.regular)
+        .fontSize(fontSize.small)
+        .fillColor(colors.secondary)
+        .text('Smart Journey  ·  PT Sawah Jaya Trans', rightX - 200, footerY + 31, {
+          width: 200,
+          align: 'right',
+          lineBreak: false,
+        });
+
+      // Multi-page indicator safely stamped with bottom margin temporarily zeroed.
+      if (finalTotalPages > 1) {
+        for (let i = 0; i < finalTotalPages; i++) {
+          doc.switchToPage(finalRange.start + i);
+          const prevBottom = doc.page.margins.bottom;
+          doc.page.margins.bottom = 0;
+          doc
+            .font(fonts.regular)
+            .fontSize(fontSize.small)
+            .fillColor(colors.secondary)
+            .text(
+              `Page ${i + 1} of ${finalTotalPages}`,
+              leftX,
+              page.height - pageMargin.bottom + 10,
+              {
+                width: contentWidth,
+                align: 'right',
+                lineBreak: false,
+              }
+            );
+          doc.page.margins.bottom = prevBottom;
+        }
+      }
 
       doc.end();
     } catch (err) {

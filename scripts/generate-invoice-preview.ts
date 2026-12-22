@@ -2,7 +2,6 @@ import fs from 'fs';
 import path from 'path';
 import { execFileSync } from 'child_process';
 import { generatePrivateTourPdf, FinalSummaryPdfInput } from '../src/server/generatePrivateTourPdf';
-import { generatePrivateTourPdfPreview } from '../src/server/generatePrivateTourPdfPreview';
 
 const OUT_DIR = path.resolve(process.cwd(), 'previews');
 
@@ -68,7 +67,6 @@ function renderPdfToPng(pdfPath: string, outputPattern: string, dpi = 150): void
 async function main() {
   fs.mkdirSync(OUT_DIR, { recursive: true });
 
-  // 1. Standard 1-page Private Tour Invoice (mirrors real Smart Journey production structure)
   const standardSample: FinalSummaryPdfInput = {
     invoiceNumber: 'INV-SJ-9PENLR',
     bookingCode: 'SJ-9PENLR',
@@ -100,14 +98,16 @@ async function main() {
     items: [
       {
         no: 1,
-        description: 'Bromo Sunrise & Kawah Ijen Private Tour (2D1N)\nExecutive Package — Toyota Innova Zenix Hybrid & Private 4x4 Jeep Bromo, Driver, BBM, Parkir, & Tiket Masuk Wisata',
+        description:
+          'Bromo Sunrise & Kawah Ijen Private Tour (2D1N)\nExecutive Package — Toyota Innova Zenix Hybrid & Private 4x4 Jeep Bromo, Driver, BBM, Parkir, & Tiket Masuk Wisata',
         qty: '4 Pax',
         unitPrice: 1250000,
         amount: 5000000,
       },
       {
         no: 2,
-        description: 'Private Hotel Transfer & Drop-off Service (Malang City → Juanda Airport Surabaya)',
+        description:
+          'Private Hotel Transfer & Drop-off Service (Malang City → Juanda Airport Surabaya)',
         qty: '1 Unit',
         unitPrice: 450000,
         amount: 450000,
@@ -117,7 +117,7 @@ async function main() {
       baseAmount: 5450000,
       discount: 250000,
       uniqueCode: 317,
-      totalPaid: 5200317, // 5,450,000 - 250,000 + 317
+      totalPaid: 5200317,
       currency: 'IDR',
       paidAt: '2026-12-18T07:15:00.000Z',
       paymentDate: '18 December 2026, 14:15 WIB',
@@ -128,7 +128,6 @@ async function main() {
     },
   };
 
-  // 2. Multi-page Open Trip test (verifies wrapping, pagination, repeated table headers, footer isolation)
   const multiPageSample: FinalSummaryPdfInput = {
     invoiceNumber: 'INV-SJ-OT2026',
     bookingCode: 'SJ-OT2026',
@@ -175,18 +174,17 @@ async function main() {
     },
   };
 
-  // 3. Edge case: Unicode / Mandarin name + Indonesian accents + Missing logo fallback
-  const edgeSample: FinalSummaryPdfInput = {
+  const pendingFallbackSample: FinalSummaryPdfInput = {
     ...standardSample,
-    invoiceNumber: 'INV-SJ-EDGE01',
-    bookingCode: 'SJ-EDGE01',
+    invoiceNumber: 'INV-SJ-AIR01',
+    bookingCode: 'SJ-AIR01',
     paymentStatus: 'Pending',
-    verificationHash: 'SJ-VERIFIED-SJ-EDGE01-FALLBACK',
+    verificationHash: 'SJ-VERIFIED-SJ-AIR01-FALLBACK',
     customer: {
-      name: '张伟 (Zhang Wei) — Café Tour',
-      email: 'zhang.wei@example.com',
-      phone: '+86 138-0013-8000',
-      nationality: 'China',
+      name: 'Claire Dubois — Café Tour',
+      email: 'claire.dubois@example.com',
+      phone: '+33 6 12 34 56 78',
+      nationality: 'Europe / International',
       pickupLocation: 'Hotel Tugu Malang',
     },
     trip: {
@@ -196,51 +194,62 @@ async function main() {
     },
   };
 
-  // Generate PDFs
-  const [previewBuf, oldProdBuf, multiBuf, edgeBuf] = await Promise.all([
-    generatePrivateTourPdfPreview(standardSample),
+  // Call the REAL production generator `generatePrivateTourPdf` directly!
+  const [prodBuf, multiBuf, pendingBuf] = await Promise.all([
     generatePrivateTourPdf(standardSample),
-    generatePrivateTourPdfPreview(multiPageSample),
-    generatePrivateTourPdfPreview(edgeSample, { disableLogo: true }),
+    generatePrivateTourPdf(multiPageSample),
+    generatePrivateTourPdf(pendingFallbackSample, { disableLogo: true }),
   ]);
 
-  const previewPath = path.join(OUT_DIR, 'smart-journey-invoice-redesign-preview.pdf');
-  const oldPath = path.join(OUT_DIR, 'baseline-old-invoice.pdf');
+  const prodPath = path.join(OUT_DIR, 'smart-journey-invoice-redesign-preview.pdf');
   const multiPath = path.join(OUT_DIR, 'smart-journey-invoice-multipage-test.pdf');
-  const edgePath = path.join(OUT_DIR, 'smart-journey-invoice-edge-fallback-test.pdf');
+  const pendingPath = path.join(OUT_DIR, 'smart-journey-invoice-edge-fallback-test.pdf');
 
-  fs.writeFileSync(previewPath, previewBuf);
-  fs.writeFileSync(oldPath, oldProdBuf);
+  fs.writeFileSync(prodPath, prodBuf);
   fs.writeFileSync(multiPath, multiBuf);
-  fs.writeFileSync(edgePath, edgeBuf);
+  fs.writeFileSync(pendingPath, pendingBuf);
 
   const checks = [
-    { name: 'redesign-preview', path: previewPath, meta: assertValidPdf('redesign-preview', previewBuf) },
-    { name: 'baseline-old', path: oldPath, meta: assertValidPdf('baseline-old', oldProdBuf) },
+    { name: 'production-redesign', path: prodPath, meta: assertValidPdf('production-redesign', prodBuf) },
     { name: 'multipage-test', path: multiPath, meta: assertValidPdf('multipage-test', multiBuf) },
-    { name: 'edge-fallback', path: edgePath, meta: assertValidPdf('edge-fallback', edgeBuf) },
+    { name: 'pending-fallback', path: pendingPath, meta: assertValidPdf('pending-fallback', pendingBuf) },
   ];
-
-  // Clean previous rendered PNGs
-  for (const f of fs.readdirSync(OUT_DIR)) {
-    if (f.endsWith('.png')) fs.unlinkSync(path.join(OUT_DIR, f));
-  }
 
   for (const c of checks) {
     const pages = getPdfPageCount(c.path);
     console.log(`[PDF CHECK] ${c.name}: size=${c.meta.size} bytes, pages=${pages}, %PDF-=${c.meta.startsWithPdf}, %%EOF=${c.meta.endsWithEof}`);
   }
 
-  // Render preview PNGs
-  renderPdfToPng(previewPath, path.join(OUT_DIR, 'invoice-redesign-preview-page-%d.png'), 150);
+  // Clean old generated PNGs except the preserved `comparison-before-old.png`
+  for (const f of fs.readdirSync(OUT_DIR)) {
+    if (f.endsWith('.png') && f !== 'comparison-before-old.png') {
+      fs.unlinkSync(path.join(OUT_DIR, f));
+    }
+  }
+
+  renderPdfToPng(prodPath, path.join(OUT_DIR, 'invoice-redesign-production-page-%d.png'), 150);
   renderPdfToPng(multiPath, path.join(OUT_DIR, 'invoice-multipage-page-%d.png'), 120);
-  renderPdfToPng(edgePath, path.join(OUT_DIR, 'invoice-edge-pending-page-%d.png'), 120);
-  renderPdfToPng(oldPath, path.join(OUT_DIR, 'baseline-old-page-%d.png'), 120);
+  renderPdfToPng(pendingPath, path.join(OUT_DIR, 'invoice-pending-fallback-page-%d.png'), 120);
+
+  // Build side-by-side comparison PNG (OLD vs NEW) if baseline exists
+  const oldPng = path.join(OUT_DIR, 'comparison-before-old.png');
+  const newPng = path.join(OUT_DIR, 'invoice-redesign-production-page-1.png');
+  const compPng = path.join(OUT_DIR, 'comparison-old-vs-new.png');
+  if (fs.existsSync(oldPng) && fs.existsSync(newPng)) {
+    execFileSync('convert', [
+      '(', oldPng, '-resize', '900x', '-bordercolor', '#E5EAE7', '-border', '2', ')',
+      '(', newPng, '-resize', '900x', '-bordercolor', '#315B4F', '-border', '2', ')',
+      '+append',
+      '-background', '#F4F8F5',
+      '-splice', '24x0',
+      '+repage',
+      compPng,
+    ]);
+  }
 
   const pngs = fs.readdirSync(OUT_DIR).filter((f) => f.endsWith('.png')).sort();
   console.log('[RENDERED PNGS]', pngs);
 
-  // Also test arithmetic sanity check
   const expected = 5450000 - 250000 + 317;
   console.log(`[ARITHMETIC] subtotal=5450000, discount=250000, uniqueCode=317, totalPaid=${standardSample.payment.totalPaid}, match=${standardSample.payment.totalPaid === expected}`);
 }
