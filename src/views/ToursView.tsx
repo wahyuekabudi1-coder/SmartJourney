@@ -8,11 +8,19 @@ import Breadcrumbs from '../components/Breadcrumbs';
 import ServiceNavTabs from '../components/ServiceNavTabs';
 import TourFilterBar from '../components/TourFilterBar';
 import { matchesTourFilter } from '../utils/tourFilterUtils';
-import { calculateMixedPrivateTourPricing, idrToUSD } from '../utils/pricingUtils';
+import TourCardPrice from '../components/TourCardPrice';
+import { useTourCardPromoPrices, type TourCardPriceInput } from '../hooks/useTourCardPromoPrices';
+import { useLanguageCurrency } from '../sharetour/LanguageCurrencyContext';
 import { motion, AnimatePresence } from 'motion/react';
 
+const EMPTY_TOUR_LIST: TourCardPriceInput[] = [];
+
 export default function ToursView() {
-  const { formatPrice, searchParams, setSearchParams, tours, setPage } = useApp();
+  const { currency, formatPrice, searchParams, setSearchParams, tours, setPage } = useApp();
+  const { language, t } = useLanguageCurrency();
+  const tourCardPromoPrices = useTourCardPromoPrices(
+    searchParams?.selectedTourId ? EMPTY_TOUR_LIST : tours
+  );
 
   const handleOpenTourDetail = (tourId: string) => {
     setSearchParams({ ...searchParams, selectedTourId: tourId });
@@ -218,17 +226,7 @@ export default function ToursView() {
 
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
                 {filteredTours.map((tour) => {
-                  const sanitizedTour = tour.pricingConfig?.isPricingDraft
-                    ? { ...tour, pricingConfig: undefined }
-                    : tour;
-                  const wniRef = calculateMixedPrivateTourPricing(sanitizedTour, 1, 0, 1.0);
-                  const wnaRef = calculateMixedPrivateTourPricing(sanitizedTour, 0, 1, 1.0);
-
-                  const hasPublishedWni = wniRef.wniAvailable && wniRef.wniUnitPriceIDR > 0;
-                  const hasPublishedWna = wnaRef.wnaAvailable && wnaRef.wnaUnitPriceIDR > 0;
-                  const hasValidPrice = hasPublishedWni || hasPublishedWna;
-                  const startingIDR = hasPublishedWni ? wniRef.wniUnitPriceIDR : (hasPublishedWna ? wnaRef.wnaUnitPriceIDR : 0);
-                  const startingUSD = hasValidPrice ? idrToUSD(startingIDR) : 0;
+                  const promoPrice = tourCardPromoPrices[tour.id];
                   const durationText = tour.duration ? tour.duration.split('(')[0].trim() : '';
                   const categoryText = tour.category || 'Private Tour';
                   const coverImage =
@@ -281,23 +279,12 @@ export default function ToursView() {
                         </div>
 
                         <div className="pt-3 border-t border-[#EDF1EF] space-y-3">
-                          <div>
-                            <span className="block text-xs text-[#5B6B65]">
-                              {hasValidPrice ? 'Starting From' : 'Pricing'}
-                            </span>
-                            {hasValidPrice ? (
-                              <div className="flex items-baseline gap-1.5 flex-wrap mt-0.5">
-                                <span className="text-lg sm:text-xl font-bold text-[#14201C] tabular-nums leading-tight">
-                                  {formatPrice(startingUSD, startingIDR)}
-                                </span>
-                                <span className="text-xs text-[#5B6B65]">/ pax</span>
-                              </div>
-                            ) : (
-                              <span className="block text-sm font-semibold text-[#64746E] mt-0.5">
-                                Price on Request
-                              </span>
-                            )}
-                          </div>
+                          <TourCardPrice
+                            promoPrice={promoPrice}
+                            language={language}
+                            currency={currency}
+                            formatPrice={formatPrice}
+                          />
 
                           <div className="grid grid-cols-2 gap-2.5">
                             <button
@@ -305,14 +292,14 @@ export default function ToursView() {
                               onClick={() => handleOpenTourDetail(tour.id)}
                               className="min-h-[44px] px-3 py-2.5 rounded-xl border border-[#CBD6D0] text-[#1E332C] hover:bg-[#EFF4F1] text-xs sm:text-sm font-semibold whitespace-nowrap transition-colors cursor-pointer"
                             >
-                              View Details
+                              {t('common.viewDetails')}
                             </button>
                             <button
                               type="button"
                               onClick={() => handleOpenTourDetail(tour.id)}
                               className="min-h-[44px] px-3 py-2.5 rounded-xl bg-[#315B4F] hover:bg-[#26483E] text-white text-xs sm:text-sm font-semibold whitespace-nowrap transition-colors cursor-pointer"
                             >
-                              Book Now
+                              {t('common.bookNow')}
                             </button>
                           </div>
                         </div>

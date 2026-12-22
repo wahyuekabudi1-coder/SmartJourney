@@ -13,7 +13,8 @@ import { OFFICIAL_PARTNERS, PartnerApp, PARTNERS_DATA_VERSION } from '../data/pa
 import TourFilterBar from '../components/TourFilterBar';
 import { matchesTourFilter } from '../utils/tourFilterUtils';
 import { isServiceEnabled } from '../config/serviceVisibility';
-import { calculateMixedPrivateTourPricing, idrToUSD } from '../utils/pricingUtils';
+import TourCardPrice from '../components/TourCardPrice';
+import { useTourCardPromoPrices } from '../hooks/useTourCardPromoPrices';
 
 const WHY_US_ICONS: Record<number, React.ReactNode> = {
   1: <Users className="h-5 w-5 sm:h-6 sm:w-6" />,
@@ -29,6 +30,7 @@ const WHY_US_ICONS: Record<number, React.ReactNode> = {
 export default function HomeView() {
   const { 
     setPage, searchParams, setSearchParams, tours, reviews, addReview,
+    currency,
     formatPrice: formatExactPrice
   } = useApp();
   const { 
@@ -40,6 +42,7 @@ export default function HomeView() {
     getWhyUs, 
     getDestinations 
   } = useLanguageCurrency();
+  const tourCardPromoPrices = useTourCardPromoPrices(tours);
 
   const heroSlides = getHeroSlides();
   const whyChooseUsItems = getWhyUs();
@@ -548,16 +551,7 @@ export default function HomeView() {
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
                 {filteredHomeTours.map((rawTour) => {
                   const tour = getTour(rawTour);
-                  const sanitizedTour = rawTour.pricingConfig?.isPricingDraft
-                    ? { ...rawTour, pricingConfig: undefined }
-                    : rawTour;
-                  const wniRef = calculateMixedPrivateTourPricing(sanitizedTour, 1, 0, 1.0);
-                  const wnaRef = calculateMixedPrivateTourPricing(sanitizedTour, 0, 1, 1.0);
-                  const hasPublishedWni = wniRef.wniAvailable && wniRef.wniUnitPriceIDR > 0;
-                  const hasPublishedWna = wnaRef.wnaAvailable && wnaRef.wnaUnitPriceIDR > 0;
-                  const hasValidPrice = hasPublishedWni || hasPublishedWna;
-                  const startingIDR = hasPublishedWni ? wniRef.wniUnitPriceIDR : (hasPublishedWna ? wnaRef.wnaUnitPriceIDR : 0);
-                  const startingUSD = hasValidPrice ? idrToUSD(startingIDR) : 0;
+                  const promoPrice = tourCardPromoPrices[rawTour.id];
                   const durationText = tour.duration ? tour.duration.split('(')[0].trim() : '';
                   const coverImage =
                     tour.image ||
@@ -610,23 +604,12 @@ export default function HomeView() {
                         </div>
 
                         <div className="pt-3 border-t border-[#EDF1EF] space-y-3">
-                          <div>
-                            <span className="block text-xs text-[#5B6B65]">
-                              {hasValidPrice ? t('common.startingFrom') : 'Pricing'}
-                            </span>
-                            {hasValidPrice ? (
-                              <div className="flex items-baseline gap-1.5 flex-wrap mt-0.5">
-                                <span className="text-lg sm:text-xl font-bold text-[#14201C] tabular-nums leading-tight">
-                                  {formatExactPrice(startingUSD, startingIDR)}
-                                </span>
-                                <span className="text-xs text-[#5B6B65]">/ {t('common.perPerson')}</span>
-                              </div>
-                            ) : (
-                              <span className="block text-sm font-semibold text-[#64746E] mt-0.5">
-                                Price on Request
-                              </span>
-                            )}
-                          </div>
+                          <TourCardPrice
+                            promoPrice={promoPrice}
+                            language={language}
+                            currency={currency}
+                            formatPrice={formatExactPrice}
+                          />
 
                           <div className="grid grid-cols-2 gap-2.5">
                             <button
@@ -675,16 +658,7 @@ export default function HomeView() {
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
               {searchResults.map((rawTour: any) => {
                 const tour = getTour(rawTour);
-                const sanitizedTour = rawTour.pricingConfig?.isPricingDraft
-                  ? { ...rawTour, pricingConfig: undefined }
-                  : rawTour;
-                const wniRef = calculateMixedPrivateTourPricing(sanitizedTour, 1, 0, 1.0);
-                const wnaRef = calculateMixedPrivateTourPricing(sanitizedTour, 0, 1, 1.0);
-                const hasPublishedWni = wniRef.wniAvailable && wniRef.wniUnitPriceIDR > 0;
-                const hasPublishedWna = wnaRef.wnaAvailable && wnaRef.wnaUnitPriceIDR > 0;
-                const hasValidPrice = hasPublishedWni || hasPublishedWna;
-                const startingIDR = hasPublishedWni ? wniRef.wniUnitPriceIDR : (hasPublishedWna ? wnaRef.wnaUnitPriceIDR : 0);
-                const startingUSD = hasValidPrice ? idrToUSD(startingIDR) : 0;
+                const promoPrice = tourCardPromoPrices[rawTour.id];
                 const coverImage =
                   tour.image ||
                   rawTour.image ||
@@ -733,23 +707,12 @@ export default function HomeView() {
                       </div>
 
                       <div className="pt-3 border-t border-[#EDF1EF] space-y-3">
-                        <div>
-                          <span className="text-xs text-[#5B6B65] block">
-                            {hasValidPrice ? t('common.startingFrom') : 'Pricing'}
-                          </span>
-                          {hasValidPrice ? (
-                            <div className="flex items-baseline gap-1.5 flex-wrap mt-0.5">
-                              <span className="text-lg sm:text-xl font-bold text-[#14201C] tabular-nums leading-tight">
-                                {formatExactPrice(startingUSD, startingIDR)}
-                              </span>
-                              <span className="text-xs text-[#5B6B65]">/ {t('common.perPerson')}</span>
-                            </div>
-                          ) : (
-                            <span className="text-sm font-semibold text-[#64746E] block mt-0.5">
-                              Price on Request
-                            </span>
-                          )}
-                        </div>
+                        <TourCardPrice
+                          promoPrice={promoPrice}
+                          language={language}
+                          currency={currency}
+                          formatPrice={formatExactPrice}
+                        />
 
                         <div className="grid grid-cols-2 gap-2.5">
                           <button
@@ -1418,16 +1381,7 @@ export default function HomeView() {
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
             {tours.map((rawTour) => {
                const tour = getTour(rawTour);
-               const sanitizedTour = rawTour.pricingConfig?.isPricingDraft
-                 ? { ...rawTour, pricingConfig: undefined }
-                 : rawTour;
-               const wniRef = calculateMixedPrivateTourPricing(sanitizedTour, 1, 0, 1.0);
-               const wnaRef = calculateMixedPrivateTourPricing(sanitizedTour, 0, 1, 1.0);
-               const hasPublishedWni = wniRef.wniAvailable && wniRef.wniUnitPriceIDR > 0;
-               const hasPublishedWna = wnaRef.wnaAvailable && wnaRef.wnaUnitPriceIDR > 0;
-               const hasValidPrice = hasPublishedWni || hasPublishedWna;
-               const startingIDR = hasPublishedWni ? wniRef.wniUnitPriceIDR : (hasPublishedWna ? wnaRef.wnaUnitPriceIDR : 0);
-               const startingUSD = hasValidPrice ? idrToUSD(startingIDR) : 0;
+               const promoPrice = tourCardPromoPrices[rawTour.id];
                const durationText = tour.duration ? tour.duration.split('(')[0].trim() : '';
                const coverImage =
                  tour.image ||
@@ -1481,23 +1435,12 @@ export default function HomeView() {
                      </div>
 
                      <div className="pt-3 border-t border-[#EDF1EF] space-y-3">
-                       <div>
-                         <span className="block text-xs text-[#5B6B65]">
-                           {hasValidPrice ? t('common.startingFrom') : 'Pricing'}
-                         </span>
-                         {hasValidPrice ? (
-                           <div className="flex items-baseline gap-1.5 flex-wrap mt-0.5">
-                             <span className="text-lg sm:text-xl font-bold text-[#14201C] tabular-nums leading-tight">
-                               {formatExactPrice(startingUSD, startingIDR)}
-                             </span>
-                             <span className="text-xs text-[#5B6B65]">/ {t('common.perPerson')}</span>
-                           </div>
-                         ) : (
-                           <span className="block text-sm font-semibold text-[#64746E] mt-0.5">
-                             Price on Request
-                           </span>
-                         )}
-                       </div>
+                       <TourCardPrice
+                         promoPrice={promoPrice}
+                         language={language}
+                         currency={currency}
+                         formatPrice={formatExactPrice}
+                       />
 
                        <div className="grid grid-cols-2 gap-2.5">
                          <button
