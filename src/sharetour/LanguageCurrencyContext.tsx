@@ -14,6 +14,15 @@ import {
 } from "../locales";
 import { Tour, Vehicle } from "../types";
 import { formatCurrencyAmount, ENABLE_FOREIGN_CURRENCIES } from "../utils/pricingUtils";
+import {
+  DEFAULT_EXCHANGE_RATES,
+  ExchangeRatesConfig,
+  convertFromIDR,
+  formatCurrencyValue,
+  normalizeSupportedCurrency,
+  normalizeSupportedLanguage,
+  sanitizeExchangeRatesConfig,
+} from "../utils/exchangeRates";
 
 export type { Language, Currency };
 
@@ -22,6 +31,11 @@ interface LanguageCurrencyContextProps {
   setLanguage: (lang: Language) => void;
   currency: Currency;
   setCurrency: (curr: Currency) => void;
+  exchangeRates: ExchangeRatesConfig | null;
+  exchangeRatesError: string | null;
+  refreshExchangeRates: () => Promise<void>;
+  formatIDR: (amountIDR: number) => string;
+  formatIDRWithMeta: (amountIDR: number) => ReturnType<typeof convertFromIDR>;
   t: (key: string, params?: Record<string, string | number>) => string;
   formatPrice: (priceUSD: number) => string;
   getTour: (tour: Tour) => Tour;
@@ -1073,18 +1087,82 @@ export const LanguageCurrencyProvider: React.FC<{ children: React.ReactNode }> =
     }
   });
 
+  const [exchangeRates, setExchangeRates] = useState<ExchangeRatesConfig | null>(DEFAULT_EXCHANGE_RATES);
+  const [exchangeRatesError, setExchangeRatesError] = useState<string | null>(null);
+
+  const refreshExchangeRates = async () => {
+    try {
+      const res = await fetch("/api/exchange-rates", { cache: "no-store" });
+      if (!res.ok) {
+        setExchangeRatesError(
+          language === "zh"
+            ? "无法获取实时汇率"
+            : language === "en"
+              ? "Unable to load exchange rates"
+              : "Gagal memuat kurs mata uang"
+        );
+        return;
+      }
+      const data = await res.json();
+      if (data && data.available === false) {
+        setExchangeRates(null);
+        setExchangeRatesError(data.error || "Exchange rates unavailable");
+        return;
+      }
+      if (data && Number(data.idrPerUsd) > 0 && Number(data.idrPerCny) > 0) {
+        setExchangeRates(sanitizeExchangeRatesConfig(data));
+        setExchangeRatesError(null);
+      } else {
+        setExchangeRates(null);
+        setExchangeRatesError("Invalid exchange rate configuration");
+      }
+    } catch {
+      setExchangeRatesError(
+        language === "zh"
+          ? "无法连接汇率服务"
+          : language === "en"
+            ? "Failed to connect to exchange rate service"
+            : "Gagal terhubung ke layanan kurs mata uang"
+      );
+    }
+  };
+
+  useEffect(() => {
+    refreshExchangeRates();
+    const onRatesUpdated = () => {
+      refreshExchangeRates();
+    };
+    window.addEventListener("sj-exchange-rates-updated", onRatesUpdated);
+    return () => window.removeEventListener("sj-exchange-rates-updated", onRatesUpdated);
+  }, []);
+
+  useEffect(() => {
+    const onCurrencySync = (ev: Event) => {
+      const detail = (ev as CustomEvent)?.detail;
+      if (detail === "IDR" || detail === "USD" || detail === "CNY") {
+        setCurrencyState(detail);
+      }
+    };
+    window.addEventListener("sj-currency-changed", onCurrencySync);
+    return () => window.removeEventListener("sj-currency-changed", onCurrencySync);
+  }, []);
+
   const setLanguage = (lang: Language) => {
-    setLanguageState(lang);
-    try { localStorage.setItem("sj_lang", lang); } catch {}
+    // STRICT: Changing language MUST NEVER modify currency
+    const normalized = normalizeSupportedLanguage(lang, "id");
+    setLanguageState(normalized);
+    try { localStorage.setItem("sj_lang", normalized); } catch {}
   };
 
   const setCurrency = (curr: Currency) => {
-    // Jika mata uang asing dimatikan, cegah perubahan ke USD atau CNY
+    // STRICT: Changing currency MUST NEVER modify language
     if (!ENABLE_FOREIGN_CURRENCIES && curr !== "IDR") {
       return;
     }
-    setCurrencyState(curr);
-    try { localStorage.setItem("sj_currency", curr); } catch {}
+    const normalized = normalizeSupportedCurrency(curr, "IDR");
+    setCurrencyState(normalized);
+    try { localStorage.setItem("sj_currency", normalized); } catch {}
+    try { window.dispatchEvent(new CustomEvent("sj-currency-changed", { detail: normalized })); } catch {}
   };
 
   // Safe client translation translator
@@ -1199,9 +1277,21 @@ export const LanguageCurrencyProvider: React.FC<{ children: React.ReactNode }> =
     return getLocalizedAirport(code, language);
   };
 
-  // Convert USD to native currency and format beautiful outputs safely
+  // Convert USD/IDR to native currency directly from base IDR using centralized rates
   const formatPrice = (priceUSD: number): string => {
-    return formatCurrencyAmount(priceUSD, currency);
+    return formatCurrencyAmount(priceUSD, currency, exchangeRates);
+  };
+
+  const formatIDRWithMeta = (amountIDR: number) => {
+    return convertFromIDR(amountIDR, currency, exchangeRates, language);
+  };
+
+  const formatIDR = (amountIDR: number): string => {
+    const res = convertFromIDR(amountIDR, currency, exchangeRates, language);
+    if (!res.valid) {
+      return `${formatCurrencyValue(amountIDR, "IDR")} (${res.error})`;
+    }
+    return res.formatted;
   };
 
   // Update document language attribute dynamically when language changes
@@ -1218,6 +1308,11 @@ export const LanguageCurrencyProvider: React.FC<{ children: React.ReactNode }> =
       setLanguage, 
       currency, 
       setCurrency, 
+      exchangeRates,
+      exchangeRatesError,
+      refreshExchangeRates,
+      formatIDR,
+      formatIDRWithMeta,
       t, 
       formatPrice,
       getTour,

@@ -8,11 +8,12 @@ import {
   CreditCard,
   Loader2,
   MapPin,
-  Minus,
-  Plus,
   Receipt,
   ShieldCheck,
-  X
+  Lock,
+  Calendar,
+  Users,
+  Car
 } from "lucide-react";
 import { createBooking } from "../api";
 import { useLanguageCurrency } from "../LanguageCurrencyContext";
@@ -21,10 +22,14 @@ import {
   calculateMixedPrivateTourPricing,
   calculateMixedShareTourPricing,
   fetchAuthoritativePricingQuote,
-  idrToUSD,
-  formatCurrencyAmount,
   type MixedTourPricingResult
 } from "../../utils/pricingUtils";
+import { getBookingCopy, formatBookingDate } from "../../utils/bookingI18n";
+import {
+  convertFromIDR,
+  formatCurrencyValue,
+  formatExchangeRateLabel,
+} from "../../utils/exchangeRates";
 import PromoCodeInput, { PromoValidationResult } from "../../components/PromoCodeInput";
 
 interface BookingFormProps {
@@ -78,7 +83,8 @@ export default function BookingForm({
   onBack,
   onSuccess
 }: BookingFormProps) {
-  const { formatPrice, currency } = useLanguageCurrency();
+  const { language, currency, exchangeRates, exchangeRatesError } = useLanguageCurrency();
+  const c = useMemo(() => getBookingCopy(language), [language]);
 
   const isPrivate = bookingType === "private" || tourBookingType === "private" || !batch;
   const selectedDepartureDate = isPrivate
@@ -91,8 +97,8 @@ export default function BookingForm({
     ? Math.max(1, Math.min(100, Number(trip.publicPricing?.maxPax || trip.pricingConfig?.maxPax || 50)))
     : Math.max(1, Number(batch?.availableSeats || 1));
 
-  // Derive initial single-category count cleanly (never allow mixed WNI + WNA)
-  const initialSplit = (() => {
+  // Derive locked single-category count from Step 1 (NEVER mutated on Step 2, 3, or 4)
+  const lockedSplit = useMemo(() => {
     const hasExplicit =
       initialWniCount !== undefined || initialWnaCount !== undefined;
     if (hasExplicit) {
@@ -107,22 +113,15 @@ export default function BookingForm({
       nationalityType === "WNA_CHINA" ||
       nationalityType === "WNA_EUROPE";
     return isLegacyWna ? { wni: 0, wna: safeTotal } : { wni: safeTotal, wna: 0 };
-  })();
+  }, [initialWniCount, initialWnaCount, initialParticipants, maxSeatsAllowed, nationalityType]);
 
-  const [formStep, setFormStep] = useState<1 | 2 | 3>(1);
-  const [wniCount, setWniCount] = useState<number>(initialSplit.wni);
-  const [wnaCount, setWnaCount] = useState<number>(initialSplit.wna);
-  const [selectedCategory, setSelectedCategory] = useState<"WNI" | "WNA">(
-    initialSplit.wna > 0 ? "WNA" : "WNI"
-  );
-  const [pendingSwitch, setPendingSwitch] = useState<{
-    from: "WNI" | "WNA";
-    to: "WNI" | "WNA";
-    previousCount: number;
-  } | null>(null);
-  const [wnaRegion, setWnaRegion] = useState<"WNA_CHINA" | "WNA_EUROPE">(
-    nationalityType === "WNA_CHINA" ? "WNA_CHINA" : initialWnaRegion
-  );
+  // Unified 4-step flow: Step 1 is TourDetailView/BookingConfigurator; BookingForm handles Steps 2, 3, 4
+  const [formStep, setFormStep] = useState<2 | 3 | 4>(2);
+  const wniCount = lockedSplit.wni;
+  const wnaCount = lockedSplit.wna;
+  const selectedCategory: "WNI" | "WNA" = lockedSplit.wna > 0 ? "WNA" : "WNI";
+  const wnaRegion: "WNA_CHINA" | "WNA_EUROPE" =
+    nationalityType === "WNA_CHINA" ? "WNA_CHINA" : initialWnaRegion;
 
   // Traveler fields
   const [name, setName] = useState("");
@@ -136,7 +135,7 @@ export default function BookingForm({
   const [pickupLocation, setPickupLocation] = useState("");
   const [specialRequests, setSpecialRequests] = useState("");
   const [companionNames, setCompanionNames] = useState<string[]>(() =>
-    Array(Math.max(0, initialSplit.wni + initialSplit.wna - 1)).fill("")
+    Array(Math.max(0, lockedSplit.wni + lockedSplit.wna - 1)).fill("")
   );
 
   const [appliedPromo, setAppliedPromo] = useState<PromoValidationResult | null>(null);
@@ -155,7 +154,7 @@ export default function BookingForm({
   const [payLoading, setPayLoading] = useState(false);
   const [serverQuote, setServerQuote] = useState<MixedTourPricingResult | null>(null);
   const [isPricingLoading, setIsPricingLoading] = useState(false);
-  const [chosenVehicleRuleId, setChosenVehicleRuleId] = useState<string | null>(selectedVehicleRuleId || null);
+  const chosenVehicleRuleId = selectedVehicleRuleId || null;
 
   const isWniActive = selectedCategory === "WNI";
   const isWnaActive = selectedCategory === "WNA";
@@ -163,32 +162,6 @@ export default function BookingForm({
   const requiresChinaFields = isWnaActive && wnaCount > 0 && wnaRegion === "WNA_CHINA";
   const resolvedNationalityPayload: "WNI" | "WNA_CHINA" | "WNA_EUROPE" =
     isWnaActive ? wnaRegion : "WNI";
-
-  const applyCategorySwitch = (target: "WNI" | "WNA") => {
-    setSelectedCategory(target);
-    if (target === "WNI") {
-      setWnaCount(0);
-      setWniCount(mixedPricing.wniAvailable ? 1 : 0);
-    } else {
-      setWniCount(0);
-      setWnaCount(mixedPricing.wnaAvailable ? 1 : 0);
-    }
-    setPendingSwitch(null);
-  };
-
-  const handleRequestCategory = (target: "WNI" | "WNA") => {
-    if (selectedCategory === target) return;
-    const prevCount = selectedCategory === "WNI" ? wniCount : wnaCount;
-    if (prevCount > 0) {
-      setPendingSwitch({
-        from: selectedCategory,
-        to: target,
-        previousCount: prevCount
-      });
-      return;
-    }
-    applyCategorySwitch(target);
-  };
 
   // Keep companion array length synced with totalPax - 1
   useEffect(() => {
@@ -264,22 +237,29 @@ export default function BookingForm({
     return calculateMixedShareTourPricing(sanitizedTrip, batch, wniCount, wnaCount);
   }, [serverQuote, isPrivate, sanitizedTrip, batch, wniCount, wnaCount, surchargeMultiplier, selectedDepartureDate, chosenVehicleRuleId]);
 
-  // Clear stale override when user edits counts
+  // Clear stale override when Step 1 selection props change
   useEffect(() => {
     setConfirmedTotalOverrideIDR(undefined);
     setPriceChangedState(null);
-    if (wniCount !== initialSplit.wni || wnaCount !== initialSplit.wna) {
-      setChosenVehicleRuleId(null);
-    }
-  }, [wniCount, wnaCount]);
+  }, [wniCount, wnaCount, chosenVehicleRuleId]);
 
   const effectiveExpectedTotalIDR = confirmedTotalOverrideIDR ?? mixedPricing.totalPriceIDR;
 
   const formatIDR = (amountIDR: number) => {
     const safeIDR = Math.round(Number(amountIDR) || 0);
-    if (safeIDR === 0) return "Rp 0";
-    return formatPrice(idrToUSD(safeIDR), safeIDR);
+    const res = convertFromIDR(safeIDR, currency, exchangeRates, language);
+    if (!res.valid) {
+      return `${formatCurrencyValue(safeIDR, "IDR")}`;
+    }
+    return res.formatted;
   };
+
+  const activeConversionMeta = useMemo(() => {
+    const baseTotal = Math.max(0, mixedPricing.totalPriceIDR - Math.max(0, Number(appliedPromo?.discount || 0)));
+    return convertFromIDR(baseTotal, currency, exchangeRates, language);
+  }, [mixedPricing.totalPriceIDR, appliedPromo?.discount, currency, exchangeRates, language]);
+
+  const activeUnitPriceIDR = isWnaActive ? mixedPricing.wnaUnitPriceIDR : mixedPricing.wniUnitPriceIDR;
 
   const hasInvalidPricing =
     isPricingLoading ||
@@ -289,39 +269,39 @@ export default function BookingForm({
     (isWniActive && !mixedPricing.wniAvailable) ||
     (isWnaActive && !mixedPricing.wnaAvailable);
 
-  const validateStep1 = (): boolean => {
+  const validateStep2 = (): boolean => {
     if (!name.trim() || !englishName.trim() || !city.trim() || !email.trim()) {
-      setErrorMsg("Harap lengkapi Nama Lengkap, English Name, Kota/Negara, dan Email.");
+      setErrorMsg(c.errRequiredBookerFields);
       return false;
     }
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
-      setErrorMsg("Format alamat email tidak valid.");
+      setErrorMsg(c.errInvalidEmail);
       return false;
     }
     if (requiresChinaFields) {
       if (!weChatId.trim() || !xiaoHongShuId.trim()) {
-        setErrorMsg("Untuk peserta WNA China, harap lengkapi ID WeChat dan ID XiaoHongShu.");
+        setErrorMsg(c.errRequiredChinaFields);
         return false;
       }
     } else if (!whatsapp.trim()) {
-      setErrorMsg("Harap lengkapi Nomor WhatsApp aktif dengan kode negara.");
+      setErrorMsg(c.errRequiredWhatsapp);
       return false;
     }
     setErrorMsg("");
     return true;
   };
 
-  const validateStep2 = (): boolean => {
+  const validateStep3 = (): boolean => {
     if (!pickupLocation.trim()) {
-      setErrorMsg("Harap isi lokasi penjemputan (Hotel / Villa / Stasiun / Bandara).");
+      setErrorMsg(c.errRequiredPickup);
       return false;
     }
     if (hasInvalidPricing) {
-      setErrorMsg("Pastikan minimal 1 peserta dengan tarif resmi yang tersedia sudah dipilih.");
+      setErrorMsg(c.errInvalidPricing);
       return false;
     }
     if (totalPax > 1 && companionNames.some((n) => !n.trim())) {
-      setErrorMsg("Harap isi nama lengkap seluruh peserta pendamping.");
+      setErrorMsg(c.errRequiredCompanions);
       return false;
     }
     setErrorMsg("");
@@ -329,28 +309,28 @@ export default function BookingForm({
   };
 
   const handleNextStep = () => {
-    if (formStep === 1 && validateStep1()) {
-      setFormStep(2);
-      window.scrollTo({ top: 0, behavior: "smooth" });
-    } else if (formStep === 2 && validateStep2()) {
+    if (formStep === 2 && validateStep2()) {
       setFormStep(3);
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    } else if (formStep === 3 && validateStep3()) {
+      setFormStep(4);
       window.scrollTo({ top: 0, behavior: "smooth" });
     }
   };
 
   const handleSubmit = async (e?: React.FormEvent, overrideExpectedIDR?: number) => {
     if (e) e.preventDefault();
-    if (!validateStep1()) {
-      setFormStep(1);
-      return;
-    }
     if (!validateStep2()) {
       setFormStep(2);
       return;
     }
+    if (!validateStep3()) {
+      setFormStep(3);
+      return;
+    }
 
     if (mixedPricing.requiresVehicleSelection) {
-      setErrorMsg("Silakan pilih kendaraan terlebih dahulu untuk jumlah peserta ini.");
+      setErrorMsg(c.errVehicleRequired);
       return;
     }
 
@@ -373,9 +353,14 @@ export default function BookingForm({
         bookingType: isPrivate ? "private" : "shared",
         tourBookingType: isPrivate ? "private" : "shared",
         departureDate: selectedDepartureDate,
+        // Customer's independent language & currency selections (server builds immutable snapshot)
+        language,
+        currency,
         ...(effectiveVehicleRuleId ? { selectedVehicleRuleId: effectiveVehicleRuleId } : {}),
         ...(effectiveVehicleName ? { selectedVehicleName: effectiveVehicleName } : {}),
         details: {
+          language,
+          currency,
           ...(effectiveVehicleRuleId ? { selectedVehicleRuleId: effectiveVehicleRuleId } : {}),
           ...(effectiveVehicleName ? { vehicleName: effectiveVehicleName, selectedVehicleName: effectiveVehicleName } : {})
         },
@@ -414,6 +399,8 @@ export default function BookingForm({
           specialRequests: specialRequests.trim(),
           paymentMethod: "OJIRE_GATEWAY",
           nationalityType: resolvedNationalityPayload,
+          language,
+          currency,
           wniCount,
           wnaCount,
           wnaRegion: wnaCount > 0 ? wnaRegion : undefined,
@@ -561,6 +548,14 @@ export default function BookingForm({
       Number(summaryBooking.baseAmount) > 0
         ? Number(summaryBooking.baseAmount)
         : Number(summaryBooking.totalPriceIDR || mixedPricing.totalPriceIDR || 0);
+    const bookedCurrency = (summaryBooking.currency || currency || "IDR") as "IDR" | "USD" | "CNY";
+    const bookedRate = Number(summaryBooking.exchangeRate || 0);
+    const displayConvertedFinal =
+      bookedCurrency !== "IDR" && bookedRate > 0
+        ? formatCurrencyValue(finalAmountIDR / bookedRate, bookedCurrency)
+        : bookedCurrency !== "IDR"
+          ? formatIDR(finalAmountIDR)
+          : null;
 
     return (
       <div className="space-y-6 pb-16 max-w-xl mx-auto" id="booking-summary-module">
@@ -571,10 +566,10 @@ export default function BookingForm({
             className="inline-flex items-center gap-1.5 min-h-[40px] px-3.5 py-2 rounded-xl bg-white border border-gray-200 text-xs font-bold text-gray-700 hover:border-[#315B4F] cursor-pointer"
           >
             <ArrowLeft className="w-4 h-4 text-[#315B4F]" />
-            <span>Ubah Data</span>
+            <span>{c.editDetailsButton}</span>
           </button>
           <span className="text-xs font-semibold text-[#315B4F]">
-            Menunggu Pembayaran
+            {c.awaitingPayment}
           </span>
         </div>
 
@@ -583,27 +578,27 @@ export default function BookingForm({
             <div className="w-12 h-12 rounded-2xl bg-[#F4F7F5] text-[#315B4F] flex items-center justify-center mx-auto">
               <Receipt className="w-6 h-6" />
             </div>
-            <h2 className="text-xl font-bold text-gray-900">Ringkasan Pembayaran</h2>
+            <h2 className="text-xl font-bold text-gray-900">{c.paymentSummaryTitle}</h2>
             <p className="text-xs text-gray-500">
-              Kode Booking: <strong className="text-gray-900 tabular-nums">{summaryBooking.bookingCode || summaryBooking.id}</strong>
+              {c.bookingCodeLabel}: <strong className="text-gray-900 tabular-nums">{summaryBooking.bookingCode || summaryBooking.id}</strong>
             </p>
           </div>
 
           <dl className="space-y-2.5 text-sm">
             <div className="flex justify-between gap-3">
-              <dt className="text-gray-500">Paket</dt>
+              <dt className="text-gray-500">{c.packageLabel}</dt>
               <dd className="font-semibold text-gray-900 text-right">{trip.title}</dd>
             </div>
             <div className="flex justify-between gap-3">
-              <dt className="text-gray-500">Tamu Utama</dt>
+              <dt className="text-gray-500">{c.leadGuestLabel}</dt>
               <dd className="font-semibold text-gray-900 text-right">{name}</dd>
             </div>
             <div className="flex justify-between gap-3">
-              <dt className="text-gray-500">Tanggal</dt>
-              <dd className="font-semibold text-gray-900 tabular-nums">{formatDateID(selectedDepartureDate)}</dd>
+              <dt className="text-gray-500">{c.summaryDate}</dt>
+              <dd className="font-semibold text-gray-900 tabular-nums">{formatBookingDate(selectedDepartureDate, language)}</dd>
             </div>
             <div className="flex justify-between gap-3">
-              <dt className="text-gray-500">Peserta</dt>
+              <dt className="text-gray-500">{c.summaryTotalParticipants}</dt>
               <dd className="font-semibold text-gray-900 tabular-nums">
                 {[
                   (snap.wniCount ?? wniCount) > 0 ? `${snap.wniCount ?? wniCount} WNI` : null,
@@ -611,38 +606,46 @@ export default function BookingForm({
                 ].filter(Boolean).join(" + ")}
               </dd>
             </div>
+            {bookedCurrency !== "IDR" && bookedRate > 0 && (
+              <div className="flex justify-between gap-3">
+                <dt className="text-gray-500">{c.reviewExchangeRateUsed}</dt>
+                <dd className="font-semibold text-gray-900 tabular-nums">
+                  {formatExchangeRateLabel(bookedCurrency, bookedRate)}
+                </dd>
+              </div>
+            )}
           </dl>
 
           <div className="rounded-xl bg-[#1A312A] text-white p-5 space-y-2.5">
             <div className="flex justify-between text-xs text-white/80">
-              <span>Total Harga Paket</span>
-              <span className="font-semibold tabular-nums">Rp {savedBase.toLocaleString("id-ID")}</span>
+              <span>{c.packageTotalLabel}</span>
+              <span className="font-semibold tabular-nums">{formatCurrencyValue(savedBase, "IDR")}</span>
             </div>
             {Number(summaryBooking.discount || 0) > 0 && (
               <div className="flex justify-between text-xs text-[#FFEC8C]">
-                <span>Diskon Promo {summaryBooking.promoCode ? `(${summaryBooking.promoCode})` : ""}</span>
+                <span>{c.promoDiscountLabel} {summaryBooking.promoCode ? `(${summaryBooking.promoCode})` : ""}</span>
                 <span className="font-semibold tabular-nums">
-                  - Rp {Number(summaryBooking.discount).toLocaleString("id-ID")}
+                  - {formatCurrencyValue(Number(summaryBooking.discount), "IDR")}
                 </span>
               </div>
             )}
             <div className="flex justify-between text-xs text-white/80">
-              <span>Kode Unik Verifikasi</span>
+              <span>{c.uniqueCodeLabel}</span>
               <span className="font-semibold text-[#FFEC8C] tabular-nums">
-                + Rp {Number(summaryBooking.uniqueCode || 0).toLocaleString("id-ID")}
+                + {formatCurrencyValue(Number(summaryBooking.uniqueCode || 0), "IDR")}
               </span>
             </div>
             <div className="flex justify-between items-baseline pt-3 border-t border-white/15">
               <span className="text-xs font-bold uppercase tracking-wider text-white/90">
-                Total Bayar
+                {c.totalPayableLabel}
               </span>
               <div className="text-right">
                 <span className="text-xl font-bold text-[#FFEC8C] tabular-nums block">
-                  Rp {finalAmountIDR.toLocaleString("id-ID")}
+                  {displayConvertedFinal || formatCurrencyValue(finalAmountIDR, "IDR")}
                 </span>
-                {currency !== "IDR" && (
+                {bookedCurrency !== "IDR" && (
                   <span className="text-[11px] text-white/70 tabular-nums">
-                    {formatCurrencyAmount(finalAmountIDR, currency)}
+                    {formatCurrencyValue(finalAmountIDR, "IDR")}
                   </span>
                 )}
               </div>
@@ -665,12 +668,12 @@ export default function BookingForm({
             {payLoading ? (
               <>
                 <Loader2 className="w-4 h-4 animate-spin" />
-                <span>Menghubungkan ke Pembayaran...</span>
+                <span>{c.connectingPayment}</span>
               </>
             ) : (
               <>
                 <CreditCard className="w-4 h-4" />
-                <span>Bayar Rp {finalAmountIDR.toLocaleString("id-ID")}</span>
+                <span>{c.payButtonLabel(formatCurrencyValue(finalAmountIDR, "IDR"))}</span>
                 <ArrowRight className="w-4 h-4" />
               </>
             )}
@@ -686,7 +689,7 @@ export default function BookingForm({
               }}
               className="text-xs font-medium text-gray-600 hover:text-[#315B4F] cursor-pointer"
             >
-              Cek status pemesanan nanti
+              {c.checkStatusLater}
             </button>
           </div>
         </div>
@@ -694,10 +697,11 @@ export default function BookingForm({
     );
   }
 
-  const steps: Array<{ num: 1 | 2 | 3; label: string }> = [
-    { num: 1, label: "Data Pemesan" },
-    { num: 2, label: "Lokasi & Peserta" },
-    { num: 3, label: "Konfirmasi" }
+  const steps: Array<{ num: 1 | 2 | 3 | 4; label: string }> = [
+    { num: 1, label: c.steps.step1 },
+    { num: 2, label: c.steps.step2 },
+    { num: 3, label: c.steps.step3 },
+    { num: 4, label: c.steps.step4 }
   ];
 
   const promoDiscount = Math.max(0, Number(appliedPromo?.discount || 0));
@@ -714,30 +718,34 @@ export default function BookingForm({
           className="inline-flex items-center gap-1.5 min-h-[42px] px-4 py-2 rounded-xl bg-white border border-gray-200 hover:border-[#315B4F] text-xs sm:text-sm font-semibold text-gray-700 cursor-pointer transition-colors"
         >
           <ArrowLeft className="w-4 h-4 text-[#315B4F]" />
-          <span>Kembali ke Detail Paket</span>
+          <span>{c.backToStep1}</span>
         </button>
 
         <span className="hidden sm:inline-flex items-center gap-1.5 text-xs text-gray-500">
           <ShieldCheck className="w-4 h-4 text-[#315B4F]" />
-          Harga diverifikasi otomatis oleh server
+          {c.serverVerifiedBadge}
         </span>
       </div>
 
-      {/* Clean Stepped Progress Indicator */}
-      <nav aria-label="Tahapan pemesanan" className="bg-white rounded-2xl border border-[#E2E8E5] p-3 sm:p-4">
-        <ol className="grid grid-cols-3 gap-2">
+      {/* Unified 4-Step Progress Indicator */}
+      <nav aria-label={c.steps.stepOf4(formStep)} className="bg-white rounded-2xl border border-[#E2E8E5] p-3 sm:p-4">
+        <ol className="grid grid-cols-4 gap-1.5 sm:gap-2">
           {steps.map((s) => {
             const isActive = formStep === s.num;
-            const isDone = formStep > s.num;
+            const isDone = s.num < formStep;
             return (
               <li key={s.num}>
                 <button
                   type="button"
                   onClick={() => {
-                    if (s.num < formStep) setFormStep(s.num);
+                    if (s.num === 1) {
+                      onBack();
+                    } else if (s.num < formStep) {
+                      setFormStep(s.num as 2 | 3 | 4);
+                    }
                   }}
                   disabled={s.num > formStep}
-                  className={`w-full flex items-center justify-center sm:justify-start gap-2 px-2 py-2 rounded-xl text-xs sm:text-sm font-semibold transition-colors ${
+                  className={`w-full flex items-center justify-center sm:justify-start gap-1.5 sm:gap-2 px-2 py-2 rounded-xl text-[11px] sm:text-xs font-semibold transition-colors ${
                     isActive
                       ? "bg-[#315B4F] text-white"
                       : isDone
@@ -746,7 +754,7 @@ export default function BookingForm({
                   }`}
                 >
                   <span
-                    className={`w-6 h-6 rounded-full text-[11px] font-bold flex items-center justify-center shrink-0 tabular-nums ${
+                    className={`w-5 h-5 sm:w-6 sm:h-6 rounded-full text-[10px] sm:text-[11px] font-bold flex items-center justify-center shrink-0 tabular-nums ${
                       isActive
                         ? "bg-[#FFEC8C] text-[#1A312A]"
                         : isDone
@@ -764,6 +772,13 @@ export default function BookingForm({
         </ol>
       </nav>
 
+      {exchangeRatesError && currency !== "IDR" && (
+        <div className="rounded-xl bg-amber-50 border border-amber-200 px-4 py-3 text-xs text-amber-900 flex items-center gap-2">
+          <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0" />
+          <span>{c.rateUnavailableBanner(currency)}</span>
+        </div>
+      )}
+
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         {/* Left/Main Form Steps */}
         <form onSubmit={handleSubmit} className="lg:col-span-7 xl:col-span-8 space-y-5">
@@ -779,10 +794,10 @@ export default function BookingForm({
                 <div className="flex items-start gap-2.5 text-sm text-amber-900">
                   <AlertTriangle className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
                   <div className="space-y-1">
-                    <p className="font-bold">Harga Paket Diperbarui</p>
+                    <p className="font-bold">{c.errPriceChangedTitle}</p>
                     <p className="text-xs">{priceChangedState.message}</p>
                     <p className="text-xs font-bold tabular-nums">
-                      Total Terbaru: Rp {priceChangedState.serverTotalIDR.toLocaleString("id-ID")}
+                      {c.reviewFinalTotal}: {formatIDR(priceChangedState.serverTotalIDR)}
                     </p>
                   </div>
                 </div>
@@ -796,25 +811,23 @@ export default function BookingForm({
                   }}
                   className="min-h-[42px] px-4 py-2 rounded-xl bg-[#315B4F] text-white text-xs font-bold hover:bg-[#24453c] cursor-pointer"
                 >
-                  Setuju &amp; Lanjutkan dengan Harga Terbaru
+                  {c.errPriceChangedAccept}
                 </button>
               </div>
             )}
 
-            {/* STEP 1: DATA PEMESAN */}
-            {formStep === 1 && (
+            {/* STEP 2: DATA PEMESAN */}
+            {formStep === 2 && (
               <div className="space-y-5">
                 <div className="border-b border-gray-100 pb-3">
-                  <h2 className="text-lg font-bold text-gray-900">1. Data Pemesan Utama</h2>
-                  <p className="text-xs text-gray-500 mt-0.5">
-                    Digunakan untuk penerbitan invoice, e-voucher, dan koordinasi penjemputan.
-                  </p>
+                  <h2 className="text-lg font-bold text-gray-900">{c.step2Title}</h2>
+                  <p className="text-xs text-gray-500 mt-0.5">{c.step2Subtitle}</p>
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div className="space-y-1.5">
                     <label htmlFor="book-fullName" className="text-xs font-semibold text-gray-700 block">
-                      Nama Lengkap <span className="text-rose-500">*</span>
+                      {c.fullNameLabel} <span className="text-rose-500">*</span>
                     </label>
                     <input
                       id="book-fullName"
@@ -822,14 +835,14 @@ export default function BookingForm({
                       required
                       value={name}
                       onChange={(e) => setName(e.target.value)}
-                      placeholder={requiresChinaFields ? "Sesuai paspor / Hanzi" : "Sesuai KTP / Paspor"}
+                      placeholder={requiresChinaFields ? c.fullNamePlaceholderChina : c.fullNamePlaceholder}
                       className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm focus:outline-none focus:ring-2 focus:ring-[#315B4F]/30 focus:border-[#315B4F]"
                     />
                   </div>
 
                   <div className="space-y-1.5">
                     <label htmlFor="book-englishName" className="text-xs font-semibold text-gray-700 block">
-                      English Name / Pinyin <span className="text-rose-500">*</span>
+                      {c.englishNameLabel} <span className="text-rose-500">*</span>
                     </label>
                     <input
                       id="book-englishName"
@@ -837,7 +850,7 @@ export default function BookingForm({
                       required
                       value={englishName}
                       onChange={(e) => setEnglishName(e.target.value)}
-                      placeholder="Contoh: BUDI SANTOSO"
+                      placeholder={c.englishNamePlaceholder}
                       className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm focus:outline-none focus:ring-2 focus:ring-[#315B4F]/30 focus:border-[#315B4F]"
                     />
                   </div>
@@ -846,7 +859,7 @@ export default function BookingForm({
                     <>
                       <div className="space-y-1.5">
                         <label htmlFor="book-weChatId" className="text-xs font-semibold text-gray-700 block">
-                          WeChat ID <span className="text-rose-500">*</span>
+                          {c.weChatLabel} <span className="text-rose-500">*</span>
                         </label>
                         <input
                           id="book-weChatId"
@@ -854,14 +867,14 @@ export default function BookingForm({
                           required
                           value={weChatId}
                           onChange={(e) => setWeChatId(e.target.value)}
-                          placeholder="ID WeChat aktif"
+                          placeholder={c.weChatPlaceholder}
                           className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm focus:outline-none focus:ring-2 focus:ring-[#315B4F]/30 focus:border-[#315B4F]"
                         />
                       </div>
 
                       <div className="space-y-1.5">
                         <label htmlFor="book-redId" className="text-xs font-semibold text-gray-700 block">
-                          XiaoHongShu ID (Red ID) <span className="text-rose-500">*</span>
+                          {c.redIdLabel} <span className="text-rose-500">*</span>
                         </label>
                         <input
                           id="book-redId"
@@ -869,7 +882,7 @@ export default function BookingForm({
                           required
                           value={xiaoHongShuId}
                           onChange={(e) => setXiaoHongShuId(e.target.value)}
-                          placeholder="ID XiaoHongShu aktif"
+                          placeholder={c.redIdPlaceholder}
                           className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm focus:outline-none focus:ring-2 focus:ring-[#315B4F]/30 focus:border-[#315B4F]"
                         />
                       </div>
@@ -878,7 +891,7 @@ export default function BookingForm({
 
                   <div className="space-y-1.5">
                     <label htmlFor="book-city" className="text-xs font-semibold text-gray-700 block">
-                      Kota / Negara Domisili <span className="text-rose-500">*</span>
+                      {c.cityLabel} <span className="text-rose-500">*</span>
                     </label>
                     <input
                       id="book-city"
@@ -886,14 +899,14 @@ export default function BookingForm({
                       required
                       value={city}
                       onChange={(e) => setCity(e.target.value)}
-                      placeholder={wnaCount > 0 ? "Contoh: Singapore / Paris" : "Contoh: Surabaya"}
+                      placeholder={wnaCount > 0 ? c.cityPlaceholderIntl : c.cityPlaceholderId}
                       className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm focus:outline-none focus:ring-2 focus:ring-[#315B4F]/30 focus:border-[#315B4F]"
                     />
                   </div>
 
                   <div className="space-y-1.5">
                     <label htmlFor="book-whatsapp" className="text-xs font-semibold text-gray-700 block">
-                      No. WhatsApp Aktif {!requiresChinaFields && <span className="text-rose-500">*</span>}
+                      {c.whatsappLabel} {!requiresChinaFields && <span className="text-rose-500">*</span>}
                     </label>
                     <input
                       id="book-whatsapp"
@@ -908,7 +921,7 @@ export default function BookingForm({
 
                   <div className="space-y-1.5 sm:col-span-2">
                     <label htmlFor="book-email" className="text-xs font-semibold text-gray-700 block">
-                      Alamat Email <span className="text-rose-500">*</span>
+                      {c.emailLabel} <span className="text-rose-500">*</span>
                     </label>
                     <input
                       id="book-email"
@@ -916,39 +929,44 @@ export default function BookingForm({
                       required
                       value={email}
                       onChange={(e) => setEmail(e.target.value)}
-                      placeholder="nama@email.com"
+                      placeholder={c.emailPlaceholder}
                       className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm focus:outline-none focus:ring-2 focus:ring-[#315B4F]/30 focus:border-[#315B4F]"
                     />
                   </div>
                 </div>
 
-                <div className="pt-2 flex justify-end">
+                <div className="pt-2 flex flex-col-reverse sm:flex-row justify-between gap-3">
+                  <button
+                    type="button"
+                    onClick={onBack}
+                    className="min-h-[46px] px-5 py-2.5 rounded-xl border border-gray-300 text-sm font-semibold text-gray-700 hover:bg-gray-50 cursor-pointer"
+                  >
+                    {c.backButton}
+                  </button>
                   <button
                     type="button"
                     onClick={handleNextStep}
                     className="w-full sm:w-auto min-h-[46px] px-6 py-2.5 rounded-xl bg-[#315B4F] hover:bg-[#24453c] text-white text-sm font-bold inline-flex items-center justify-center gap-2 cursor-pointer"
                   >
-                    <span>Lanjut ke Lokasi &amp; Peserta</span>
+                    <span>{c.continueToStep3}</span>
                     <ArrowRight className="w-4 h-4" />
                   </button>
                 </div>
               </div>
             )}
 
-            {/* STEP 2: LOKASI & PESERTA */}
-            {formStep === 2 && (
-              <div className="space-y-5">
+            {/* STEP 3: LOKASI PENJEMPUTAN — STRICTLY READ-ONLY PARTICIPANT/DATE/PRICE SUMMARY */}
+            {formStep === 3 && (
+              <div className="space-y-5" data-testid="booking-step-3-pickup">
                 <div className="border-b border-gray-100 pb-3">
-                  <h2 className="text-lg font-bold text-gray-900">2. Lokasi Penjemputan &amp; Peserta</h2>
-                  <p className="text-xs text-gray-500 mt-0.5">
-                    Lengkapi titik penjemputan dan daftar nama peserta pendamping.
-                  </p>
+                  <h2 className="text-lg font-bold text-gray-900">{c.step3Title}</h2>
+                  <p className="text-xs text-gray-500 mt-0.5">{c.step3Subtitle}</p>
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div className="space-y-1.5 sm:col-span-2">
                     <label htmlFor="book-pickupLocation" className="text-xs font-semibold text-gray-700 block">
-                      Lokasi Penjemputan <span className="text-rose-500">*</span>
+                      {c.pickupLabel} <span className="text-rose-500">*</span>
                     </label>
                     <div className="relative">
                       <MapPin className="w-4 h-4 text-[#315B4F] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -958,7 +976,7 @@ export default function BookingForm({
                         required
                         value={pickupLocation}
                         onChange={(e) => setPickupLocation(e.target.value)}
-                        placeholder="Contoh: Hotel Santika Malang / Bandara Juanda T2"
+                        placeholder={c.pickupPlaceholder}
                         className="w-full min-h-[44px] pl-10 pr-3.5 py-2.5 rounded-xl border border-gray-300 text-sm focus:outline-none focus:ring-2 focus:ring-[#315B4F]/30 focus:border-[#315B4F]"
                       />
                     </div>
@@ -966,233 +984,91 @@ export default function BookingForm({
 
                   <div className="space-y-1.5">
                     <label htmlFor="book-flightNumber" className="text-xs font-semibold text-gray-700 block">
-                      Nomor Penerbangan (Opsional)
+                      {c.flightLabel}
                     </label>
                     <input
                       id="book-flightNumber"
                       type="text"
                       value={flightNumber}
                       onChange={(e) => setFlightNumber(e.target.value)}
-                      placeholder="Contoh: GA412"
+                      placeholder={c.flightPlaceholder}
                       className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm focus:outline-none focus:ring-2 focus:ring-[#315B4F]/30 focus:border-[#315B4F]"
                     />
                   </div>
 
                   <div className="space-y-1.5">
                     <label htmlFor="book-specialRequests" className="text-xs font-semibold text-gray-700 block">
-                      Catatan Khusus (Opsional)
+                      {c.notesLabel}
                     </label>
                     <input
                       id="book-specialRequests"
                       type="text"
                       value={specialRequests}
                       onChange={(e) => setSpecialRequests(e.target.value)}
-                      placeholder="Preferensi makanan, kursi bayi, dll."
+                      placeholder={c.notesPlaceholder}
                       className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm focus:outline-none focus:ring-2 focus:ring-[#315B4F]/30 focus:border-[#315B4F]"
                     />
                   </div>
                 </div>
 
-                {/* Mutually exclusive WNI / WNA selection */}
-                <div className="pt-4 border-t border-gray-100 space-y-3">
-                  <div>
-                    <p className="text-xs font-bold text-gray-800">Kategori &amp; Jumlah Peserta</p>
-                    <p className="text-[11px] text-gray-500 mt-0.5">
-                      Hanya satu kategori (WNI atau WNA) yang dapat aktif dalam satu pemesanan.
-                    </p>
-                  </div>
-                  <div role="radiogroup" aria-label="Pilih kategori peserta" className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    {/* WNI */}
-                    <div
-                      role="radio"
-                      aria-checked={isWniActive}
-                      tabIndex={0}
-                      onClick={() => handleRequestCategory("WNI")}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter" || e.key === " ") {
-                          e.preventDefault();
-                          handleRequestCategory("WNI");
-                        }
-                      }}
-                      className={`rounded-xl border-2 p-3 flex items-center justify-between gap-2 transition-all cursor-pointer ${
-                        isWniActive
-                          ? "border-[#315B4F] bg-[#F6FAF8]"
-                          : "border-gray-200 bg-gray-50/80 opacity-55 hover:opacity-80"
-                      }`}
-                    >
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <span
-                          className={`w-4 h-4 rounded-full border-2 flex items-center justify-center shrink-0 ${
-                            isWniActive ? "border-[#315B4F] bg-white" : "border-gray-300 bg-white"
-                          }`}
-                        >
-                          {isWniActive && <span className="w-2 h-2 rounded-full bg-[#315B4F]" />}
-                        </span>
-                        <div className="min-w-0">
-                          <p className="text-xs font-bold text-gray-900">WNI</p>
-                          <p className="text-[11px] text-gray-500 tabular-nums truncate">
-                            {isWniActive && mixedPricing.wniAvailable && mixedPricing.wniUnitPriceIDR > 0
-                              ? `${formatIDR(mixedPricing.wniUnitPriceIDR)}/pax`
-                              : isWnaActive
-                                ? "Nonaktif"
-                                : mixedPricing.wniAvailable
-                                  ? "Tersedia"
-                                  : "Belum tersedia"}
-                          </p>
-                        </div>
-                      </div>
-                      <div
-                        className={`flex items-center gap-2 ${!isWniActive ? "pointer-events-none" : ""}`}
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        <button
-                          type="button"
-                          aria-label="Kurangi peserta WNI"
-                          onClick={() => setWniCount((v) => Math.max(0, v - 1))}
-                          disabled={!isWniActive || wniCount <= 0}
-                          className="w-9 h-9 rounded-lg border border-gray-300 bg-white flex items-center justify-center disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer"
-                        >
-                          <Minus className="w-3.5 h-3.5" />
-                        </button>
-                        <span className={`w-6 text-center text-sm font-bold tabular-nums ${isWniActive ? "text-gray-900" : "text-gray-400"}`}>
-                          {isWniActive ? wniCount : 0}
-                        </span>
-                        <button
-                          type="button"
-                          aria-label="Tambah peserta WNI"
-                          onClick={() => {
-                            if (!isWniActive) return;
-                            setWnaCount(0);
-                            setWniCount((v) => Math.min(maxSeatsAllowed, v + 1));
-                          }}
-                          disabled={!isWniActive || !mixedPricing.wniAvailable || wniCount >= maxSeatsAllowed}
-                          className="w-9 h-9 rounded-lg bg-[#315B4F] text-white flex items-center justify-center disabled:bg-gray-200 disabled:text-gray-400 disabled:cursor-not-allowed cursor-pointer"
-                        >
-                          <Plus className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
+                {/* READ-ONLY LOCKED SUMMARY (NO +/- buttons, NO category toggles, NO vehicle switchers!) */}
+                <div
+                  className="rounded-xl border border-[#DCE5E0] bg-[#F6FAF8] p-4 space-y-3"
+                  data-testid="step3-locked-summary"
+                >
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Lock className="w-4 h-4 text-[#315B4F] shrink-0" />
+                      <p className="text-xs font-bold text-[#1A312A]">{c.lockedConfigTitle}</p>
                     </div>
-
-                    {/* WNA */}
-                    <div
-                      role="radio"
-                      aria-checked={isWnaActive}
-                      tabIndex={0}
-                      onClick={() => handleRequestCategory("WNA")}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter" || e.key === " ") {
-                          e.preventDefault();
-                          handleRequestCategory("WNA");
-                        }
-                      }}
-                      className={`rounded-xl border-2 p-3 flex items-center justify-between gap-2 transition-all cursor-pointer ${
-                        isWnaActive
-                          ? "border-[#315B4F] bg-[#F6FAF8]"
-                          : "border-gray-200 bg-gray-50/80 opacity-55 hover:opacity-80"
-                      }`}
+                    <button
+                      type="button"
+                      onClick={onBack}
+                      data-testid="step3-edit-in-step1"
+                      className="text-xs font-bold text-[#315B4F] underline underline-offset-2 hover:text-[#1A312A] cursor-pointer text-left sm:text-right"
                     >
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <span
-                          className={`w-4 h-4 rounded-full border-2 flex items-center justify-center shrink-0 ${
-                            isWnaActive ? "border-[#315B4F] bg-white" : "border-gray-300 bg-white"
-                          }`}
-                        >
-                          {isWnaActive && <span className="w-2 h-2 rounded-full bg-[#315B4F]" />}
-                        </span>
-                        <div className="min-w-0">
-                          <p className="text-xs font-bold text-gray-900">WNA</p>
-                          <p className="text-[11px] text-gray-500 tabular-nums truncate">
-                            {isWnaActive && mixedPricing.wnaAvailable && mixedPricing.wnaUnitPriceIDR > 0
-                              ? `${formatIDR(mixedPricing.wnaUnitPriceIDR)}/pax`
-                              : isWniActive
-                                ? "Nonaktif"
-                                : mixedPricing.wnaAvailable
-                                  ? "Tersedia"
-                                  : "Belum tersedia"}
-                          </p>
-                        </div>
-                      </div>
-                      <div
-                        className={`flex items-center gap-2 ${!isWnaActive ? "pointer-events-none" : ""}`}
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        <button
-                          type="button"
-                          aria-label="Kurangi peserta WNA"
-                          onClick={() => setWnaCount((v) => Math.max(0, v - 1))}
-                          disabled={!isWnaActive || wnaCount <= 0}
-                          className="w-9 h-9 rounded-lg border border-gray-300 bg-white flex items-center justify-center disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer"
-                        >
-                          <Minus className="w-3.5 h-3.5" />
-                        </button>
-                        <span className={`w-6 text-center text-sm font-bold tabular-nums ${isWnaActive ? "text-gray-900" : "text-gray-400"}`}>
-                          {isWnaActive ? wnaCount : 0}
-                        </span>
-                        <button
-                          type="button"
-                          aria-label="Tambah peserta WNA"
-                          onClick={() => {
-                            if (!isWnaActive) return;
-                            setWniCount(0);
-                            setWnaCount((v) => Math.min(maxSeatsAllowed, v + 1));
-                          }}
-                          disabled={!isWnaActive || !mixedPricing.wnaAvailable || wnaCount >= maxSeatsAllowed}
-                          className="w-9 h-9 rounded-lg bg-[#315B4F] text-white flex items-center justify-center disabled:bg-gray-200 disabled:text-gray-400 disabled:cursor-not-allowed cursor-pointer"
-                        >
-                          <Plus className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    </div>
+                      {c.editInStep1Button}
+                    </button>
                   </div>
-                </div>
 
-                {/* Alternative Vehicle Selection when >1 confirmed vehicle matches pax count */}
-                {isPrivate &&
-                  mixedPricing.availableVehicleOptions &&
-                  mixedPricing.availableVehicleOptions.length > 1 && (
-                    <div className="pt-4 border-t border-gray-100 space-y-2.5">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs pt-1 border-t border-[#DCE5E0]">
+                    <div className="flex items-start gap-2">
+                      <Calendar className="w-4 h-4 text-[#315B4F] shrink-0 mt-0.5" />
                       <div>
-                        <p className="text-xs font-bold text-gray-800">Pilih Kendaraan</p>
-                        <p className="text-[11px] text-gray-500">
-                          Tersedia beberapa pilihan armada untuk {totalPax} peserta. Pilih salah satu kendaraan untuk menentukan tarif final.
+                        <p className="text-gray-500">{c.summaryDate}</p>
+                        <p className="font-bold text-gray-900">{formatBookingDate(selectedDepartureDate, language)}</p>
+                      </div>
+                    </div>
+                    <div className="flex items-start gap-2">
+                      <Users className="w-4 h-4 text-[#315B4F] shrink-0 mt-0.5" />
+                      <div>
+                        <p className="text-gray-500">{c.reviewParticipants}</p>
+                        <p className="font-bold text-gray-900">
+                          {isWnaActive ? "WNA" : "WNI"} · {totalPax} {c.paxUnit}
                         </p>
                       </div>
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                        {mixedPricing.availableVehicleOptions.map((opt) => {
-                          const isChosen = (mixedPricing.selectedVehicleRuleId || chosenVehicleRuleId) === opt.id;
-                          return (
-                            <button
-                              key={opt.id}
-                              type="button"
-                              onClick={() => setChosenVehicleRuleId(opt.id)}
-                              className={`text-left p-3 rounded-xl border-2 transition-all cursor-pointer ${
-                                isChosen
-                                  ? "border-[#315B4F] bg-[#F6FAF8]"
-                                  : "border-gray-200 bg-white hover:border-[#315B4F]/60"
-                              }`}
-                            >
-                              <div className="flex items-center justify-between gap-2">
-                                <span className="text-xs font-bold text-gray-900">{opt.name}</span>
-                                <span className="text-xs font-bold text-[#315B4F] tabular-nums">
-                                  {formatIDR(opt.totalSellingIDR)}
-                                </span>
-                              </div>
-                              <div className="flex items-center justify-between text-[11px] text-gray-500 mt-0.5">
-                                <span>{opt.minPax}–{opt.maxPax} peserta</span>
-                                <span className="tabular-nums">{formatIDR(opt.pricePerPersonIDR)}/pax</span>
-                              </div>
-                            </button>
-                          );
-                        })}
-                      </div>
                     </div>
-                  )}
+                    {(mixedPricing.selectedVehicleName || selectedVehicleName) && (
+                      <div className="flex items-start gap-2">
+                        <Car className="w-4 h-4 text-[#315B4F] shrink-0 mt-0.5" />
+                        <div>
+                          <p className="text-gray-500">{c.reviewVehicle}</p>
+                          <p className="font-bold text-gray-900">
+                            {mixedPricing.selectedVehicleName || selectedVehicleName}
+                          </p>
+                        </div>
+                      </div>
+                    )}
+                  </div>
 
-                {/* Companion Names */}
+                  <p className="text-[11px] text-gray-500">{c.lockedConfigHint}</p>
+                </div>
+
+                {/* Companion Names (identity only — count is locked from Step 1) */}
                 {totalPax > 1 && (
-                  <div className="pt-4 border-t border-gray-100 space-y-3">
+                  <div className="pt-3 border-t border-gray-100 space-y-3">
                     <p className="text-xs font-bold text-gray-800">
-                      Nama Peserta Pendamping ({totalPax - 1} orang)
+                      {c.companionsTitle(totalPax - 1)}
                     </p>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                       {companionNames.map((cName, idx) => (
@@ -1207,7 +1083,7 @@ export default function BookingForm({
                             updated[idx] = e.target.value;
                             setCompanionNames(updated);
                           }}
-                          placeholder={`Nama lengkap peserta #${idx + 2}`}
+                          placeholder={c.companionPlaceholder(idx + 2)}
                           className="w-full min-h-[42px] px-3.5 py-2 rounded-xl border border-gray-300 text-sm focus:outline-none focus:ring-2 focus:ring-[#315B4F]/30 focus:border-[#315B4F]"
                         />
                       ))}
@@ -1218,70 +1094,134 @@ export default function BookingForm({
                 <div className="pt-2 flex flex-col-reverse sm:flex-row justify-between gap-3">
                   <button
                     type="button"
-                    onClick={() => setFormStep(1)}
+                    onClick={() => setFormStep(2)}
                     className="min-h-[46px] px-5 py-2.5 rounded-xl border border-gray-300 text-sm font-semibold text-gray-700 hover:bg-gray-50 cursor-pointer"
                   >
-                    Kembali
+                    {c.backButton}
                   </button>
                   <button
                     type="button"
                     onClick={handleNextStep}
                     className="min-h-[46px] px-6 py-2.5 rounded-xl bg-[#315B4F] hover:bg-[#24453c] text-white text-sm font-bold inline-flex items-center justify-center gap-2 cursor-pointer"
                   >
-                    <span>Tinjau &amp; Konfirmasi</span>
+                    <span>{c.continueToStep4}</span>
                     <ArrowRight className="w-4 h-4" />
                   </button>
                 </div>
               </div>
             )}
 
-            {/* STEP 3: KONFIRMASI & SUBMIT */}
-            {formStep === 3 && (
-              <div className="space-y-5">
+            {/* STEP 4: KONFIRMASI BOOKING */}
+            {formStep === 4 && (
+              <div className="space-y-5" data-testid="booking-step-4-confirmation">
                 <div className="border-b border-gray-100 pb-3">
-                  <h2 className="text-lg font-bold text-gray-900">3. Tinjau Pesanan &amp; Lanjut Pembayaran</h2>
-                  <p className="text-xs text-gray-500 mt-0.5">
-                    Pastikan seluruh data sudah benar sebelum melanjutkan ke pembayaran.
-                  </p>
+                  <h2 className="text-lg font-bold text-gray-900">{c.step4Title}</h2>
+                  <p className="text-xs text-gray-500 mt-0.5">{c.step4Subtitle}</p>
                 </div>
 
                 <dl className="divide-y divide-gray-100 text-sm">
                   <div className="py-2.5 flex justify-between gap-4">
-                    <dt className="text-gray-500">Pemesan Utama</dt>
-                    <dd className="font-semibold text-gray-900 text-right">{name} ({englishName})</dd>
+                    <dt className="text-gray-500">{c.reviewTourName}</dt>
+                    <dd className="font-semibold text-gray-900 text-right">{trip.title}</dd>
                   </div>
                   <div className="py-2.5 flex justify-between gap-4">
-                    <dt className="text-gray-500">Kontak</dt>
-                    <dd className="font-semibold text-gray-900 text-right break-all">
-                      {email}{whatsapp ? ` · ${whatsapp}` : ""}
+                    <dt className="text-gray-500">{c.reviewDate}</dt>
+                    <dd className="font-semibold text-gray-900 tabular-nums">{formatBookingDate(selectedDepartureDate, language)}</dd>
+                  </div>
+                  <div className="py-2.5 flex justify-between gap-4">
+                    <dt className="text-gray-500">{c.reviewParticipants}</dt>
+                    <dd className="font-semibold text-gray-900 tabular-nums">
+                      {isWnaActive ? "WNA" : "WNI"} · {totalPax} {c.paxUnit}
                     </dd>
-                  </div>
-                  <div className="py-2.5 flex justify-between gap-4">
-                    <dt className="text-gray-500">Lokasi Penjemputan</dt>
-                    <dd className="font-semibold text-gray-900 text-right">{pickupLocation}</dd>
-                  </div>
-                  <div className="py-2.5 flex justify-between gap-4">
-                    <dt className="text-gray-500">Tanggal Keberangkatan</dt>
-                    <dd className="font-semibold text-gray-900 tabular-nums">{formatDateID(selectedDepartureDate)}</dd>
                   </div>
                   {(mixedPricing.selectedVehicleName || selectedVehicleName) && (
                     <div className="py-2.5 flex justify-between gap-4">
-                      <dt className="text-gray-500">Kendaraan</dt>
+                      <dt className="text-gray-500">{c.reviewVehicle}</dt>
                       <dd className="font-semibold text-gray-900 text-right">
                         {mixedPricing.selectedVehicleName || selectedVehicleName}
                       </dd>
                     </div>
                   )}
+                  <div className="py-2.5 flex justify-between gap-4">
+                    <dt className="text-gray-500">{c.reviewBooker}</dt>
+                    <dd className="font-semibold text-gray-900 text-right">{name} ({englishName})</dd>
+                  </div>
+                  <div className="py-2.5 flex justify-between gap-4">
+                    <dt className="text-gray-500">{c.reviewContact}</dt>
+                    <dd className="font-semibold text-gray-900 text-right break-all">
+                      {email}{whatsapp ? ` · ${whatsapp}` : ""}
+                      {requiresChinaFields && weChatId ? ` · WeChat: ${weChatId}` : ""}
+                    </dd>
+                  </div>
+                  <div className="py-2.5 flex justify-between gap-4">
+                    <dt className="text-gray-500">{c.reviewPickup}</dt>
+                    <dd className="font-semibold text-gray-900 text-right">{pickupLocation}</dd>
+                  </div>
+                  {flightNumber.trim() && (
+                    <div className="py-2.5 flex justify-between gap-4">
+                      <dt className="text-gray-500">{c.reviewFlight}</dt>
+                      <dd className="font-semibold text-gray-900 text-right">{flightNumber.toUpperCase().trim()}</dd>
+                    </div>
+                  )}
+                  {specialRequests.trim() && (
+                    <div className="py-2.5 flex justify-between gap-4">
+                      <dt className="text-gray-500">{c.reviewNotes}</dt>
+                      <dd className="font-medium text-gray-800 text-right">{specialRequests.trim()}</dd>
+                    </div>
+                  )}
                   {companionNames.length > 0 && (
                     <div className="py-2.5 flex justify-between gap-4">
-                      <dt className="text-gray-500">Pendamping</dt>
+                      <dt className="text-gray-500">{c.reviewCompanions}</dt>
                       <dd className="font-medium text-gray-800 text-right">{companionNames.join(", ")}</dd>
                     </div>
                   )}
+                  <div className="py-2.5 flex justify-between gap-4">
+                    <dt className="text-gray-500">{c.reviewPricePerPerson}</dt>
+                    <dd className="font-semibold text-gray-900 tabular-nums text-right">
+                      {formatIDR(activeUnitPriceIDR)}
+                    </dd>
+                  </div>
+                  <div className="py-2.5 flex justify-between gap-4">
+                    <dt className="text-gray-500">{c.reviewCurrencySelected}</dt>
+                    <dd className="font-semibold text-gray-900 text-right">{currency}</dd>
+                  </div>
+                  {currency !== "IDR" && (
+                    <div className="py-2.5 flex justify-between gap-4">
+                      <dt className="text-gray-500">{c.reviewExchangeRateUsed}</dt>
+                      <dd className="font-semibold text-gray-900 tabular-nums text-right">
+                        {activeConversionMeta.valid
+                          ? formatExchangeRateLabel(currency, activeConversionMeta.exchangeRate)
+                          : activeConversionMeta.error}
+                      </dd>
+                    </div>
+                  )}
+                  {promoDiscount > 0 && (
+                    <div className="py-2.5 flex justify-between gap-4 text-[#315B4F]">
+                      <dt>{c.reviewPromoDiscount} ({appliedPromo?.code})</dt>
+                      <dd className="font-bold tabular-nums text-right">- {formatIDR(promoDiscount)}</dd>
+                    </div>
+                  )}
+                  <div className="py-3 flex items-baseline justify-between gap-4">
+                    <dt className="text-sm font-bold text-gray-900">{c.reviewFinalTotal}</dt>
+                    <dd className="text-right">
+                      <span className="text-lg font-bold text-[#315B4F] tabular-nums block">
+                        {formatIDR(previewAfterPromoIDR)}
+                      </span>
+                      {currency !== "IDR" && (
+                        <span className="text-[11px] text-gray-500 tabular-nums">
+                          Base: {formatCurrencyValue(previewAfterPromoIDR, "IDR")}
+                        </span>
+                      )}
+                    </dd>
+                  </div>
                 </dl>
 
+                <p className="text-[11px] text-gray-500 bg-[#F6FAF8] border border-[#DCE5E0] rounded-xl p-3">
+                  {c.reviewSettlementNote}
+                </p>
+
                 {/* Promo Code */}
-                <div className="pt-2">
+                <div className="pt-1">
                   <PromoCodeInput
                     amount={mixedPricing.totalPriceIDR}
                     onPromoChange={(res) => setAppliedPromo(res)}
@@ -1292,10 +1232,10 @@ export default function BookingForm({
                 <div className="pt-2 flex flex-col-reverse sm:flex-row justify-between gap-3">
                   <button
                     type="button"
-                    onClick={() => setFormStep(2)}
+                    onClick={() => setFormStep(3)}
                     className="min-h-[48px] px-5 py-2.5 rounded-xl border border-gray-300 text-sm font-semibold text-gray-700 hover:bg-gray-50 cursor-pointer"
                   >
-                    Ubah Detail
+                    {c.editDetailsButton}
                   </button>
                   <button
                     id="btn-submit-booking-form"
@@ -1306,12 +1246,12 @@ export default function BookingForm({
                     {loading ? (
                       <>
                         <Loader2 className="w-4 h-4 animate-spin" />
-                        <span>Menyimpan Pesanan...</span>
+                        <span>{c.savingBooking}</span>
                       </>
                     ) : (
                       <>
                         <Receipt className="w-4 h-4" />
-                        <span>Lanjut ke Pembayaran</span>
+                        <span>{c.confirmBookingButton}</span>
                         <ArrowRight className="w-4 h-4" />
                       </>
                     )}
@@ -1322,7 +1262,7 @@ export default function BookingForm({
           </div>
         </form>
 
-        {/* Right Sticky Summary Rail */}
+        {/* Right Sticky Summary Rail (always read-only) */}
         <aside className="lg:col-span-5 xl:col-span-4 lg:sticky lg:top-24">
           <div className="bg-white rounded-2xl border border-[#E2E8E5] p-5 sm:p-6 shadow-sm space-y-4">
             <div className="pb-3 border-b border-gray-100">
@@ -1333,114 +1273,62 @@ export default function BookingForm({
                 {trip.title}
               </h3>
               <p className="text-xs text-gray-500 mt-1">
-                {formatDateID(selectedDepartureDate)} · {trip.duration}
+                {formatBookingDate(selectedDepartureDate, language)} · {trip.duration}
               </p>
             </div>
 
             <dl className="space-y-2 text-sm">
               <div className="flex justify-between gap-2">
-                <dt className="text-gray-500">Kategori</dt>
+                <dt className="text-gray-500">{c.summaryCategory}</dt>
                 <dd className="font-semibold text-gray-900">{isWnaActive ? "WNA" : "WNI"}</dd>
               </div>
-              {isWniActive ? (
-                <div className="flex justify-between gap-2">
-                  <dt className="text-gray-600">
-                    WNI ({wniCount} pax)
-                    {wniCount > 0 && mixedPricing.wniAvailable && mixedPricing.wniUnitPriceIDR > 0 && (
-                      <span className="block text-[11px] text-gray-400 tabular-nums">
-                        {wniCount} × {formatIDR(mixedPricing.wniUnitPriceIDR)}
-                      </span>
-                    )}
-                  </dt>
-                  <dd className="font-semibold text-gray-900 tabular-nums whitespace-nowrap">
-                    {formatIDR(mixedPricing.wniSubtotalIDR)}
-                  </dd>
-                </div>
-              ) : (
-                <div className="flex justify-between gap-2">
-                  <dt className="text-gray-600">
-                    WNA ({wnaCount} pax)
-                    {wnaCount > 0 && mixedPricing.wnaAvailable && mixedPricing.wnaUnitPriceIDR > 0 && (
-                      <span className="block text-[11px] text-gray-400 tabular-nums">
-                        {wnaCount} × {formatIDR(mixedPricing.wnaUnitPriceIDR)}
-                      </span>
-                    )}
-                  </dt>
-                  <dd className="font-semibold text-gray-900 tabular-nums whitespace-nowrap">
-                    {formatIDR(mixedPricing.wnaSubtotalIDR)}
+              <div className="flex justify-between gap-2">
+                <dt className="text-gray-600">
+                  {isWniActive ? "WNI" : "WNA"} ({totalPax} pax)
+                  {totalPax > 0 && activeUnitPriceIDR > 0 && (
+                    <span className="block text-[11px] text-gray-400 tabular-nums">
+                      {totalPax} × {formatIDR(activeUnitPriceIDR)}
+                    </span>
+                  )}
+                </dt>
+                <dd className="font-semibold text-gray-900 tabular-nums whitespace-nowrap">
+                  {formatIDR(isWniActive ? mixedPricing.wniSubtotalIDR : mixedPricing.wnaSubtotalIDR)}
+                </dd>
+              </div>
+
+              {(mixedPricing.selectedVehicleName || selectedVehicleName) && (
+                <div className="flex justify-between gap-2 text-xs">
+                  <dt className="text-gray-500">{c.summaryVehicle}</dt>
+                  <dd className="font-semibold text-gray-900 text-right">
+                    {mixedPricing.selectedVehicleName || selectedVehicleName}
                   </dd>
                 </div>
               )}
 
               {promoDiscount > 0 && (
                 <div className="flex justify-between gap-2 text-[#315B4F] text-xs pt-2 border-t border-gray-100">
-                  <dt>Diskon Promo ({appliedPromo?.code})</dt>
+                  <dt>{c.reviewPromoDiscount} ({appliedPromo?.code})</dt>
                   <dd className="font-bold tabular-nums">- {formatIDR(promoDiscount)}</dd>
                 </div>
               )}
             </dl>
 
             <div className="pt-3 border-t border-gray-200 flex items-baseline justify-between gap-3">
-              <span className="text-sm font-bold text-gray-900">Estimasi Total</span>
-              <span className="text-xl font-bold text-[#315B4F] tabular-nums">
-                {isPricingLoading ? "Menghitung..." : formatIDR(previewAfterPromoIDR)}
-              </span>
+              <span className="text-sm font-bold text-gray-900">{c.summaryTotalBooking}</span>
+              <div className="text-right">
+                <span className="text-xl font-bold text-[#315B4F] tabular-nums block">
+                  {isPricingLoading ? c.summaryCalculating : formatIDR(previewAfterPromoIDR)}
+                </span>
+                {currency !== "IDR" && (
+                  <span className="text-[11px] text-gray-400 tabular-nums">
+                    {formatCurrencyValue(previewAfterPromoIDR, "IDR")}
+                  </span>
+                )}
+              </div>
             </div>
           </div>
         </aside>
       </div>
-
-      {pendingSwitch && (
-        <div
-          className="fixed inset-0 z-[180] bg-black/50 backdrop-blur-xs flex items-center justify-center p-4"
-          role="dialog"
-          aria-modal="true"
-          onClick={() => setPendingSwitch(null)}
-        >
-          <div
-            className="w-full max-w-md bg-white rounded-2xl border border-[#E2E8E5] shadow-xl p-6 space-y-4"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-start justify-between gap-3">
-              <div className="flex items-start gap-3">
-                <div className="w-10 h-10 rounded-xl bg-amber-50 text-amber-700 flex items-center justify-center shrink-0">
-                  <AlertTriangle className="w-5 h-5" />
-                </div>
-                <div>
-                  <h3 className="text-base font-bold text-gray-900">Ganti Kategori Peserta?</h3>
-                  <p className="text-xs sm:text-sm text-gray-600 mt-1 leading-relaxed">
-                    Perubahan kategori dari <strong>{pendingSwitch.from}</strong> ke <strong>{pendingSwitch.to}</strong> akan menghapus jumlah peserta <strong>{pendingSwitch.from}</strong> ({pendingSwitch.previousCount} orang) menjadi 0.
-                  </p>
-                </div>
-              </div>
-              <button
-                type="button"
-                aria-label="Tutup dialog"
-                onClick={() => setPendingSwitch(null)}
-                className="w-8 h-8 rounded-lg hover:bg-gray-100 flex items-center justify-center text-gray-500 cursor-pointer shrink-0"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <div className="flex flex-col-reverse sm:flex-row justify-end gap-2.5 pt-2">
-              <button
-                type="button"
-                onClick={() => setPendingSwitch(null)}
-                className="min-h-[42px] px-4 py-2 rounded-xl border border-gray-300 text-xs sm:text-sm font-semibold text-gray-700 hover:bg-gray-50 cursor-pointer"
-              >
-                Batal
-              </button>
-              <button
-                type="button"
-                onClick={() => applyCategorySwitch(pendingSwitch.to)}
-                className="min-h-[42px] px-4 py-2 rounded-xl bg-[#315B4F] hover:bg-[#24453c] text-white text-xs sm:text-sm font-bold cursor-pointer"
-              >
-                Ya, Ganti ke {pendingSwitch.to}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   );
 }

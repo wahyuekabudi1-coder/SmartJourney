@@ -87,7 +87,7 @@ export async function checkMongoHealth(): Promise<{
   return {
     connected: true,
     engine: 'mongodb',
-    engineDetails: `MongoDB Atlas (${ctx.dbName})`,
+    engineDetails: ctx.isInMemory ? `In-Memory Preview (${ctx.dbName})` : `MongoDB Atlas (${ctx.dbName})`,
     databaseName: ctx.dbName,
     environment: ctx.environment,
   };

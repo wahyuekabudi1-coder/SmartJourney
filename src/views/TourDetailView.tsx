@@ -46,6 +46,8 @@ import { resolveActiveHighSeasonRule } from '../utils/servicePricingEngine';
 import { TourHeroBanner } from '../components/booking/TourHeroBanner';
 import { BookingConfigurator } from '../components/booking/BookingConfigurator';
 import { BookingStickyBar } from '../components/booking/BookingStickyBar';
+import { useLanguageCurrency } from '../sharetour/LanguageCurrencyContext';
+import { getBookingCopy } from '../utils/bookingI18n';
 
 interface TourDetailViewProps {
   tourId: string;
@@ -96,8 +98,11 @@ export default function TourDetailView({
   previewTour = null,
   isAdminPreview = false
 }: TourDetailViewProps) {
-  const { formatPrice, setPage, setSearchParams, searchParams, tours, schedules } = useApp();
-  const tour = previewTour || tours.find((t) => t.id === tourId);
+  const { setPage, setSearchParams, searchParams, tours, schedules } = useApp();
+  const { language, getTour, formatIDR: ctxFormatIDR } = useLanguageCurrency();
+  const copy = getBookingCopy(language);
+  const rawTour = previewTour || tours.find((t) => t.id === tourId);
+  const tour = useMemo(() => (rawTour ? getTour(rawTour) : undefined), [rawTour, language]);
 
   const [selectedDate, setSelectedDate] = useState<string>('');
   const [wniCount, setWniCount] = useState<number>(0);
@@ -439,11 +444,7 @@ export default function TourDetailView({
     pricingError ||
     (isAdminPreview && mixedPricing.vehicleConflict ? mixedPricing.vehicleConflict : null);
 
-  const formatIDR = (amountIDR: number) => {
-    const safeIDR = Math.round(Number(amountIDR) || 0);
-    if (safeIDR === 0) return 'Rp 0';
-    return formatPrice(idrToUSD(safeIDR), safeIDR);
-  };
+  const formatIDR = (amountIDR: number) => ctxFormatIDR(amountIDR);
 
   if (!tour || !sanitizedTour) {
     return (
@@ -451,16 +452,22 @@ export default function TourDetailView({
         <div className="w-14 h-14 rounded-2xl bg-amber-50 text-amber-700 flex items-center justify-center mx-auto">
           <AlertTriangle className="h-7 w-7" />
         </div>
-        <h2 className="text-xl font-bold text-gray-900">Tour Tidak Ditemukan</h2>
+        <h2 className="text-xl font-bold text-gray-900">
+          {language === 'zh' ? '未找到行程' : language === 'en' ? 'Tour Not Found' : 'Tour Tidak Ditemukan'}
+        </h2>
         <p className="text-sm text-gray-500">
-          Paket wisata yang Anda cari tidak tersedia atau telah diperbarui.
+          {language === 'zh'
+            ? '您查找的行程已不可用或已更新。'
+            : language === 'en'
+              ? 'The tour package you are looking for is unavailable or has been updated.'
+              : 'Paket wisata yang Anda cari tidak tersedia atau telah diperbarui.'}
         </p>
         <button
           type="button"
           onClick={onBack}
           className="min-h-[44px] px-5 py-2.5 rounded-xl bg-[#315B4F] text-white text-sm font-bold hover:bg-[#24453c] transition-colors cursor-pointer"
         >
-          Kembali ke Katalog
+          {language === 'zh' ? '返回行程列表' : language === 'en' ? 'Back to Catalog' : 'Kembali ke Katalog'}
         </button>
       </div>
     );
@@ -631,7 +638,7 @@ export default function TourDetailView({
         });
         setServerQuote(freshQuote);
         if (freshQuote.requiresVehicleSelection) {
-          setPricingError('Silakan pilih kendaraan terlebih dahulu untuk jumlah peserta ini.');
+          setPricingError(copy.errVehicleRequired);
           setIsPricingLoading(false);
           return;
         }
@@ -647,7 +654,7 @@ export default function TourDetailView({
                 effectivePriceWNI: freshQuote.seasonalPricing?.effectivePriceWNI || freshQuote.wniUnitPriceIDR || 0,
                 effectivePriceWNA: freshQuote.seasonalPricing?.effectivePriceWNA || freshQuote.wnaUnitPriceIDR || 0,
                 seasonType: freshQuote.seasonalPricing?.seasonType || 'normal',
-                seasonLabel: freshQuote.seasonalPricing?.seasonLabel || 'Harga Normal',
+                seasonLabel: freshQuote.seasonalPricing?.seasonLabel || 'Normal',
                 appliedRuleId: freshQuote.seasonalPricing?.appliedRuleId || null,
                 isPast: false
               }),
@@ -662,28 +669,20 @@ export default function TourDetailView({
             }
           }));
           if (da.status === 'sold_out' || da.status === 'closed') {
-            setPricingError(
-              da.status === 'closed'
-                ? 'Tanggal keberangkatan yang dipilih sedang ditutup. Silakan pilih tanggal lain.'
-                : 'Kuota untuk tanggal keberangkatan ini sudah penuh (Sold Out). Silakan pilih tanggal lain.'
-            );
+            setPricingError(copy.summaryDateBlocked);
             setIsPricingLoading(false);
             return;
           }
           const needed = da.quotaUnit === 'per_participant' ? wniCount + wnaCount : 1;
           if (da.remainingSlots !== null && da.remainingSlots < needed) {
-            setPricingError(
-              `Sisa kuota pada tanggal ini tinggal ${da.remainingSlots} ${
-                da.quotaUnit === 'per_participant' ? 'kursi' : 'booking'
-              }. Kurangi jumlah peserta atau pilih tanggal lain.`
-            );
+            setPricingError(copy.availabilityRemaining(da.remainingSlots, da.quotaUnit === 'per_participant' ? 'seat' : 'slot'));
             setIsPricingLoading(false);
             return;
           }
         }
         setIsPricingLoading(false);
       } catch (err: any) {
-        setPricingError(err?.message || 'Gagal memverifikasi harga dan ketersediaan terbaru.');
+        setPricingError(err?.message || copy.summaryRateLoadError);
         setIsPricingLoading(false);
         return;
       }
@@ -803,14 +802,17 @@ export default function TourDetailView({
   };
 
   const stickySummaryText = (() => {
-    if (!selectedDate) return 'Pilih tanggal terlebih dahulu';
-    if (mixedPricing.totalPax === 0) return 'Pilih kategori & jumlah peserta';
+    if (!selectedDate) return copy.summarySelectDateFirst;
+    if (mixedPricing.totalPax === 0) return copy.summarySelectGuestFirst;
     if (wniCount > 0) return `${wniCount} WNI`;
     if (wnaCount > 0) return `${wnaCount} WNA`;
-    return 'Pilih kategori & jumlah peserta';
+    return copy.summarySelectGuestFirst;
   })();
 
-  const similarTours = tours.filter((t) => t.id !== tour.id).slice(0, 3);
+  const similarTours = tours
+    .filter((t) => t.id !== tour.id)
+    .slice(0, 3)
+    .map((t) => getTour(t));
 
   return (
     <div className={`bg-[#F4F7F5] min-h-screen ${isAdminPreview ? 'pt-6 pb-16' : 'pt-20 pb-28 lg:pb-20'}`}>
@@ -851,7 +853,15 @@ export default function TourDetailView({
           durationLabel={tour.duration}
           locationLabel={tour.location}
           subtitle={tour.description}
-          backLabel={isAdminPreview ? 'Tutup Preview' : 'Semua Paket'}
+          backLabel={
+            isAdminPreview
+              ? 'Tutup Preview'
+              : language === 'zh'
+                ? '所有行程'
+                : language === 'en'
+                  ? 'All Tours'
+                  : 'Semua Paket'
+          }
           onBack={onBack}
           wniStartingPriceFormatted={
             baseStartingPricing?.wniAvailable ? formatIDR(baseStartingPricing.wniUnitPriceIDR) : null
@@ -862,16 +872,34 @@ export default function TourDetailView({
           priceUnavailableLabel={
             isAdminPreview
               ? 'Konfirmasi rentang kendaraan untuk mengaktifkan harga'
-              : 'Harga publik belum tersedia'
+              : copy.priceUnavailable
           }
-          ctaLabel={isAdminPreview ? 'Penjualan Belum Aktif (Draft)' : 'Pilih Tanggal & Pesan'}
+          ctaLabel={
+            isAdminPreview
+              ? 'Penjualan Belum Aktif (Draft)'
+              : language === 'zh'
+                ? '选择日期并预订'
+                : language === 'en'
+                  ? 'Select Date & Book'
+                  : 'Pilih Tanggal & Pesan'
+          }
           bookingDisabled={Boolean(isAdminPreview)}
           onBookClick={scrollToBooking}
-          emptyImageTitle="Foto Destinasi Asli Belum Diunggah"
+          emptyImageTitle={
+            language === 'zh'
+              ? '目的地照片尚未上传'
+              : language === 'en'
+                ? 'Destination Photos Coming Soon'
+                : 'Foto Destinasi Asli Belum Diunggah'
+          }
           emptyImageSubtitle={
             isAdminPreview
               ? 'Unggah foto asli destinasi melalui Admin Dashboard → Edit Produk → Galeri Foto.'
-              : 'Galeri foto destinasi sedang disiapkan oleh tim Smart Journey.'
+              : language === 'zh'
+                ? 'Smart Journey 团队正在准备目的地照片。'
+                : language === 'en'
+                  ? 'Destination gallery is being prepared by Smart Journey.'
+                  : 'Galeri foto destinasi sedang disiapkan oleh tim Smart Journey.'
           }
           onOpenLightbox={(idx) => {
             setLightboxIdx(idx);
@@ -956,7 +984,7 @@ export default function TourDetailView({
             {/* Overview & Highlights */}
             <section className="bg-white rounded-2xl border border-[#E2E8E5] p-5 sm:p-6 shadow-xs space-y-5">
               <div className="space-y-2">
-                <h2 className="text-lg sm:text-xl font-bold text-gray-900">Ringkasan Perjalanan</h2>
+                <h2 className="text-lg sm:text-xl font-bold text-gray-900">{copy.tourDetailHeadingOverview}</h2>
                 <p className="text-sm text-gray-600 leading-relaxed whitespace-pre-line">
                   {tour.description}
                 </p>
@@ -965,7 +993,7 @@ export default function TourDetailView({
               {Array.isArray(tour.highlights) && tour.highlights.length > 0 && (
                 <div className="pt-4 border-t border-gray-100 space-y-3">
                   <h3 className="text-sm font-bold text-[#315B4F] uppercase tracking-wider">
-                    Highlight Utama
+                    {copy.tourDetailHeadingHighlights}
                   </h3>
                   <ul className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     {tour.highlights.map((highlight, idx) => {
@@ -998,8 +1026,14 @@ export default function TourDetailView({
               <section className="bg-white rounded-2xl border border-[#E2E8E5] p-5 sm:p-6 shadow-xs space-y-5">
                 <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 border-b border-gray-100 pb-4">
                   <div>
-                    <h2 className="text-lg sm:text-xl font-bold text-gray-900">Rencana Perjalanan</h2>
-                    <p className="text-xs text-gray-500 mt-0.5">Jadwal aktivitas selama tur berlangsung</p>
+                    <h2 className="text-lg sm:text-xl font-bold text-gray-900">{copy.tourDetailHeadingItinerary}</h2>
+                    <p className="text-xs text-gray-500 mt-0.5">
+                      {language === 'zh'
+                        ? '行程期间的活动时间安排'
+                        : language === 'en'
+                          ? 'Planned schedule during the tour'
+                          : 'Jadwal aktivitas selama tur berlangsung'}
+                    </p>
                   </div>
 
                   {daysData.length > 1 && (
@@ -1015,7 +1049,7 @@ export default function TourDetailView({
                               : 'bg-[#F4F7F5] text-gray-700 hover:bg-gray-200'
                           }`}
                         >
-                          Hari {d.dayNum}
+                          {copy.tourDetailDayLabel(d.dayNum)}
                         </button>
                       ))}
                     </div>
@@ -1027,7 +1061,7 @@ export default function TourDetailView({
                   return (
                     <div key={day.dayNum} className="space-y-4">
                       <p className="text-sm font-bold text-[#315B4F]">
-                        Hari {day.dayNum} · {day.dayTitle}
+                        {copy.tourDetailDayLabel(day.dayNum)} · {day.dayTitle}
                       </p>
                       <div className="space-y-4">
                         {day.activities.map((act, idx) => (
@@ -1060,7 +1094,7 @@ export default function TourDetailView({
               <section className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <div className="bg-white rounded-2xl border border-[#E2E8E5] p-5 shadow-xs space-y-3">
                   <h3 className="text-sm font-bold text-[#315B4F] uppercase tracking-wider">
-                    Sudah Termasuk
+                    {copy.tourDetailHeadingIncluded}
                   </h3>
                   <ul className="space-y-2.5">
                     {includes.map((item, idx) => (
@@ -1074,7 +1108,7 @@ export default function TourDetailView({
 
                 <div className="bg-white rounded-2xl border border-[#E2E8E5] p-5 shadow-xs space-y-3">
                   <h3 className="text-sm font-bold text-gray-700 uppercase tracking-wider">
-                    Tidak Termasuk
+                    {copy.tourDetailHeadingExcluded}
                   </h3>
                   <ul className="space-y-2.5">
                     {excludes.map((item, idx) => (
@@ -1093,7 +1127,7 @@ export default function TourDetailView({
               <section className="bg-white rounded-2xl border border-[#E2E8E5] p-5 sm:p-6 shadow-xs space-y-3">
                 <h3 className="text-sm font-bold text-[#315B4F] uppercase tracking-wider flex items-center gap-2">
                   <Sparkles className="w-4 h-4" />
-                  <span>Perlengkapan yang Disarankan</span>
+                  <span>{copy.tourDetailHeadingBring}</span>
                 </h3>
                 <ul className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                   {whatToBring.map((item, idx) => (
@@ -1109,7 +1143,7 @@ export default function TourDetailView({
             {/* FAQ */}
             {faqs.length > 0 && (
               <section className="bg-white rounded-2xl border border-[#E2E8E5] p-5 sm:p-6 shadow-xs space-y-3">
-                <h2 className="text-lg font-bold text-gray-900">Pertanyaan Umum (FAQ)</h2>
+                <h2 className="text-lg font-bold text-gray-900">{copy.tourDetailHeadingFaq}</h2>
                 <div className="divide-y divide-gray-100">
                   {faqs.map((item, idx) => {
                     const isOpen = expandedFaq === idx;
@@ -1143,7 +1177,13 @@ export default function TourDetailView({
 
         {/* Other Services Shortcuts */}
         <section className="bg-white rounded-2xl border border-[#E2E8E5] p-5 shadow-xs space-y-3">
-          <h3 className="text-sm font-bold text-gray-900">Layanan Terkait Lainnya</h3>
+          <h3 className="text-sm font-bold text-gray-900">
+            {language === 'zh'
+              ? '其他相关服务'
+              : language === 'en'
+                ? 'Other Services'
+                : 'Layanan Terkait Lainnya'}
+          </h3>
           <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
             <button
               type="button"
@@ -1184,7 +1224,13 @@ export default function TourDetailView({
         {/* Similar Tours */}
         {similarTours.length > 0 && (
           <section className="pt-8 border-t border-[#E2E8E5] space-y-5">
-            <h2 className="text-xl font-bold text-gray-900">Paket Wisata Serupa</h2>
+            <h2 className="text-xl font-bold text-gray-900">
+              {language === 'zh'
+                ? '相似行程推荐'
+                : language === 'en'
+                  ? 'Similar Tours'
+                  : 'Paket Wisata Serupa'}
+            </h2>
             <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
               {similarTours.map((simTour) => {
                 const simSanitized = simTour.pricingConfig?.isPricingDraft
@@ -1245,23 +1291,23 @@ export default function TourDetailView({
             canProceedToForm
               ? formatIDR(mixedPricing.totalPriceIDR)
               : baseStartingPricing?.wniAvailable
-                ? `Mulai ${formatIDR(baseStartingPricing.wniUnitPriceIDR)}`
-                : 'Harga belum tersedia'
+                ? `${copy.startWni} ${formatIDR(baseStartingPricing.wniUnitPriceIDR)}`
+                : copy.priceUnavailable
           }
-          ctaLabel={canProceedToForm ? 'Lanjutkan' : 'Pilih Tanggal'}
+          ctaLabel={canProceedToForm ? copy.proceedToStep2 : copy.selectDateLabel}
           onCtaClick={canProceedToForm ? handleProceedToBooking : scrollToBooking}
           summaryDetails={{
             tourName: tour.name,
             image: galleryImages[0] || tour.image,
             category: tour.category || 'Private Tour',
             duration: tour.duration,
-            dateLabel: selectedDate || 'Belum dipilih',
+            dateLabel: selectedDate || copy.notSelected,
             participantLabel:
               mixedPricing.totalPax > 0
                 ? wniCount > 0
-                  ? `${wniCount} WNI (${mixedPricing.totalPax} orang)`
-                  : `${wnaCount} WNA (${mixedPricing.totalPax} orang)`
-                : 'Belum dipilih',
+                  ? `${wniCount} WNI (${mixedPricing.totalPax} ${copy.paxUnit})`
+                  : `${wnaCount} WNA (${mixedPricing.totalPax} ${copy.paxUnit})`
+                : copy.notSelected,
             wniStartingPriceFormatted: baseStartingPricing?.wniAvailable
               ? formatIDR(baseStartingPricing.wniUnitPriceIDR)
               : null,
@@ -1269,12 +1315,12 @@ export default function TourDetailView({
               ? formatIDR(baseStartingPricing.wnaUnitPriceIDR)
               : null,
             statusLabel: isPricingLoading
-              ? 'Menghitung...'
+              ? copy.summaryCalculating
               : effectivePricingError
-                ? 'Gagal memuat tarif'
+                ? copy.summaryRateLoadError
                 : mixedPricing.pricingPublished
-                  ? 'Tersedia'
-                  : 'Belum dipublikasikan',
+                  ? copy.summaryAvailable
+                  : copy.summaryUnpublished,
             highlights: Array.isArray(tour.highlights) ? tour.highlights : []
           }}
         />

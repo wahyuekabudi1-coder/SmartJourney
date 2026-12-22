@@ -7,7 +7,15 @@ import {
   GoogleReviewsData
 } from './types';
 import { TOURS, REVIEWS } from './data';
-import { EXCHANGE_RATE_USD_TO_IDR, EXCHANGE_RATE_USD_TO_CNY, ENABLE_FOREIGN_CURRENCIES } from './utils/pricingUtils';
+import { ENABLE_FOREIGN_CURRENCIES } from './utils/pricingUtils';
+import {
+  DEFAULT_EXCHANGE_RATES,
+  ExchangeRatesConfig,
+  convertFromIDR,
+  formatCurrencyValue,
+  normalizeSupportedCurrency,
+  sanitizeExchangeRatesConfig,
+} from './utils/exchangeRates';
 import { getAdminHeaders, handleAdminResponse, getAdminToken } from './utils/adminAuth';
 import { fetchWithBackoff } from './utils/rateLimitFetch';
 import type { BlogPost } from './blogData';
@@ -18,6 +26,9 @@ interface AppContextProps {
   navigateToBlog: (slug?: string) => void;
   currency: 'USD' | 'IDR' | 'CNY';
   setCurrency: (currency: 'USD' | 'IDR' | 'CNY') => void;
+  exchangeRates: ExchangeRatesConfig | null;
+  exchangeRatesError: string | null;
+  refreshExchangeRates: () => Promise<void>;
   isPrivacyOpen: boolean;
   setPrivacyOpen: (open: boolean) => void;
   isTermsOpen: boolean;
@@ -270,13 +281,61 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   });
 
+  const [exchangeRates, setExchangeRates] = useState<ExchangeRatesConfig | null>(DEFAULT_EXCHANGE_RATES);
+  const [exchangeRatesError, setExchangeRatesError] = useState<string | null>(null);
+
+  const refreshExchangeRates = useCallback(async () => {
+    try {
+      const res = await fetch('/api/exchange-rates', { cache: 'no-store' });
+      if (!res.ok) {
+        setExchangeRatesError('Gagal memuat kurs mata uang.');
+        return;
+      }
+      const data = await res.json();
+      if (data && data.available === false) {
+        setExchangeRates(null);
+        setExchangeRatesError(data.error || 'Kurs mata uang sedang tidak tersedia.');
+        return;
+      }
+      if (data && Number(data.idrPerUsd) > 0 && Number(data.idrPerCny) > 0) {
+        setExchangeRates(sanitizeExchangeRatesConfig(data));
+        setExchangeRatesError(null);
+      } else {
+        setExchangeRates(null);
+        setExchangeRatesError('Kurs mata uang tidak valid.');
+      }
+    } catch {
+      setExchangeRatesError('Gagal menghubungi layanan kurs mata uang.');
+    }
+  }, []);
+
+  useEffect(() => {
+    refreshExchangeRates();
+    const onRatesUpdated = () => { refreshExchangeRates(); };
+    window.addEventListener('sj-exchange-rates-updated', onRatesUpdated);
+    return () => window.removeEventListener('sj-exchange-rates-updated', onRatesUpdated);
+  }, [refreshExchangeRates]);
+
+  useEffect(() => {
+    const onCurrencySync = (ev: Event) => {
+      const detail = (ev as CustomEvent)?.detail;
+      if (detail === 'IDR' || detail === 'USD' || detail === 'CNY') {
+        setCurrencyState(detail);
+      }
+    };
+    window.addEventListener('sj-currency-changed', onCurrencySync);
+    return () => window.removeEventListener('sj-currency-changed', onCurrencySync);
+  }, []);
+
   const setCurrency = (curr: 'USD' | 'IDR' | 'CNY') => {
     // Jika mata uang asing dimatikan, cegah perubahan ke USD atau CNY
     if (!ENABLE_FOREIGN_CURRENCIES && curr !== 'IDR') {
       return;
     }
-    setCurrencyState(curr);
-    try { localStorage.setItem('sj_currency', curr); } catch {}
+    const normalized = normalizeSupportedCurrency(curr, 'IDR');
+    setCurrencyState(normalized);
+    try { localStorage.setItem('sj_currency', normalized); } catch {}
+    try { window.dispatchEvent(new CustomEvent('sj-currency-changed', { detail: normalized })); } catch {}
   };
   const [isPrivacyOpen, setPrivacyOpen] = useState(false);
   const [isTermsOpen, setTermsOpen] = useState(false);
@@ -1329,17 +1388,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const formatPrice = useCallback((usdPrice: number, idrPrice: number) => {
-    if (currency === 'USD') {
-      return `$${usdPrice}`;
-    } else if (currency === 'CNY') {
-      const cny = Math.round(usdPrice * EXCHANGE_RATE_USD_TO_CNY);
-      return `¥${cny.toLocaleString('zh-CN')}`;
-    } else {
-      // Clean IDR formatting: Rp X.XXX.XXX (no confusing M suffix)
-      const validIDR = idrPrice > 0 ? idrPrice : Math.round(usdPrice * EXCHANGE_RATE_USD_TO_IDR);
-      return `IDR ${validIDR.toLocaleString('id-ID')}`;
+    const idrPerUsd = exchangeRates?.idrPerUsd || DEFAULT_EXCHANGE_RATES.idrPerUsd;
+    const baseIDR = idrPrice > 0 ? Math.round(idrPrice) : Math.round((Number(usdPrice) || 0) * idrPerUsd);
+    if (currency === 'IDR') {
+      return formatCurrencyValue(baseIDR, 'IDR');
     }
-  }, [currency]);
+    const res = convertFromIDR(baseIDR, currency, exchangeRates);
+    if (!res.valid) {
+      return `${formatCurrencyValue(baseIDR, 'IDR')} (${res.error})`;
+    }
+    return res.formatted;
+  }, [currency, exchangeRates]);
 
   return (
     <AppContext.Provider
@@ -1349,6 +1408,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         navigateToBlog,
         currency,
         setCurrency,
+        exchangeRates,
+        exchangeRatesError,
+        refreshExchangeRates,
         isPrivacyOpen,
         setPrivacyOpen,
         isTermsOpen,

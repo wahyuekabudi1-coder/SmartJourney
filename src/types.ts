@@ -1,5 +1,18 @@
 import type { ServicePricingConfig, PublicServicePricing } from './utils/servicePricingEngine';
 
+export interface LocalizedTourContent {
+  name?: string;
+  description?: string;
+  duration?: string;
+  category?: string;
+  highlights?: string[];
+  itinerary?: any[];
+  includes?: string[];
+  excludes?: string[];
+  facilities?: string[];
+  faq?: Array<{ question: string; answer: string; q?: string; a?: string }>;
+}
+
 export interface Tour {
   id: string;
   slug?: string;
@@ -35,6 +48,7 @@ export interface Tour {
   additionalInfo?: string;
   bookingInfo?: string;
   faq?: Array<{ question: string; answer: string; q?: string; a?: string }>;
+  translations?: Partial<Record<'id' | 'en' | 'zh', LocalizedTourContent>>;
   pricingConfig?: ServicePricingConfig | null;
   publicPricing?: PublicServicePricing | null;
   status?: 'published' | 'draft' | 'unpublished' | 'archived';
@@ -168,6 +182,21 @@ export interface Booking {
   paymentId?: string;
   tourSnapshot?: any;
   paymentNotes?: string;
+  language?: 'id' | 'en' | 'zh';
+  currency?: 'IDR' | 'USD' | 'CNY';
+  baseCurrency?: 'IDR';
+  exchangeRate?: number;
+  exchangeRateSnapshot?: {
+    baseCurrency: 'IDR';
+    currency: 'IDR' | 'USD' | 'CNY';
+    exchangeRate: number;
+    idrPerUsd: number;
+    idrPerCny: number;
+    capturedAt: string;
+    source: string;
+  };
+  convertedUnitPrice?: number;
+  convertedTotalAmount?: number;
 }
 
 export interface AirportRoute {

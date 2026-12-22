@@ -54,6 +54,15 @@ import { BLOG_POSTS } from './src/blogData';
 import { REVIEWS } from './src/data';
 import { promoCodesRepo, normalizePromoCode } from './server/db/repositories/promoCodes.repository';
 import { servicePricingRepo } from './server/db/repositories/servicePricing.repository';
+import { exchangeRatesRepo } from './server/db/repositories/exchangeRates.repository';
+import {
+  buildExchangeRateSnapshot,
+  convertFromIDR,
+  normalizeSupportedCurrency,
+  normalizeSupportedLanguage,
+  type SupportedCurrency,
+  type SupportedLanguage,
+} from './src/utils/exchangeRates';
 import { calculatePrivateTourPricing, calculateShareTourPricing, calculateMixedPrivateTourPricing, calculateMixedShareTourPricing } from './src/utils/pricingUtils';
 import {
   buildPublicServicePricing,
@@ -3251,6 +3260,62 @@ app.post('/api/service-limits', requireAdminAuth, requirePermission('manageSetti
   }
 });
 
+// Centralized Exchange Rates API (Base currency: IDR)
+app.get('/api/exchange-rates', async (_req, res) => {
+  try {
+    const rates = await exchangeRatesRepo.getStoredRatesStrict();
+    if (!rates) {
+      return res.json({
+        available: false,
+        baseCurrency: 'IDR',
+        error: 'Konfigurasi nilai tukar sedang tidak valid atau belum tersedia.',
+      });
+    }
+    return res.json({
+      available: true,
+      ...rates,
+    });
+  } catch (err) {
+    return res.status(500).json({
+      available: false,
+      baseCurrency: 'IDR',
+      error: 'Gagal mengambil konfigurasi nilai tukar dari server.',
+    });
+  }
+});
+
+app.put('/api/exchange-rates', requireAdminAuth, requirePermission('manageSettings'), async (req: any, res) => {
+  try {
+    const rawUsd = Number(req.body?.idrPerUsd);
+    const rawCny = Number(req.body?.idrPerCny);
+    if (!Number.isFinite(rawUsd) || rawUsd < 1000 || rawUsd > 1000000) {
+      return res.status(400).json({
+        error: 'Nilai tukar USD ke IDR tidak valid (harus angka antara 1.000 dan 1.000.000).',
+      });
+    }
+    if (!Number.isFinite(rawCny) || rawCny < 100 || rawCny > 100000) {
+      return res.status(400).json({
+        error: 'Nilai tukar CNY ke IDR tidak valid (harus angka antara 100 dan 100.000).',
+      });
+    }
+    const updatedBy = String(req.adminUser?.username || req.adminUser?.name || req.adminUser?.email || 'admin');
+    const saved = await exchangeRatesRepo.updateRates({
+      idrPerUsd: rawUsd,
+      idrPerCny: rawCny,
+      updatedBy,
+    });
+    return res.json({
+      success: true,
+      available: true,
+      ...saved,
+    });
+  } catch (err: any) {
+    return res.status(400).json({
+      error: err?.message || 'Gagal memperbarui konfigurasi nilai tukar.',
+    });
+  }
+});
+
 // -------------------------------------------------------------
 // Admin Auto-Save Draft Storage API (Isolated from Production Data, SQL-backed)
 // Authoritative single source of truth: admin_drafts table in SQL
@@ -4179,6 +4244,22 @@ app.post('/api/bookings', async (req, res) => {
         }
         const paymentAmount = finalBaseAmount + uniqueCode;
 
+        // Capture immutable language, currency, and exchange rate snapshot at booking time
+        const otLanguage: SupportedLanguage = normalizeSupportedLanguage(
+          payload.language ?? payload.details?.language ?? payload.participantData?.language,
+          'id'
+        );
+        const otCurrency: SupportedCurrency = normalizeSupportedCurrency(
+          payload.currency ?? payload.details?.currency ?? payload.participantData?.currency,
+          'IDR'
+        );
+        const otActiveRates = await exchangeRatesRepo.getRates();
+        const otRateSnapshot = buildExchangeRateSnapshot(otCurrency, otActiveRates);
+        const otExchangeRate = otRateSnapshot?.exchangeRate ?? (otCurrency === 'IDR' ? 1 : 0);
+        const otConvertedTotal = convertFromIDR(finalBaseAmount, otCurrency, otActiveRates, otLanguage);
+        const otUnitPriceIDR = Number(pricingResult.unitPriceIDR || (otTotalCount > 0 ? Math.round(baseAmount / otTotalCount) : baseAmount));
+        const otConvertedUnit = convertFromIDR(otUnitPriceIDR, otCurrency, otActiveRates, otLanguage);
+
         const newBooking = {
           id: generatedOtBookingId,
           bookingCode,
@@ -4209,7 +4290,13 @@ app.post('/api/bookings', async (req, res) => {
           baseAmount,
           uniqueCode,
           paymentAmount,
-          currency: 'IDR',
+          language: otLanguage,
+          currency: otCurrency,
+          baseCurrency: 'IDR' as const,
+          exchangeRate: otExchangeRate,
+          exchangeRateSnapshot: otRateSnapshot,
+          convertedUnitPrice: otConvertedUnit.valid ? otConvertedUnit.convertedAmount : undefined,
+          convertedTotalAmount: otConvertedTotal.valid ? otConvertedTotal.convertedAmount : undefined,
           createdAt: new Date().toISOString(),
           details: {
             ...(payload.details || {}),
@@ -4221,6 +4308,13 @@ app.post('/api/bookings', async (req, res) => {
             passengers: otTotalCount,
             wniCount: otWniCount,
             wnaCount: otWnaCount,
+            language: otLanguage,
+            currency: otCurrency,
+            baseCurrency: 'IDR',
+            exchangeRate: otExchangeRate,
+            exchangeRateSnapshot: otRateSnapshot,
+            convertedUnitPrice: otConvertedUnit.valid ? otConvertedUnit.convertedAmount : undefined,
+            convertedTotalAmount: otConvertedTotal.valid ? otConvertedTotal.convertedAmount : undefined,
             promoCode: verifiedPromoCode,
             discountAmount: verifiedDiscount,
             verifiedDiscount,
@@ -4245,6 +4339,11 @@ app.post('/api/bookings', async (req, res) => {
               totalPriceIDR: pricingResult.totalPriceIDR,
               matchedTierLabel: pricingResult.matchedTierLabel,
               seasonalPricingSnapshot: otSeasonalResolved ? otSeasonalResolved.seasonal : null,
+              language: otLanguage,
+              currency: otCurrency,
+              baseCurrency: 'IDR',
+              exchangeRate: otExchangeRate,
+              convertedTotalAmount: otConvertedTotal.valid ? otConvertedTotal.convertedAmount : undefined,
               capturedAt: new Date().toISOString()
             }
           },
@@ -5062,8 +5161,18 @@ app.post('/api/bookings', async (req, res) => {
             });
           }
 
+          const bookingLanguageForSnap: SupportedLanguage = normalizeSupportedLanguage(
+            payload.language ?? payload.details?.language ?? payload.participantData?.language,
+            'id'
+          );
+          const ptActiveRates = await exchangeRatesRepo.getRates();
+          const localizedTourTrans = resolvedTour?.translations?.[bookingLanguageForSnap];
+
           matchedServiceId = resolvedTour.id;
-          resolvedTitle = resolvedTour.name || resolvedTour.title || payload.tripTitle || payload.serviceName || 'Private Tour';
+          resolvedTitle =
+            (typeof localizedTourTrans?.name === 'string' && localizedTourTrans.name.trim())
+              ? localizedTourTrans.name.trim()
+              : (resolvedTour.name || resolvedTour.title || payload.tripTitle || payload.serviceName || 'Private Tour');
           baseAmount = mixedTourPricing.totalPriceIDR;
 
           const effectiveUnitIDR = ptWnaCount > 0 && ptWniCount === 0
@@ -5071,14 +5180,22 @@ app.post('/api/bookings', async (req, res) => {
             : (ptWniCount > 0 && ptWnaCount === 0
                 ? mixedTourPricing.wniUnitPriceIDR
                 : Math.round(mixedTourPricing.totalPriceIDR / ptTotalPax));
-          const effectiveUnitUSD = Math.round(effectiveUnitIDR / 16000);
+          const effectiveUnitUSD = Number((effectiveUnitIDR / (ptActiveRates.idrPerUsd || 16000)).toFixed(2));
           const effectiveNationalityLabel: 'WNI' | 'WNA' | 'WNA_CHINA' | 'WNA_EUROPE' =
             ptWnaCount > 0 ? (nationalityType === 'WNI' ? 'WNA' : nationalityType) : 'WNI';
 
           tourSnapshot = {
             tourId: resolvedTour.id,
             tourName: resolvedTitle,
-            duration: payload.details?.duration || resolvedTour.duration || '1 Hari',
+            baseTourName: resolvedTour.name || resolvedTour.title || resolvedTitle,
+            description:
+              (typeof localizedTourTrans?.description === 'string' && localizedTourTrans.description.trim())
+                ? localizedTourTrans.description.trim()
+                : (resolvedTour.description || ''),
+            duration:
+              (typeof localizedTourTrans?.duration === 'string' && localizedTourTrans.duration.trim())
+                ? localizedTourTrans.duration.trim()
+                : (payload.details?.duration || resolvedTour.duration || '1 Hari'),
             vehicleName: mixedTourPricing.selectedVehicleName || payload.details?.vehicleName || 'Standard Private Tourism Vehicle',
             ...(mixedTourPricing.selectedVehicleRuleId ? { selectedVehicleRuleId: mixedTourPricing.selectedVehicleRuleId } : {}),
             ...(mixedTourPricing.selectedVehicleName ? { selectedVehicleName: mixedTourPricing.selectedVehicleName } : {}),
@@ -5116,8 +5233,21 @@ app.post('/api/bookings', async (req, res) => {
               seasonalPricingSnapshot: ptSeasonalResolved.seasonal,
               capturedAt: new Date().toISOString()
             },
-            highlights: resolvedTour.highlights || [],
-            itinerary: (payload.details?.itinerary && payload.details.itinerary.length > 0) ? payload.details.itinerary : (resolvedTour.itinerary || [])
+            highlights: (Array.isArray(localizedTourTrans?.highlights) && localizedTourTrans.highlights.length > 0)
+              ? localizedTourTrans.highlights
+              : (resolvedTour.highlights || []),
+            includes: (Array.isArray(localizedTourTrans?.includes) && localizedTourTrans.includes.length > 0)
+              ? localizedTourTrans.includes
+              : (resolvedTour.includes || []),
+            excludes: (Array.isArray(localizedTourTrans?.excludes) && localizedTourTrans.excludes.length > 0)
+              ? localizedTourTrans.excludes
+              : (resolvedTour.excludes || []),
+            facilities: (Array.isArray(localizedTourTrans?.facilities) && localizedTourTrans.facilities.length > 0)
+              ? localizedTourTrans.facilities
+              : (resolvedTour.facilities || []),
+            itinerary: (Array.isArray(localizedTourTrans?.itinerary) && localizedTourTrans.itinerary.length > 0)
+              ? localizedTourTrans.itinerary
+              : ((payload.details?.itinerary && payload.details.itinerary.length > 0) ? payload.details.itinerary : (resolvedTour.itinerary || []))
           };
         }
 
@@ -5241,6 +5371,33 @@ app.post('/api/bookings', async (req, res) => {
         }
         const paymentAmount = finalBaseAmount + uniqueCode;
 
+        // Capture immutable language, currency, and exchange rate snapshot at booking time
+        const bookingLanguage: SupportedLanguage = normalizeSupportedLanguage(
+          payload.language ?? payload.details?.language ?? payload.participantData?.language,
+          'id'
+        );
+        const bookingCurrency: SupportedCurrency = normalizeSupportedCurrency(
+          payload.currency ?? payload.details?.currency ?? payload.participantData?.currency,
+          'IDR'
+        );
+        const activeExchangeRates = await exchangeRatesRepo.getRates();
+        const exchangeRateSnapshot = buildExchangeRateSnapshot(bookingCurrency, activeExchangeRates);
+        const bookingExchangeRate = exchangeRateSnapshot?.exchangeRate ?? (bookingCurrency === 'IDR' ? 1 : 0);
+        const effectiveUnitForConv = Number(
+          tourSnapshot?.unitPriceIDR ?? (count > 0 ? Math.round(baseAmount / count) : baseAmount)
+        );
+        const convertedTotalResult = convertFromIDR(finalBaseAmount, bookingCurrency, activeExchangeRates, bookingLanguage);
+        const convertedUnitResult = convertFromIDR(effectiveUnitForConv, bookingCurrency, activeExchangeRates, bookingLanguage);
+
+        if (tourSnapshot && tourSnapshot.pricingSnapshot) {
+          tourSnapshot.pricingSnapshot.language = bookingLanguage;
+          tourSnapshot.pricingSnapshot.currency = bookingCurrency;
+          tourSnapshot.pricingSnapshot.baseCurrency = 'IDR';
+          tourSnapshot.pricingSnapshot.exchangeRate = bookingExchangeRate;
+          tourSnapshot.pricingSnapshot.convertedUnitPrice = convertedUnitResult.valid ? convertedUnitResult.convertedAmount : undefined;
+          tourSnapshot.pricingSnapshot.convertedTotalAmount = convertedTotalResult.valid ? convertedTotalResult.convertedAmount : undefined;
+        }
+
         const newBooking = {
           id: generatedBookingId,
           bookingCode,
@@ -5249,7 +5406,7 @@ app.post('/api/bookings', async (req, res) => {
           type: detectedServiceType,
           tripId: (detectedServiceType === 'tour') ? matchedServiceId : undefined,
           tripTitle: resolvedTitle,
-          serviceName: payload.serviceName || resolvedTitle,
+          serviceName: resolvedTitle || payload.serviceName,
           bookingType: 'private',
           tourBookingType: 'private',
           batchId: undefined,
@@ -5271,15 +5428,28 @@ app.post('/api/bookings', async (req, res) => {
           baseAmount,
           uniqueCode,
           paymentAmount,
-          currency: 'IDR',
+          language: bookingLanguage,
+          currency: bookingCurrency,
+          baseCurrency: 'IDR' as const,
+          exchangeRate: bookingExchangeRate,
+          exchangeRateSnapshot,
+          convertedUnitPrice: convertedUnitResult.valid ? convertedUnitResult.convertedAmount : undefined,
+          convertedTotalAmount: convertedTotalResult.valid ? convertedTotalResult.convertedAmount : undefined,
           createdAt: new Date().toISOString(),
           details: {
             ...(payload.details || {}),
             ...(payload.items ? { items: payload.items } : {}),
             ...(payload.nationalityType ? { nationalityType: payload.nationalityType } : {}),
+            language: bookingLanguage,
+            currency: bookingCurrency,
+            baseCurrency: 'IDR',
+            exchangeRate: bookingExchangeRate,
+            exchangeRateSnapshot,
+            convertedUnitPrice: convertedUnitResult.valid ? convertedUnitResult.convertedAmount : undefined,
+            convertedTotalAmount: convertedTotalResult.valid ? convertedTotalResult.convertedAmount : undefined,
             ...(tourSnapshot ? {
-              duration: payload.details?.duration || tourSnapshot.duration,
-              vehicleName: payload.details?.vehicleName || tourSnapshot.vehicleName,
+              duration: tourSnapshot.duration || payload.details?.duration,
+              vehicleName: tourSnapshot.vehicleName || payload.details?.vehicleName,
               pricingSnapshot: tourSnapshot.pricingSnapshot
             } : {}),
             ...(ptHoldMeta ? {
@@ -5293,7 +5463,7 @@ app.post('/api/bookings', async (req, res) => {
             ...(rentalBreakdown ? {
               rentalBreakdown,
               totalPriceIDR: finalBaseAmount,
-              currency: 'IDR'
+              currency: bookingCurrency
             } : {}),
             promoCode: verifiedPromoCode,
             discountAmount: verifiedDiscount,
@@ -6283,7 +6453,37 @@ app.get([
     const rawEmailVal = booking.customerEmail ?? booking.email ?? rawParticipantData.email ?? rawDetails.email ?? rawDetails.customerEmail;
     const rawNameVal = booking.customerName ?? booking.fullName ?? rawParticipantData.name ?? rawDetails.fullName;
     const rawPkgVal = rawDetails.package ?? rawSnapshot?.packageName;
-    const rawTitleVal = booking.serviceName ?? booking.tripTitle ?? matchedTrip?.title ?? rawSnapshot?.tourName;
+    // Resolve immutable booking language, currency, and exchange rate snapshot.
+    // NEVER fetch live exchange rates here so previously issued invoices never change.
+    const invoiceLanguage: SupportedLanguage = normalizeSupportedLanguage(
+      rawBooking.language ?? rawDetails.language ?? rawParticipantData.language ?? rawDetails.pricingSnapshot?.language,
+      'id'
+    );
+    const invoiceCurrency: SupportedCurrency = normalizeSupportedCurrency(
+      rawBooking.currency ?? rawDetails.currency ?? rawParticipantData.currency ?? rawDetails.pricingSnapshot?.currency,
+      'IDR'
+    );
+    const snapshotRateCandidate = Number(
+      rawBooking.exchangeRate ??
+      rawBooking.exchangeRateSnapshot?.exchangeRate ??
+      rawDetails.exchangeRate ??
+      rawDetails.exchangeRateSnapshot?.exchangeRate ??
+      rawDetails.pricingSnapshot?.exchangeRate ??
+      (invoiceCurrency === 'IDR' ? 1 : 0)
+    );
+    const invoiceExchangeRate =
+      invoiceCurrency === 'IDR'
+        ? 1
+        : (Number.isFinite(snapshotRateCandidate) && snapshotRateCandidate > 0 ? snapshotRateCandidate : 0);
+    const invoiceConvertedTotal = Number(
+      rawBooking.convertedTotalAmount ??
+      rawDetails.convertedTotalAmount ??
+      rawDetails.pricingSnapshot?.convertedTotalAmount ??
+      0
+    );
+
+    const rawTitleVal =
+      rawSnapshot?.tourName ?? booking.serviceName ?? booking.tripTitle ?? matchedTrip?.title;
 
     dataTypes = {
       isShared: String(isShared),
@@ -6305,14 +6505,19 @@ app.get([
       packageName: safePdfStr(
         rawPkgVal,
         isShared
-          ? (matchedBatch?.departureDate ? `Open Trip (Jadwal: ${safePdfStr(matchedBatch.departureDate)})` : 'Paket Open Trip')
+          ? (matchedBatch?.departureDate ? `Open Trip (${safePdfStr(matchedBatch.departureDate)})` : 'Open Trip')
           : 'Private Exclusive'
       ),
-      duration: safePdfStr(rawDetails.duration ?? rawSnapshot?.duration, '1 Hari'),
+      description: safePdfStr(rawSnapshot?.description, ''),
+      duration: safePdfStr(rawSnapshot?.duration ?? rawDetails.duration, '1 Day'),
       vehicleName: safePdfStr(
-        rawDetails.vehicleName ?? rawSnapshot?.vehicleName,
-        isShared ? 'Armada Wisata Open Trip' : 'Standard Private Tourism Vehicle'
+        rawSnapshot?.vehicleName ?? rawDetails.vehicleName,
+        isShared ? 'Open Trip Fleet' : 'Standard Private Tourism Vehicle'
       ),
+      highlights: Array.isArray(rawSnapshot?.highlights) ? rawSnapshot.highlights : [],
+      includes: Array.isArray(rawSnapshot?.includes)
+        ? rawSnapshot.includes
+        : (Array.isArray(rawSnapshot?.facilities) ? rawSnapshot.facilities : []),
       itinerary: Array.isArray(rawSnapshot?.itinerary)
         ? rawSnapshot.itinerary
         : (Array.isArray(rawDetails.itinerary) ? rawDetails.itinerary : [])
@@ -6328,20 +6533,20 @@ app.get([
     const uniqueCode = Math.max(0, safePdfNum(booking.uniqueCode, 0));
     const paymentAmount = safePdfNum(booking.paymentAmount, 0) || Math.max(0, baseAmount - verifiedDiscount + uniqueCode);
 
-    const customerNameSafe = safePdfStr(rawNameVal, 'Tamu Terdaftar');
+    const customerNameSafe = safePdfStr(rawNameVal, 'Guest');
     const participantNamesSafe = safePdfNameList(booking.participantsNames, customerNameSafe);
     const rawMembers = rawParticipantData.members || booking.participantsManifest || [];
     const manifestItems = Array.isArray(rawMembers) && rawMembers.length > 0
       ? rawMembers.map((m: any, i: number) => ({
-          name: safePdfStr(m?.name ?? m?.fullName ?? m, `Peserta ${i + 1}`),
+          name: safePdfStr(m?.name ?? m?.fullName ?? m, `Guest ${i + 1}`),
           nationality: safePdfStr(
             m?.nationality ?? m?.country,
-            booking.nationalityType === 'foreign' ? 'International' : 'Indonesia / Domestik'
+            booking.nationalityType === 'foreign' ? 'International' : 'Indonesia (Domestic)'
           )
         }))
       : participantNamesSafe.map((name: string) => ({
           name,
-          nationality: booking.nationalityType === 'foreign' ? 'International' : 'Indonesia / Domestik'
+          nationality: booking.nationalityType === 'foreign' ? 'International' : 'Indonesia (Domestic)'
         }));
 
     const bookingDateFormatted = safePdfDateId(
@@ -6382,6 +6587,10 @@ app.get([
     })();
 
     const pdfPayload = {
+      language: invoiceLanguage,
+      baseCurrency: 'IDR' as const,
+      exchangeRate: invoiceExchangeRate,
+      convertedAmount: invoiceConvertedTotal > 0 ? invoiceConvertedTotal : undefined,
       invoiceNumber: safePdfStr(rawBooking.invoiceNumber, `INV-${bookingCode}`),
       bookingCode,
       bookingDate: bookingDateFormatted,
@@ -6397,7 +6606,7 @@ app.get([
         nationality: nationalityLabel,
         pickupLocation: safePdfStr(
           rawDetails.pickupLocation ?? rawParticipantData.pickupLocation,
-          isShared ? 'Meeting Point Open Trip' : 'Sesuai Konfirmasi'
+          isShared ? 'Meeting Point Open Trip' : '-'
         ),
         dropoffLocation: safePdfStr(rawDetails.dropoffLocation ?? rawParticipantData.dropoffLocation, '') || undefined,
       },
@@ -6412,6 +6621,7 @@ app.get([
       trip: {
         title: tourSnapshot.tourName,
         package: tourSnapshot.packageName,
+        description: tourSnapshot.description || undefined,
         departureDate: safePdfStr(booking.departureDate ?? matchedBatch?.departureDate ?? rawDetails.date, '-'),
         duration: tourSnapshot.duration,
         participantsCount: Math.max(1, Math.round(safePdfNum(
@@ -6423,9 +6633,11 @@ app.get([
         vehicleName: tourSnapshot.vehicleName,
         pickupLocation: safePdfStr(
           rawDetails.pickupLocation ?? rawParticipantData.pickupLocation,
-          isShared ? 'Meeting Point Open Trip' : 'Sesuai Konfirmasi'
+          isShared ? 'Meeting Point Open Trip' : '-'
         ),
         dropoffLocation: safePdfStr(rawDetails.dropoffLocation ?? rawParticipantData.dropoffLocation, '') || undefined,
+        highlights: tourSnapshot.highlights,
+        includes: tourSnapshot.includes,
         itinerary: tourSnapshot.itinerary,
       },
       items: normalizedItems,
@@ -6434,7 +6646,10 @@ app.get([
         uniqueCode,
         discount: verifiedDiscount,
         totalPaid: paymentAmount,
-        currency: 'IDR',
+        currency: invoiceCurrency,
+        baseCurrency: 'IDR' as const,
+        exchangeRate: invoiceExchangeRate,
+        convertedAmount: invoiceConvertedTotal > 0 ? invoiceConvertedTotal : undefined,
         paidAt: safePdfStr(booking.paidAt, ''),
         paymentDate: paymentDateFormatted,
         paymentId: safePdfStr(
@@ -9453,15 +9668,14 @@ export async function ensureAppReady(): Promise<void> {
   }
 
   const initPromise = (async () => {
-    const mongoConfig = getMongoEnv();
-    const isProd = mongoConfig.isProduction;
-    const vercel = mongoConfig.isVercel;
-
-    console.log(`[Startup] SMART JOURNEY INITIALIZATION (env=${mongoConfig.environment}, db=${mongoConfig.dbName}, runtime=${vercel ? 'vercel-serverless' : 'node-server'})`);
+    const isProd = isProductionRuntime();
+    const vercel = isVercelRuntime();
 
     const ctx = await connectMongo();
     await ctx.db.command({ ping: 1 });
-    console.log(`[Startup] ✅ Verified MongoDB Atlas Connection: ${ctx.dbName} (${ctx.environment})`);
+    console.log(
+      `[Startup] SMART JOURNEY INITIALIZATION (env=${ctx.environment}, db=${ctx.dbName}, mode=${ctx.isInMemory ? 'in-memory' : 'mongodb-atlas'}, runtime=${vercel ? 'vercel-serverless' : 'node-server'})`
+    );
 
     // Ensure idempotent indexes across all 21 collections
     await ensureMongoIndexes();
@@ -9498,7 +9712,7 @@ export async function ensureAppReady(): Promise<void> {
     await syncAdminSessionsFromDB();
     await logPersistenceDiagnostics();
     logArtoPayStartupConfig();
-    console.log('[Startup] ✅ MongoDB Atlas and Core State Ready for Traffic.');
+    console.log(`[Startup] ✅ ${ctx.isInMemory ? 'In-Memory Preview Database' : 'MongoDB Atlas'} and Core State Ready for Traffic.`);
   })();
 
   globalInitCache.__smartJourneyAppReadyPromise = initPromise;
@@ -9521,13 +9735,12 @@ async function startServer() {
   } catch (err: any) {
     const safeMsg = sanitizeMongoError(err).message;
     console.error('[Startup Warning] Could not initialize MongoDB Atlas state:', safeMsg);
-    if (getAppEnvironment() === 'production') {
+    if (isVercelRuntime() && getAppEnvironment() === 'production') {
       console.error('[Startup Fatal] Production server initialization failed. Process exiting with code 1.');
       process.exit(1);
     }
     console.warn(
-      '[Startup Warning] Continuing in non-production dev mode so Vite UI loads. ' +
-        'Database endpoints will return HTTP 503 until STORAGE_MONGODB_URI or MONGODB_URI is configured (no fallback DB is used).'
+      '[Startup Warning] Continuing so UI loads. Configure STORAGE_MONGODB_URI or MONGODB_URI for persistent database storage.'
     );
   }
 

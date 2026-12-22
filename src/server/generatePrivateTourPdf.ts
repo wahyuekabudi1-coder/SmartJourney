@@ -7,6 +7,15 @@ import {
   resolveThemeFonts,
   ResolvedPdfFonts,
 } from './pdfTheme';
+import {
+  formatCurrencyValue,
+  formatExchangeRateLabel,
+  normalizeSupportedCurrency,
+  normalizeSupportedLanguage,
+  roundConvertedAmount,
+  type SupportedCurrency,
+  type SupportedLanguage,
+} from '../utils/exchangeRates';
 
 export interface InvoiceLineItem {
   no?: number;
@@ -17,6 +26,10 @@ export interface InvoiceLineItem {
 }
 
 export interface FinalSummaryPdfInput {
+  language?: SupportedLanguage | string;
+  baseCurrency?: 'IDR';
+  exchangeRate?: number;
+  convertedAmount?: number;
   invoiceNumber?: string;
   bookingCode: string;
   bookingDate: string;
@@ -42,6 +55,7 @@ export interface FinalSummaryPdfInput {
   trip: {
     title: string;
     package: string;
+    description?: string;
     departureDate: string;
     duration: string;
     participantsCount: number;
@@ -50,6 +64,8 @@ export interface FinalSummaryPdfInput {
     vehicleName: string;
     pickupLocation: string;
     dropoffLocation?: string;
+    highlights?: string[];
+    includes?: string[];
     itinerary?: any[];
   };
   items?: InvoiceLineItem[];
@@ -59,6 +75,9 @@ export interface FinalSummaryPdfInput {
     discount?: number;
     totalPaid: number;
     currency: string;
+    baseCurrency?: 'IDR';
+    exchangeRate?: number;
+    convertedAmount?: number;
     paidAt: string;
     paymentDate: string;
     paymentId: string;
@@ -85,23 +104,270 @@ export interface GeneratePdfOptions {
   disableLogo?: boolean;
 }
 
+/**
+ * Company identity MUST always remain in English regardless of booking language.
+ */
 const DEFAULT_COMPANY = {
   legalName: 'PT Sawah Jaya Trans',
   npwp: '20.876.765.7-657.000',
-  address: 'Jl. Puntadewa No. 192, Tumpang, Malang, Jawa Timur',
+  taxLabel: 'Tax ID (NPWP)',
+  address: 'Jl. Puntadewa No. 192, Tumpang, Malang, East Java, Indonesia',
   whatsapp: '+62 852-1234-7289',
   email: 'Info@sawahjayatrans.com',
   website: 'www.smartjourney.id',
   brand: 'Smart Journey',
   tagline: 'Go Beyond',
+  bankingNote: 'Official Settlement Entity: PT Sawah Jaya Trans (Indonesia)',
 } as const;
 
-const DEFAULT_TERMS: readonly string[] = [
-  'Dokumen invoice ini merupakan bukti konfirmasi pemesanan dan tanda terima pembayaran resmi yang sah dari Smart Journey (PT Sawah Jaya Trans).',
-  'Rincian penjemputan dan armada telah terjadwal secara resmi. Harap siap di lokasi penjemputan 15 menit sebelum waktu keberangkatan.',
-  'Dokumen ini dapat ditunjukkan langsung kepada pengemudi / tim penjemputan resmi Smart Journey saat hari keberangkatan.',
-  'Bantuan operasional & perubahan jadwal dapat dikonfirmasikan melalui WhatsApp resmi Smart Journey di +62 852-1234-7289.',
-];
+interface InvoiceI18n {
+  invoiceTitle: string;
+  docSubtitle: string;
+  statusPaid: string;
+  statusPending: string;
+  invoiceNumberLabel: string;
+  sectionBookingInfo: string;
+  bookingIdLabel: string;
+  bookingDateLabel: string;
+  travelDateLabel: string;
+  customerLabel: string;
+  phoneLabel: string;
+  emailLabel: string;
+  nationalityLabel: string;
+  paxLabel: string;
+  paxUnit: string;
+  pickupLabel: string;
+  vehicleLabel: string;
+  durationLabel: string;
+  thNo: string;
+  thDesc: string;
+  thQty: string;
+  thUnitPrice: string;
+  thAmount: string;
+  sectionPaymentInfo: string;
+  payMethodLabel: string;
+  providerLabel: string;
+  referenceLabel: string;
+  payDateLabel: string;
+  statusLabel: string;
+  payStatusPaid: string;
+  payStatusPending: string;
+  sectionPaymentSummary: string;
+  subtotalLabel: string;
+  discountLabel: string;
+  uniqueCodeLabel: string;
+  baseCurrencyLabel: string;
+  exchangeRateLabel: string;
+  bookingCurrencyLabel: string;
+  convertedAmountLabel: string;
+  totalLabel: string;
+  baseIdrRefPrefix: string;
+  rateMissingNote: string;
+  sectionTripSummary: string;
+  includesLabel: string;
+  itineraryLabel: string;
+  sectionTerms: string;
+  noteLabel: string;
+  verificationCodeLabel: string;
+  officialDocLabel: string;
+  pageLabel: (page: number, total: number) => string;
+  serviceCategory: (cat: string) => string;
+  terms: readonly string[];
+}
+
+const INVOICE_I18N: Record<SupportedLanguage, InvoiceI18n> = {
+  id: {
+    invoiceTitle: 'INVOICE',
+    docSubtitle: 'Konfirmasi Pemesanan & Bukti Pembayaran Resmi',
+    statusPaid: 'LUNAS',
+    statusPending: 'MENUNGGU PEMBAYARAN',
+    invoiceNumberLabel: 'NOMOR INVOICE',
+    sectionBookingInfo: 'Informasi Pemesanan',
+    bookingIdLabel: 'KODE BOOKING',
+    bookingDateLabel: 'TANGGAL PESAN',
+    travelDateLabel: 'TANGGAL PERJALANAN',
+    customerLabel: 'Nama Tamu',
+    phoneLabel: 'Telepon / WhatsApp',
+    emailLabel: 'Email',
+    nationalityLabel: 'Kewarganegaraan',
+    paxLabel: 'Jumlah Peserta',
+    paxUnit: 'Orang',
+    pickupLabel: 'Lokasi Penjemputan',
+    vehicleLabel: 'Armada / Kendaraan',
+    durationLabel: 'Durasi',
+    thNo: 'NO.',
+    thDesc: 'DESKRIPSI LAYANAN',
+    thQty: 'QTY',
+    thUnitPrice: 'HARGA SATUAN',
+    thAmount: 'JUMLAH',
+    sectionPaymentInfo: 'Informasi Pembayaran',
+    payMethodLabel: 'Metode',
+    providerLabel: 'Penyedia',
+    referenceLabel: 'Referensi',
+    payDateLabel: 'Tanggal Bayar',
+    statusLabel: 'Status',
+    payStatusPaid: 'LUNAS TERVERIFIKASI',
+    payStatusPending: 'MENUNGGU PEMBAYARAN',
+    sectionPaymentSummary: 'Ringkasan Pembayaran',
+    subtotalLabel: 'Subtotal',
+    discountLabel: 'Diskon',
+    uniqueCodeLabel: 'Kode Unik',
+    baseCurrencyLabel: 'Mata Uang Dasar',
+    exchangeRateLabel: 'Kurs Transaksi',
+    bookingCurrencyLabel: 'Mata Uang Pilihan',
+    convertedAmountLabel: 'Nilai Konversi',
+    totalLabel: 'TOTAL',
+    baseIdrRefPrefix: 'Dasar IDR:',
+    rateMissingNote: 'Kurs historis tidak tersedia; nominal ditampilkan dalam IDR.',
+    sectionTripSummary: 'Ringkasan Perjalanan',
+    includesLabel: 'Sudah Termasuk',
+    itineraryLabel: 'Rencana Perjalanan',
+    sectionTerms: 'Syarat & Catatan',
+    noteLabel: 'Catatan:',
+    verificationCodeLabel: 'Kode Verifikasi:',
+    officialDocLabel: 'Dokumen Resmi Sah',
+    pageLabel: (p, t) => `Halaman ${p} dari ${t}`,
+    serviceCategory: (c) => {
+      if (c === 'Open Trip') return 'Open Trip';
+      if (c === 'Airport Transfer') return 'Antar Jemput Bandara';
+      if (c === 'Car Rental') return 'Sewa Mobil';
+      if (c === 'Taxi Service') return 'Layanan Taksi';
+      if (c === 'Event & Gathering') return 'Event & Gathering';
+      return 'Private Tour';
+    },
+    terms: [
+      'Dokumen invoice ini merupakan bukti konfirmasi pemesanan dan tanda terima pembayaran resmi yang sah dari Smart Journey (PT Sawah Jaya Trans).',
+      'Rincian penjemputan dan armada telah terjadwal secara resmi. Harap siap di lokasi penjemputan 15 menit sebelum waktu keberangkatan.',
+      'Dokumen ini dapat ditunjukkan langsung kepada pengemudi / tim penjemputan resmi Smart Journey saat hari keberangkatan.',
+      'Bantuan operasional & perubahan jadwal dapat dikonfirmasikan melalui WhatsApp resmi Smart Journey di +62 852-1234-7289.',
+    ],
+  },
+  en: {
+    invoiceTitle: 'INVOICE',
+    docSubtitle: 'Official Booking Confirmation & Receipt',
+    statusPaid: 'PAID',
+    statusPending: 'PENDING PAYMENT',
+    invoiceNumberLabel: 'INVOICE NUMBER',
+    sectionBookingInfo: 'Booking Information',
+    bookingIdLabel: 'BOOKING ID',
+    bookingDateLabel: 'BOOKING DATE',
+    travelDateLabel: 'TRAVEL DATE',
+    customerLabel: 'Customer',
+    phoneLabel: 'Phone / WhatsApp',
+    emailLabel: 'Email',
+    nationalityLabel: 'Nationality',
+    paxLabel: 'Number of Guests',
+    paxUnit: 'Pax',
+    pickupLabel: 'Pickup Location',
+    vehicleLabel: 'Vehicle / Fleet',
+    durationLabel: 'Duration',
+    thNo: 'NO.',
+    thDesc: 'DESCRIPTION',
+    thQty: 'QTY',
+    thUnitPrice: 'UNIT PRICE',
+    thAmount: 'AMOUNT',
+    sectionPaymentInfo: 'Payment Information',
+    payMethodLabel: 'Payment Method',
+    providerLabel: 'Provider',
+    referenceLabel: 'Reference',
+    payDateLabel: 'Payment Date',
+    statusLabel: 'Status',
+    payStatusPaid: 'PAID — Verified',
+    payStatusPending: 'PENDING PAYMENT',
+    sectionPaymentSummary: 'Payment Summary',
+    subtotalLabel: 'Subtotal',
+    discountLabel: 'Discount',
+    uniqueCodeLabel: 'Unique Code',
+    baseCurrencyLabel: 'Base Currency',
+    exchangeRateLabel: 'Exchange Rate',
+    bookingCurrencyLabel: 'Booking Currency',
+    convertedAmountLabel: 'Converted Amount',
+    totalLabel: 'TOTAL',
+    baseIdrRefPrefix: 'Base IDR:',
+    rateMissingNote: 'Historical exchange rate unavailable; amounts displayed in base IDR.',
+    sectionTripSummary: 'Trip Overview & Highlights',
+    includesLabel: 'Included',
+    itineraryLabel: 'Itinerary Summary',
+    sectionTerms: 'Terms & Notes',
+    noteLabel: 'Note:',
+    verificationCodeLabel: 'Verification Code:',
+    officialDocLabel: 'Official Verified Document',
+    pageLabel: (p, t) => `Page ${p} of ${t}`,
+    serviceCategory: (c) => c,
+    terms: [
+      'This invoice serves as official booking confirmation and payment receipt issued by Smart Journey (PT Sawah Jaya Trans).',
+      'Pickup details and vehicle assignment are officially scheduled. Please be ready at your pickup location 15 minutes before departure.',
+      'Please present this document to your assigned Smart Journey driver or team upon pickup.',
+      'For operational assistance or schedule changes, contact Smart Journey official WhatsApp at +62 852-1234-7289.',
+    ],
+  },
+  zh: {
+    invoiceTitle: '发票 / 确认单',
+    docSubtitle: '官方预订确认单与付款收据',
+    statusPaid: '已付款',
+    statusPending: '待付款',
+    invoiceNumberLabel: '发票编号',
+    sectionBookingInfo: '预订信息',
+    bookingIdLabel: '预订编号',
+    bookingDateLabel: '预订日期',
+    travelDateLabel: '出行日期',
+    customerLabel: '游客姓名',
+    phoneLabel: '电话 / WhatsApp',
+    emailLabel: '电子邮箱',
+    nationalityLabel: '国籍 / 地区',
+    paxLabel: '参加人数',
+    paxUnit: '人',
+    pickupLabel: '接送地点',
+    vehicleLabel: '行程车辆',
+    durationLabel: '行程时长',
+    thNo: '序号',
+    thDesc: '服务项目说明',
+    thQty: '数量',
+    thUnitPrice: '单价',
+    thAmount: '金额',
+    sectionPaymentInfo: '付款信息',
+    payMethodLabel: '付款方式',
+    providerLabel: '支付平台',
+    referenceLabel: '交易参考号',
+    payDateLabel: '付款日期',
+    statusLabel: '付款状态',
+    payStatusPaid: '已付款 — 已核实',
+    payStatusPending: '待付款',
+    sectionPaymentSummary: '费用明细',
+    subtotalLabel: '小计',
+    discountLabel: '优惠折扣',
+    uniqueCodeLabel: '唯一校验码',
+    baseCurrencyLabel: '基础货币',
+    exchangeRateLabel: '锁定汇率',
+    bookingCurrencyLabel: '结算货币',
+    convertedAmountLabel: '折算金额',
+    totalLabel: '应付总额',
+    baseIdrRefPrefix: '基础 IDR：',
+    rateMissingNote: '未找到历史汇率，暂以基础货币 IDR 显示。',
+    sectionTripSummary: '行程概览',
+    includesLabel: '费用包含',
+    itineraryLabel: '行程安排',
+    sectionTerms: '条款与备注',
+    noteLabel: '备注：',
+    verificationCodeLabel: '验证码：',
+    officialDocLabel: '官方有效电子凭证',
+    pageLabel: (p, t) => `第 ${p} 页，共 ${t} 页`,
+    serviceCategory: (c) => {
+      if (c === 'Open Trip') return '拼团行程';
+      if (c === 'Airport Transfer') return '接送机服务';
+      if (c === 'Car Rental') return '包车服务';
+      if (c === 'Taxi Service') return '专车出行';
+      if (c === 'Event & Gathering') return '团队活动定制';
+      return '私人定制游';
+    },
+    terms: [
+      '本发票为 Smart Journey（PT Sawah Jaya Trans）出具的官方预订确认单及付款凭证。',
+      '接送时间与车辆已安排完毕，请于出发前 15 分钟在接送地点等候。',
+      '出行当天请向 Smart Journey 司机或工作人员出示本电子确认单。',
+      '如需行程协助或调整时间，请联系官方 WhatsApp：+62 852-1234-7289。',
+    ],
+  },
+};
 
 function toSafeString(value: unknown, fallback = ''): string {
   if (value === null || value === undefined) return fallback;
@@ -361,17 +627,18 @@ function drawEditorialSectionHeading(
   width: number
 ): number {
   const { colors, fontSize, letterSpacing, borderWidth } = PDF_THEME;
+  const isUnicode = Boolean(fonts.unicode && hasNonWinAnsiGlyphs(title));
   doc
-    .font(fonts.bold)
-    .fontSize(fontSize.section)
+    .font(isUnicode && fonts.unicode ? fonts.unicode : fonts.bold)
+    .fontSize(isUnicode ? fontSize.section + 1.2 : fontSize.section)
     .fillColor(colors.primary)
-    .text(title.toUpperCase(), x, y, {
+    .text(isUnicode ? title : title.toUpperCase(), x, y, {
       width,
-      characterSpacing: letterSpacing.section,
+      characterSpacing: isUnicode ? 0 : letterSpacing.section,
       lineBreak: false,
     });
 
-  const lineY = y + fontSize.section + 5.5;
+  const lineY = y + fontSize.section + 6;
   doc
     .save()
     .strokeColor(colors.border)
@@ -446,6 +713,24 @@ export function generatePrivateTourPdf(
           : ({} as FinalSummaryPdfInput['payment']);
       const rawCompany = (safeData.company || {}) as Record<string, any>;
 
+      const invoiceLanguage: SupportedLanguage = normalizeSupportedLanguage(safeData.language, 'id');
+      const i18n = INVOICE_I18N[invoiceLanguage];
+      const requestedCurrency: SupportedCurrency = normalizeSupportedCurrency(safePayment.currency, 'IDR');
+      const rawSnapshotRate = Number(safeData.exchangeRate ?? safePayment.exchangeRate ?? (requestedCurrency === 'IDR' ? 1 : 0));
+      const hasValidSnapshotRate =
+        requestedCurrency === 'IDR' || (Number.isFinite(rawSnapshotRate) && rawSnapshotRate > 0);
+      const effectiveCurrency: SupportedCurrency = hasValidSnapshotRate ? requestedCurrency : 'IDR';
+      const effectiveExchangeRate = requestedCurrency === 'IDR' ? 1 : (hasValidSnapshotRate ? rawSnapshotRate : 0);
+
+      const formatMoneyFromIDR = (idrVal: unknown): string => {
+        const numIDR = Math.max(0, Math.round(toSafeNumber(idrVal, 0)));
+        if (effectiveCurrency === 'IDR' || effectiveExchangeRate <= 0) {
+          return formatRupiah(numIDR);
+        }
+        const converted = roundConvertedAmount(numIDR / effectiveExchangeRate, effectiveCurrency);
+        return formatCurrencyValue(converted, effectiveCurrency);
+      };
+
       const bookingCode = toSafeString(safeData.bookingCode, 'BOOKING');
       const bookingDate = toSafeString(safeData.bookingDate, '-');
       const paymentStatusStr = toSafeString(safeData.paymentStatus, 'Pending');
@@ -453,7 +738,8 @@ export function generatePrivateTourPdf(
       const invoiceNum = toSafeString(safeData.invoiceNumber, `INV-${bookingCode}`);
       const travelDateVal = toSafeString(safeTrip.departureDate, '-');
       const rawTrip = safeTrip as Record<string, any>;
-      const serviceCategoryTitle = resolveServiceCategoryTitle(rawTrip);
+      const serviceCategoryRaw = resolveServiceCategoryTitle(rawTrip);
+      const serviceCategoryTitle = i18n.serviceCategory(serviceCategoryRaw);
 
       const custName = toSafeString(safeCustomer.name, '-');
       const custPhone = toSafeString(safeCustomer.phone, '-');
@@ -656,7 +942,7 @@ export function generatePrivateTourPdf(
         .font(fonts.regular)
         .fontSize(fontSize.companyMeta)
         .fillColor(colors.secondary)
-        .text(`NPWP ${companyNpwp}`, companyX, compY, {
+        .text(`${DEFAULT_COMPANY.taxLabel} ${companyNpwp}`, companyX, compY, {
           width: companyBlockW,
           align: 'right',
           lineBreak: false,
@@ -728,51 +1014,56 @@ export function generatePrivateTourPdf(
       const titleRightW = contentWidth * 0.36;
       const titleRightX = rightX - titleRightW;
 
+      const invoiceTitleText = renderText(i18n.invoiceTitle);
+      const isTitleUnicode = Boolean(fonts.unicode && hasNonWinAnsiGlyphs(invoiceTitleText));
       doc
-        .font(fonts.bold)
-        .fontSize(fontSize.invoiceTitle)
+        .font(isTitleUnicode && fonts.unicode ? fonts.unicode : fonts.bold)
+        .fontSize(isTitleUnicode ? 24 : fontSize.invoiceTitle)
         .fillColor(colors.text)
-        .text('INVOICE', leftX, titleTopY - 3, {
+        .text(invoiceTitleText, leftX, titleTopY - 3, {
           width: titleLeftW,
-          characterSpacing: letterSpacing.title,
+          characterSpacing: isTitleUnicode ? 0 : letterSpacing.title,
           lineBreak: false,
         });
 
+      const catTitleText = renderText(serviceCategoryTitle);
       doc
-        .font(fonts.medium)
+        .font(pickFont(catTitleText, 'medium'))
         .fontSize(fontSize.serviceSubtitle)
         .fillColor(colors.primary)
-        .text(serviceCategoryTitle, leftX, titleTopY + 33, {
+        .text(catTitleText, leftX, titleTopY + 33, {
           width: titleLeftW,
           lineBreak: false,
         });
 
+      const docSubText = renderText(i18n.docSubtitle);
       doc
-        .font(fonts.regular)
+        .font(pickFont(docSubText, 'regular'))
         .fontSize(fontSize.docSubtitle)
         .fillColor(colors.secondary)
-        .text('Official Booking Confirmation & Receipt', leftX, titleTopY + 50, {
+        .text(docSubText, leftX, titleTopY + 50, {
           width: titleLeftW,
           lineBreak: false,
         });
 
-      // Right: Clean typographic status line (NO rounded card, NO button badge)
-      const statusText = isPaid ? 'PAID  /  LUNAS' : 'PENDING  /  MENUNGGU';
+      // Right: Clean typographic status line
+      const statusText = renderText(isPaid ? i18n.statusPaid : i18n.statusPending);
+      const isStatusUni = Boolean(fonts.unicode && hasNonWinAnsiGlyphs(statusText));
       const statusColor = isPaid ? colors.primary : colors.secondary;
       const statusY = titleTopY + 4;
       doc
-        .font(fonts.bold)
-        .fontSize(fontSize.statusLabel)
+        .font(isStatusUni && fonts.unicode ? fonts.unicode : fonts.bold)
+        .fontSize(isStatusUni ? fontSize.statusLabel + 1.2 : fontSize.statusLabel)
         .fillColor(statusColor)
         .text(statusText, titleRightX, statusY, {
           width: titleRightW,
           align: 'right',
-          characterSpacing: letterSpacing.status,
+          characterSpacing: isStatusUni ? 0 : letterSpacing.status,
           lineBreak: false,
         });
 
       const statusTextW = doc.widthOfString(statusText, {
-        characterSpacing: letterSpacing.status,
+        characterSpacing: isStatusUni ? 0 : letterSpacing.status,
       });
       const statusRuleW = Math.max(52, statusTextW);
       doc
@@ -784,14 +1075,16 @@ export function generatePrivateTourPdf(
         .stroke()
         .restore();
 
+      const invNumLbl = renderText(i18n.invoiceNumberLabel);
+      const isInvNumUni = Boolean(fonts.unicode && hasNonWinAnsiGlyphs(invNumLbl));
       doc
-        .font(fonts.regular)
+        .font(isInvNumUni && fonts.unicode ? fonts.unicode : fonts.regular)
         .fontSize(fontSize.invoiceNumberLabel)
         .fillColor(colors.secondary)
-        .text('INVOICE NUMBER', titleRightX, statusY + 23, {
+        .text(invNumLbl, titleRightX, statusY + 23, {
           width: titleRightW,
           align: 'right',
-          characterSpacing: letterSpacing.label,
+          characterSpacing: isInvNumUni ? 0 : letterSpacing.label,
           lineBreak: false,
         });
 
@@ -813,7 +1106,7 @@ export function generatePrivateTourPdf(
       const bookingHeadingRuleY = drawEditorialSectionHeading(
         doc,
         fonts,
-        'Booking Information',
+        i18n.sectionBookingInfo,
         leftX,
         curY,
         contentWidth
@@ -825,15 +1118,15 @@ export function generatePrivateTourPdf(
       const rightInfoX = infoDividerX + spacing.columnGap / 2;
       const rightInfoW = rightX - rightInfoX;
 
-      // Left Column: Stacked Swiss metadata (Booking ID, Booking Date, Travel Date)
       let lY = infoTopY;
+      const bookingIdLbl = renderText(i18n.bookingIdLabel);
       doc
-        .font(fonts.regular)
+        .font(pickFont(bookingIdLbl, 'regular'))
         .fontSize(fontSize.label)
         .fillColor(colors.secondary)
-        .text('BOOKING ID', leftX, lY, {
+        .text(bookingIdLbl, leftX, lY, {
           width: leftInfoW,
-          characterSpacing: letterSpacing.label,
+          characterSpacing: hasNonWinAnsiGlyphs(bookingIdLbl) ? 0 : letterSpacing.label,
           lineBreak: false,
         });
       doc
@@ -843,13 +1136,14 @@ export function generatePrivateTourPdf(
         .text(bookingCode, leftX, lY + 9.5, { width: leftInfoW, lineBreak: false });
 
       lY += 29;
+      const bookingDateLbl = renderText(i18n.bookingDateLabel);
       doc
-        .font(fonts.regular)
+        .font(pickFont(bookingDateLbl, 'regular'))
         .fontSize(fontSize.label)
         .fillColor(colors.secondary)
-        .text('BOOKING DATE', leftX, lY, {
+        .text(bookingDateLbl, leftX, lY, {
           width: leftInfoW,
-          characterSpacing: letterSpacing.label,
+          characterSpacing: hasNonWinAnsiGlyphs(bookingDateLbl) ? 0 : letterSpacing.label,
           lineBreak: false,
         });
       doc
@@ -859,13 +1153,14 @@ export function generatePrivateTourPdf(
         .text(renderText(bookingDate), leftX, lY + 9.5, { width: leftInfoW, lineBreak: false });
 
       lY += 29;
+      const travelDateLbl = renderText(i18n.travelDateLabel);
       doc
-        .font(fonts.regular)
+        .font(pickFont(travelDateLbl, 'regular'))
         .fontSize(fontSize.label)
         .fillColor(colors.secondary)
-        .text('TRAVEL DATE', leftX, lY, {
+        .text(travelDateLbl, leftX, lY, {
           width: leftInfoW,
-          characterSpacing: letterSpacing.label,
+          characterSpacing: hasNonWinAnsiGlyphs(travelDateLbl) ? 0 : letterSpacing.label,
           lineBreak: false,
         });
       const safeTravelDate = renderText(travelDateVal);
@@ -886,26 +1181,33 @@ export function generatePrivateTourPdf(
 
       const leftInfoEndY = lY + 24;
 
-      // Right Column: Clean horizontal ledger (Customer, Phone, Email, Nationality, Pax)
       const cLabelW = 98;
       const cValX = rightInfoX + cLabelW + 10;
       const cValW = rightInfoW - cLabelW - 10;
 
+      const pickupValStr = renderText(toSafeString(safeTrip.pickupLocation || safeCustomer.pickupLocation, '-'));
+      const vehicleValStr = renderText(toSafeString(safeTrip.vehicleName, '-'));
+      const durationValStr = renderText(toSafeString(safeTrip.duration, '-'));
+
       const customerRows: Array<{ label: string; value: string; strong?: boolean }> = [
-        { label: 'Customer', value: renderText(custName), strong: true },
-        { label: 'Phone / WhatsApp', value: renderText(custPhone) },
-        { label: 'Email', value: renderText(custEmail) },
-        { label: 'Nationality', value: renderText(custNationality) },
-        { label: 'Number of Pax', value: `${guestCount} Pax`, strong: true },
+        { label: i18n.customerLabel, value: renderText(custName), strong: true },
+        { label: i18n.phoneLabel, value: renderText(custPhone) },
+        { label: i18n.emailLabel, value: renderText(custEmail) },
+        { label: i18n.nationalityLabel, value: renderText(custNationality) },
+        { label: i18n.paxLabel, value: `${guestCount} ${i18n.paxUnit}`, strong: true },
+        { label: i18n.durationLabel, value: durationValStr },
+        { label: i18n.vehicleLabel, value: vehicleValStr },
+        { label: i18n.pickupLabel, value: pickupValStr },
       ];
 
       let rY = infoTopY;
       customerRows.forEach((row) => {
+        const lblText = renderText(row.label);
         doc
-          .font(fonts.regular)
+          .font(pickFont(lblText, 'regular'))
           .fontSize(fontSize.body)
           .fillColor(colors.secondary)
-          .text(row.label, rightInfoX, rY, { width: cLabelW, lineBreak: false });
+          .text(lblText, rightInfoX, rY, { width: cLabelW, lineBreak: false });
 
         const vFont = pickFont(row.value, row.strong ? 'bold' : 'regular');
         doc.font(vFont).fontSize(fontSize.body);
@@ -914,13 +1216,12 @@ export function generatePrivateTourPdf(
           .fillColor(colors.text)
           .text(row.value, cValX, rY, { width: cValW, lineGap: 1.4 });
 
-        rY += Math.max(17, vH + 5);
+        rY += Math.max(15, vH + 4);
       });
 
       const rightInfoEndY = rY - 2;
       const infoEndY = Math.max(leftInfoEndY, rightInfoEndY);
 
-      // Subtle vertical separator between the two editorial columns
       doc
         .save()
         .strokeColor(colors.border)
@@ -930,7 +1231,7 @@ export function generatePrivateTourPdf(
         .stroke()
         .restore();
 
-      const infoBottomY = infoEndY + 12;
+      const infoBottomY = infoEndY + 10;
       doc
         .save()
         .strokeColor(colors.border)
@@ -944,7 +1245,6 @@ export function generatePrivateTourPdf(
 
       // =========================================================================
       // AREA D — TRANSACTION TABLE (Full-Width Swiss Financial Ledger)
-      // Slim Deep Green Header (#315B4F), White Rows, Hairline Horizontal Dividers
       // =========================================================================
       const { displayItems, subtotal, discount, uniqueCode, finalTotal } =
         normalizeLineItemsAndTotals(safeData, safeTrip, safePayment, guestCount);
@@ -967,35 +1267,41 @@ export function generatePrivateTourPdf(
         doc.restore();
 
         const headerTextY = curY + (tableStyle.headerHeight - fontSize.tableHeader) / 2 - 0.5;
-        doc.font(fonts.bold).fontSize(fontSize.tableHeader).fillColor(colors.tableHeaderText);
-        doc.text('NO.', colNoX, headerTextY, {
+        const headerIsUni = Boolean(fonts.unicode && hasNonWinAnsiGlyphs(i18n.thDesc));
+        doc
+          .font(headerIsUni && fonts.unicode ? fonts.unicode : fonts.bold)
+          .fontSize(fontSize.tableHeader)
+          .fillColor(colors.tableHeaderText);
+        const hdrSpacing = headerIsUni ? 0 : letterSpacing.tableHeader;
+
+        doc.text(renderText(i18n.thNo), colNoX, headerTextY, {
           width: colNoW,
           align: 'center',
-          characterSpacing: letterSpacing.tableHeader,
+          characterSpacing: hdrSpacing,
           lineBreak: false,
         });
-        doc.text('DESCRIPTION', colDescX + tableStyle.cellPaddingX, headerTextY, {
+        doc.text(renderText(i18n.thDesc), colDescX + tableStyle.cellPaddingX, headerTextY, {
           width: colDescW - tableStyle.cellPaddingX * 2,
           align: 'left',
-          characterSpacing: letterSpacing.tableHeader,
+          characterSpacing: hdrSpacing,
           lineBreak: false,
         });
-        doc.text('QTY', colQtyX, headerTextY, {
+        doc.text(renderText(i18n.thQty), colQtyX, headerTextY, {
           width: colQtyW,
           align: 'center',
-          characterSpacing: letterSpacing.tableHeader,
+          characterSpacing: hdrSpacing,
           lineBreak: false,
         });
-        doc.text('UNIT PRICE', colUnitX, headerTextY, {
+        doc.text(renderText(i18n.thUnitPrice), colUnitX, headerTextY, {
           width: colUnitW - tableStyle.cellPaddingX,
           align: 'right',
-          characterSpacing: letterSpacing.tableHeader,
+          characterSpacing: hdrSpacing,
           lineBreak: false,
         });
-        doc.text('AMOUNT', colAmtX, headerTextY, {
+        doc.text(renderText(i18n.thAmount), colAmtX, headerTextY, {
           width: colAmtW - tableStyle.cellPaddingX,
           align: 'right',
-          characterSpacing: letterSpacing.tableHeader,
+          characterSpacing: hdrSpacing,
           lineBreak: false,
         });
 
@@ -1045,21 +1351,24 @@ export function generatePrivateTourPdf(
           .fillColor(colors.secondary)
           .text(qtyText, colQtyX, textY, { width: colQtyW, align: 'center', lineBreak: false });
 
+        const unitMoney = renderText(formatMoneyFromIDR(item.unitPrice));
+        const amtMoney = renderText(formatMoneyFromIDR(item.amount));
+
         doc
-          .font(fonts.regular)
+          .font(pickFont(unitMoney, 'regular'))
           .fontSize(fontSize.tableCell)
           .fillColor(colors.text)
-          .text(formatRupiah(item.unitPrice), colUnitX, textY, {
+          .text(unitMoney, colUnitX, textY, {
             width: colUnitW - tableStyle.cellPaddingX,
             align: 'right',
             lineBreak: false,
           });
 
         doc
-          .font(fonts.medium)
+          .font(pickFont(amtMoney, 'medium'))
           .fontSize(fontSize.tableCell)
           .fillColor(colors.text)
-          .text(formatRupiah(item.amount), colAmtX, textY, {
+          .text(amtMoney, colAmtX, textY, {
             width: colAmtW - tableStyle.cellPaddingX,
             align: 'right',
             lineBreak: false,
@@ -1080,14 +1389,13 @@ export function generatePrivateTourPdf(
 
       // =========================================================================
       // AREA E — PAYMENT AREA (Asymmetric 2-Column Editorial Composition)
-      // Left: Payment Information ledger (zero icons/cards)
-      // Right: Payment Summary with dominant bold Deep Green TOTAL focal point
+      // Includes immutable currency & exchange rate snapshot details
       // =========================================================================
-      const estimatedPaymentH = uniqueCode > 0 ? 128 : 112;
+      const estimatedPaymentH = (effectiveCurrency !== 'IDR' ? 168 : 128) + (uniqueCode > 0 ? 16 : 0);
       ensureSpace(estimatedPaymentH);
 
       const payTopY = curY;
-      const payLeftW = contentWidth * 0.51;
+      const payLeftW = contentWidth * 0.50;
       const payRightW = contentWidth - payLeftW - spacing.columnGap;
       const payRightX = leftX + payLeftW + spacing.columnGap;
 
@@ -1095,7 +1403,7 @@ export function generatePrivateTourPdf(
       const pRuleY = drawEditorialSectionHeading(
         doc,
         fonts,
-        'Payment Information',
+        i18n.sectionPaymentInfo,
         leftX,
         payTopY,
         payLeftW
@@ -1110,28 +1418,39 @@ export function generatePrivateTourPdf(
         toSafeString(safePayment.paymentReference || safePayment.paymentId, bookingCode)
       );
       const payDateText = renderText(toSafeString(safePayment.paymentDate || safePayment.paidAt, '-'));
-      const payStatusLabel = isPaid ? 'PAID — Lunas Terverifikasi' : 'PENDING PAYMENT';
+      const payStatusLabel = renderText(isPaid ? i18n.payStatusPaid : i18n.payStatusPending);
 
       const paymentRows: Array<{ label: string; value: string; color?: string; bold?: boolean }> = [
-        { label: 'Payment Method', value: payMethodText },
-        { label: 'Provider', value: payProviderText },
-        { label: 'Reference', value: payRefText },
-        { label: 'Payment Date', value: payDateText },
+        { label: i18n.payMethodLabel, value: payMethodText },
+        { label: i18n.providerLabel, value: payProviderText },
+        { label: i18n.referenceLabel, value: payRefText },
+        { label: i18n.payDateLabel, value: payDateText },
         {
-          label: 'Status',
+          label: i18n.statusLabel,
           value: payStatusLabel,
           color: isPaid ? colors.primary : colors.secondary,
           bold: true,
         },
+        { label: i18n.baseCurrencyLabel, value: 'IDR' },
+        { label: i18n.bookingCurrencyLabel, value: requestedCurrency },
       ];
+      if (requestedCurrency !== 'IDR') {
+        paymentRows.push({
+          label: i18n.exchangeRateLabel,
+          value: hasValidSnapshotRate
+            ? formatExchangeRateLabel(requestedCurrency, effectiveExchangeRate)
+            : i18n.rateMissingNote,
+        });
+      }
 
       let pY = pRuleY + 11;
       paymentRows.forEach((row) => {
+        const lblText = renderText(row.label);
         doc
-          .font(fonts.regular)
+          .font(pickFont(lblText, 'regular'))
           .fontSize(fontSize.body)
           .fillColor(colors.secondary)
-          .text(row.label, leftX, pY, { width: pLabelW, lineBreak: false });
+          .text(lblText, leftX, pY, { width: pLabelW, lineBreak: false });
 
         const vFont = pickFont(row.value, row.bold ? 'bold' : 'regular');
         doc.font(vFont).fontSize(fontSize.body);
@@ -1140,14 +1459,14 @@ export function generatePrivateTourPdf(
           .fillColor(row.color || colors.text)
           .text(row.value, pValX, pY, { width: pValW, lineGap: 1.4 });
 
-        pY += Math.max(16.5, vH + 4.5);
+        pY += Math.max(15.5, vH + 4);
       });
 
       // Right — PAYMENT SUMMARY (Hero TOTAL focal point)
       const sRuleY = drawEditorialSectionHeading(
         doc,
         fonts,
-        'Payment Summary',
+        i18n.sectionPaymentSummary,
         payRightX,
         payTopY,
         payRightW
@@ -1160,37 +1479,48 @@ export function generatePrivateTourPdf(
         valueColor: string,
         isStrong = false
       ) => {
+        const lText = renderText(label);
+        const vText = renderText(value);
         doc
-          .font(isStrong ? fonts.medium : fonts.regular)
+          .font(pickFont(lText, isStrong ? 'medium' : 'regular'))
           .fontSize(fontSize.body)
           .fillColor(colors.secondary)
-          .text(label, payRightX, sY, { width: payRightW * 0.52, lineBreak: false });
+          .text(lText, payRightX, sY, { width: payRightW * 0.52, lineBreak: false });
         doc
-          .font(isStrong ? fonts.bold : fonts.regular)
+          .font(pickFont(vText, isStrong ? 'bold' : 'regular'))
           .fontSize(fontSize.body)
           .fillColor(valueColor)
-          .text(value, payRightX + payRightW * 0.42, sY, {
+          .text(vText, payRightX + payRightW * 0.42, sY, {
             width: payRightW * 0.58,
             align: 'right',
             lineBreak: false,
           });
-        sY += 16.5;
+        sY += 16;
       };
 
-      drawSummaryLine('Subtotal', formatRupiah(subtotal), colors.text, true);
+      drawSummaryLine(i18n.subtotalLabel, formatMoneyFromIDR(subtotal), colors.text, true);
       drawSummaryLine(
-        'Discount',
-        discount > 0 ? `- ${formatRupiah(discount)}` : 'Rp 0',
+        i18n.discountLabel,
+        discount > 0 ? `- ${formatMoneyFromIDR(discount)}` : formatMoneyFromIDR(0),
         colors.text,
         false
       );
       if (uniqueCode > 0) {
-        drawSummaryLine('Unique Code', `+ ${formatRupiah(uniqueCode)}`, colors.text, false);
+        drawSummaryLine(i18n.uniqueCodeLabel, `+ ${formatMoneyFromIDR(uniqueCode)}`, colors.text, false);
       }
 
-      // Soft green tint strictly ONLY on TOTAL strip (top accent hairline + clean bottom rule)
+      const finalTotalFormatted = formatMoneyFromIDR(finalTotal);
+      if (effectiveCurrency !== 'IDR' && effectiveExchangeRate > 0) {
+        const storedConverted = Number(safeData.convertedAmount ?? safePayment.convertedAmount ?? 0);
+        const displayConverted = storedConverted > 0 && uniqueCode === 0 && discount === 0
+          ? formatCurrencyValue(storedConverted, effectiveCurrency)
+          : finalTotalFormatted;
+        drawSummaryLine(i18n.convertedAmountLabel, displayConverted, colors.primary, true);
+      }
+
+      // Soft green tint strictly ONLY on TOTAL strip
       const totalStripY = sY + 5;
-      const totalStripH = 38;
+      const totalStripH = effectiveCurrency !== 'IDR' ? 46 : 38;
       doc.save();
       doc.rect(payRightX, totalStripY, payRightW, totalStripH).fill(colors.softGreenBg);
       doc
@@ -1207,38 +1537,130 @@ export function generatePrivateTourPdf(
         .stroke();
       doc.restore();
 
+      const totalLabelText = renderText(i18n.totalLabel);
       doc
-        .font(fonts.bold)
+        .font(pickFont(totalLabelText, 'bold'))
         .fontSize(fontSize.totalLabel)
         .fillColor(colors.primary)
-        .text('TOTAL', payRightX + 10, totalStripY + 14.5, {
-          characterSpacing: letterSpacing.label,
+        .text(totalLabelText, payRightX + 10, totalStripY + 12, {
+          characterSpacing: hasNonWinAnsiGlyphs(totalLabelText) ? 0 : letterSpacing.label,
           lineBreak: false,
         });
 
+      const finalTotalText = renderText(finalTotalFormatted);
       doc
-        .font(fonts.bold)
+        .font(pickFont(finalTotalText, 'bold'))
         .fontSize(fontSize.totalValue)
         .fillColor(colors.primary)
-        .text(formatRupiah(finalTotal), payRightX + 58, totalStripY + 10, {
+        .text(finalTotalText, payRightX + 58, totalStripY + 8, {
           width: payRightW - 68,
           align: 'right',
           lineBreak: false,
         });
 
+      if (effectiveCurrency !== 'IDR') {
+        const refText = renderText(`${i18n.baseIdrRefPrefix} ${formatRupiah(finalTotal)}`);
+        doc
+          .font(pickFont(refText, 'regular'))
+          .fontSize(fontSize.small)
+          .fillColor(colors.secondary)
+          .text(refText, payRightX + 10, totalStripY + 31, {
+            width: payRightW - 20,
+            align: 'right',
+            lineBreak: false,
+          });
+      }
+
       curY = Math.max(pY, totalStripY + totalStripH) + sectionSpacing.afterPayment;
+
+      // =========================================================================
+      // AREA E2 — OPTIONAL TRIP DESCRIPTION / INCLUDES / ITINERARY SUMMARY
+      // =========================================================================
+      const tripDescText = renderText(toSafeString(safeTrip.description, ''));
+      const tripIncludes = Array.isArray(safeTrip.includes)
+        ? safeTrip.includes.map((s) => renderText(toSafeString(s, ''))).filter(Boolean).slice(0, 6)
+        : [];
+      const tripItineraryLines: string[] = Array.isArray(safeTrip.itinerary)
+        ? safeTrip.itinerary
+            .slice(0, 6)
+            .map((entry: any) => {
+              if (typeof entry === 'string') return renderText(entry.trim());
+              if (entry && typeof entry === 'object') {
+                if (Array.isArray(entry.activities)) {
+                  const title = toSafeString(entry.title, `Day ${entry.day || 1}`);
+                  const acts = entry.activities
+                    .slice(0, 4)
+                    .map((a: any) => [toSafeString(a?.time, ''), toSafeString(a?.title, '')].filter(Boolean).join(' '))
+                    .filter(Boolean)
+                    .join(' · ');
+                  return renderText([title, acts].filter(Boolean).join(': '));
+                }
+                return renderText([toSafeString(entry.time, ''), toSafeString(entry.title, '')].filter(Boolean).join(' — '));
+              }
+              return '';
+            })
+            .filter(Boolean)
+        : [];
+
+      if (tripDescText || tripIncludes.length > 0 || tripItineraryLines.length > 0) {
+        const estSummaryH = 40 + (tripDescText ? 26 : 0) + (tripIncludes.length > 0 ? 22 : 0) + tripItineraryLines.length * 13;
+        ensureSpace(Math.min(180, estSummaryH));
+
+        const tripHeadingY = drawEditorialSectionHeading(
+          doc,
+          fonts,
+          i18n.sectionTripSummary,
+          leftX,
+          curY,
+          contentWidth
+        );
+        let tY = tripHeadingY + 9;
+
+        if (tripDescText) {
+          const shortDesc = tripDescText.length > 260 ? `${tripDescText.slice(0, 257)}...` : tripDescText;
+          doc.font(pickFont(shortDesc, 'regular')).fontSize(fontSize.terms);
+          const dH = doc.heightOfString(shortDesc, { width: contentWidth, lineGap: 1.5 });
+          doc.fillColor(colors.secondary).text(shortDesc, leftX, tY, { width: contentWidth, lineGap: 1.5 });
+          tY += dH + 6;
+        }
+
+        if (tripIncludes.length > 0) {
+          const incLine = renderText(`${i18n.includesLabel}: ${tripIncludes.join(' · ')}`);
+          doc.font(pickFont(incLine, 'regular')).fontSize(fontSize.terms);
+          const iH = doc.heightOfString(incLine, { width: contentWidth, lineGap: 1.5 });
+          doc.fillColor(colors.text).text(incLine, leftX, tY, { width: contentWidth, lineGap: 1.5 });
+          tY += iH + 5;
+        }
+
+        if (tripItineraryLines.length > 0) {
+          const itinHdr = renderText(`${i18n.itineraryLabel}:`);
+          doc.font(pickFont(itinHdr, 'bold')).fontSize(fontSize.terms).fillColor(colors.primary).text(itinHdr, leftX, tY, { width: contentWidth });
+          tY += 11;
+          tripItineraryLines.forEach((line) => {
+            doc.font(pickFont(line, 'regular')).fontSize(fontSize.small);
+            const lH = doc.heightOfString(`• ${line}`, { width: contentWidth - 10, lineGap: 1.4 });
+            doc.fillColor(colors.secondary).text(`• ${line}`, leftX + 8, tY, { width: contentWidth - 10, lineGap: 1.4 });
+            tY += lH + 2.5;
+          });
+        }
+
+        curY = tY + 14;
+      }
 
       // =========================================================================
       // AREA F — TERMS & NOTES (Simple Full-Width Numbered List, Zero Icons)
       // =========================================================================
       const extraNote = renderText(toSafeString(safeData.notes, ''));
+      const localizedTerms = i18n.terms;
       const measureTermsHeight = (): number => {
         let totalH = 22;
-        doc.font(fonts.regular).fontSize(fontSize.terms);
-        DEFAULT_TERMS.forEach((t) => {
-          totalH += doc.heightOfString(t, { width: contentWidth - 16, lineGap: 1.6 }) + 4.5;
+        localizedTerms.forEach((t) => {
+          const rt = renderText(t);
+          doc.font(pickFont(rt, 'regular')).fontSize(fontSize.terms);
+          totalH += doc.heightOfString(rt, { width: contentWidth - 16, lineGap: 1.6 }) + 4.5;
         });
         if (extraNote) {
+          doc.font(pickFont(extraNote, 'regular')).fontSize(fontSize.terms);
           totalH += 16 + doc.heightOfString(extraNote, { width: contentWidth - 16, lineGap: 1.6 });
         }
         return totalH;
@@ -1249,21 +1671,22 @@ export function generatePrivateTourPdf(
       const termsRuleY = drawEditorialSectionHeading(
         doc,
         fonts,
-        'Terms & Notes',
+        i18n.sectionTerms,
         leftX,
         curY,
         contentWidth
       );
       let termY = termsRuleY + 9;
 
-      DEFAULT_TERMS.forEach((termText, idx) => {
+      localizedTerms.forEach((rawTermText, idx) => {
+        const termText = renderText(rawTermText);
         doc
           .font(fonts.bold)
           .fontSize(fontSize.terms)
           .fillColor(colors.primary)
           .text(`${idx + 1}.`, leftX, termY, { width: 12, lineBreak: false });
 
-        doc.font(fonts.regular).fontSize(fontSize.terms);
+        doc.font(pickFont(termText, 'regular')).fontSize(fontSize.terms);
         const h = doc.heightOfString(termText, { width: contentWidth - 16, lineGap: 1.6 });
         doc
           .fillColor(colors.secondary)
@@ -1274,15 +1697,16 @@ export function generatePrivateTourPdf(
 
       if (extraNote) {
         termY += 4;
+        const noteLbl = renderText(i18n.noteLabel);
         doc
-          .font(fonts.medium)
+          .font(pickFont(noteLbl, 'medium'))
           .fontSize(fontSize.termsNoteLabel)
           .fillColor(colors.text)
-          .text('Note:', leftX + 16, termY, { lineBreak: false });
+          .text(noteLbl, leftX + 16, termY, { lineBreak: false });
         const noteFont = pickFont(extraNote, 'regular');
         doc.font(noteFont).fontSize(fontSize.terms);
-        const noteX = leftX + 42;
-        const noteW = contentWidth - 42;
+        const noteX = leftX + 46;
+        const noteW = contentWidth - 46;
         const noteH = doc.heightOfString(extraNote, { width: noteW, lineGap: 1.6 });
         doc.fillColor(colors.secondary).text(extraNote, noteX, termY, {
           width: noteW,
@@ -1292,7 +1716,7 @@ export function generatePrivateTourPdf(
       }
 
       // =========================================================================
-      // AREA G — VERIFICATION FOOTER (Minimalist, Hairline Rule Only, Bottom Anchor)
+      // AREA G — VERIFICATION FOOTER (English legal entity preserved always)
       // =========================================================================
       const vHash = toSafeString(safeData.verificationHash, `SJ-VERIFIED-${bookingCode}-0238895Z`);
 
@@ -1320,12 +1744,13 @@ export function generatePrivateTourPdf(
       drawMinimalVerificationSeal(doc, sealX, sealY, 8);
 
       const vTextX = sealX + 16;
+      const vCodeLbl = renderText(i18n.verificationCodeLabel);
       doc
-        .font(fonts.regular)
+        .font(pickFont(vCodeLbl, 'regular'))
         .fontSize(fontSize.small)
         .fillColor(colors.secondary)
-        .text('Kode Verifikasi:', vTextX, footerY + 13.5, {
-          characterSpacing: letterSpacing.label,
+        .text(vCodeLbl, vTextX, footerY + 13.5, {
+          characterSpacing: hasNonWinAnsiGlyphs(vCodeLbl) ? 0 : letterSpacing.label,
           lineBreak: false,
         });
 
@@ -1338,11 +1763,12 @@ export function generatePrivateTourPdf(
           lineBreak: false,
         });
 
+      const offDocText = renderText(i18n.officialDocLabel);
       doc
-        .font(fonts.bold)
+        .font(pickFont(offDocText, 'bold'))
         .fontSize(fontSize.footerStatus)
         .fillColor(colors.primary)
-        .text('Dokumen Resmi Sah', rightX - 180, footerY + 14, {
+        .text(offDocText, rightX - 180, footerY + 14, {
           width: 180,
           align: 'right',
           lineBreak: false,
@@ -1358,24 +1784,24 @@ export function generatePrivateTourPdf(
         .font(fonts.regular)
         .fontSize(fontSize.small)
         .fillColor(colors.secondary)
-        .text('Smart Journey  ·  PT Sawah Jaya Trans', rightX - 200, footerY + 31, {
-          width: 200,
+        .text(DEFAULT_COMPANY.bankingNote, rightX - 230, footerY + 31, {
+          width: 230,
           align: 'right',
           lineBreak: false,
         });
 
-      // Multi-page indicator safely stamped with bottom margin temporarily zeroed.
       if (finalTotalPages > 1) {
         for (let i = 0; i < finalTotalPages; i++) {
           doc.switchToPage(finalRange.start + i);
           const prevBottom = doc.page.margins.bottom;
           doc.page.margins.bottom = 0;
+          const pgLabel = renderText(i18n.pageLabel(i + 1, finalTotalPages));
           doc
-            .font(fonts.regular)
+            .font(pickFont(pgLabel, 'regular'))
             .fontSize(fontSize.small)
             .fillColor(colors.secondary)
             .text(
-              `Page ${i + 1} of ${finalTotalPages}`,
+              pgLabel,
               leftX,
               page.height - pageMargin.bottom + 10,
               {

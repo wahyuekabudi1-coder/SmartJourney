@@ -23,9 +23,10 @@ import {
   SlidersHorizontal,
   Car,
   Calendar,
-  Info
+  Info,
+  Globe
 } from 'lucide-react';
-import type { Tour } from '../../types';
+import type { Tour, LocalizedTourContent } from '../../types';
 import type { Trip as ShareTourTrip } from '../../sharetour/types';
 import {
   MAX_TOUR_GALLERY_IMAGES,
@@ -295,6 +296,116 @@ export default function ServiceWizard({
       : []
   );
   const [showAdvancedContent, setShowAdvancedContent] = useState(false);
+
+  // Tri-language translation state (ID stays bound to primary fields above for backward compatibility)
+  const [contentLang, setContentLang] = useState<'id' | 'en' | 'zh'>('id');
+  const formatItineraryLines = (raw: any[] | undefined): string => {
+    if (!Array.isArray(raw) || raw.length === 0) return '';
+    const out: string[] = [];
+    for (const item of raw) {
+      if (typeof item === 'string') {
+        if (item.trim()) out.push(item.trim());
+      } else if (item && typeof item === 'object' && Array.isArray(item.activities)) {
+        const dayNum = Number(item.day || 1);
+        const dayTitle = String(item.title || `Day ${dayNum}`).trim();
+        for (const act of item.activities) {
+          out.push(`Day ${dayNum} - ${dayTitle} | ${act?.time || ''} | ${act?.title || ''} | ${act?.description || ''}`);
+        }
+      }
+    }
+    return out.join('\n');
+  };
+  const formatFaqLines = (raw: any[] | undefined): string => {
+    if (!Array.isArray(raw) || raw.length === 0) return '';
+    return raw
+      .map((f) => {
+        const q = String(f?.question || f?.q || '').trim();
+        const a = String(f?.answer || f?.a || '').trim();
+        return q || a ? `${q} || ${a}` : '';
+      })
+      .filter(Boolean)
+      .join('\n');
+  };
+  const [translationsDraft, setTranslationsDraft] = useState<
+    Record<'en' | 'zh', {
+      name: string;
+      duration: string;
+      description: string;
+      highlightsText: string;
+      itineraryText: string;
+      includesText: string;
+      excludesText: string;
+      faqText: string;
+    }>
+  >(() => {
+    const tEn = entity?.translations?.en || {};
+    const tZh = entity?.translations?.zh || {};
+    return {
+      en: {
+        name: String(tEn.name || ''),
+        duration: String(tEn.duration || ''),
+        description: String(tEn.description || ''),
+        highlightsText: Array.isArray(tEn.highlights) ? tEn.highlights.join('\n') : '',
+        itineraryText: formatItineraryLines(tEn.itinerary),
+        includesText: Array.isArray(tEn.includes) ? tEn.includes.join('\n') : '',
+        excludesText: Array.isArray(tEn.excludes) ? tEn.excludes.join('\n') : '',
+        faqText: formatFaqLines(tEn.faq),
+      },
+      zh: {
+        name: String(tZh.name || ''),
+        duration: String(tZh.duration || ''),
+        description: String(tZh.description || ''),
+        highlightsText: Array.isArray(tZh.highlights) ? tZh.highlights.join('\n') : '',
+        itineraryText: formatItineraryLines(tZh.itinerary),
+        includesText: Array.isArray(tZh.includes) ? tZh.includes.join('\n') : '',
+        excludesText: Array.isArray(tZh.excludes) ? tZh.excludes.join('\n') : '',
+        faqText: formatFaqLines(tZh.faq),
+      },
+    };
+  });
+
+  const splitLines = (text: string) =>
+    text.split('\n').map((s) => s.trim()).filter(Boolean);
+
+  const parseFaqLines = (text: string) =>
+    text
+      .split('\n')
+      .map((line) => {
+        const idx = line.indexOf('||');
+        if (idx === -1) return null;
+        const question = line.slice(0, idx).trim();
+        const answer = line.slice(idx + 2).trim();
+        return question && answer ? { question, answer } : null;
+      })
+      .filter((x): x is { question: string; answer: string } => Boolean(x));
+
+  const translationMissingReport = useMemo(() => {
+    const idMissing: string[] = [];
+    if (!name.trim()) idMissing.push('Nama');
+    if (!description.trim()) idMissing.push('Deskripsi');
+    if (highlights.filter((s) => s.trim()).length === 0) idMissing.push('Highlights');
+    if (itinerary.filter((i) => i.title.trim() || i.description.trim()).length === 0) idMissing.push('Itinerary');
+    if (includes.filter((s) => s.trim()).length === 0) idMissing.push('Includes');
+    if (excludes.filter((s) => s.trim()).length === 0) idMissing.push('Excludes');
+
+    const checkLang = (lang: 'en' | 'zh') => {
+      const d = translationsDraft[lang];
+      const missing: string[] = [];
+      if (!d.name.trim()) missing.push('Title');
+      if (!d.description.trim()) missing.push('Description');
+      if (splitLines(d.highlightsText).length === 0) missing.push('Highlights');
+      if (splitLines(d.itineraryText).length === 0) missing.push('Itinerary');
+      if (splitLines(d.includesText).length === 0) missing.push('Includes');
+      if (splitLines(d.excludesText).length === 0) missing.push('Excludes');
+      return missing;
+    };
+
+    return {
+      id: idMissing,
+      en: checkLang('en'),
+      zh: checkLang('zh'),
+    };
+  }, [name, description, highlights, itinerary, includes, excludes, translationsDraft]);
 
   // --- TAHAP 2 & 3: BIAYA & HARGA ---
   const [pricingConfig, setPricingConfig] = useState<ServicePricingConfig>(() =>
@@ -638,6 +749,38 @@ export default function ServiceWizard({
       ? (refWni > 0 ? Math.round(refWni / 16000) : 0)
       : (initialTour?.startingPrice ?? initialTrip?.startingPrice ?? (refWni > 0 ? Math.round(refWni / 16000) : 0));
 
+    const buildLocalizedEntry = (lang: 'en' | 'zh'): LocalizedTourContent => {
+      const d = translationsDraft[lang];
+      return {
+        ...(d.name.trim() ? { name: d.name.trim() } : {}),
+        ...(d.duration.trim() ? { duration: d.duration.trim() } : {}),
+        ...(d.description.trim() ? { description: d.description.trim() } : {}),
+        ...(splitLines(d.highlightsText).length > 0 ? { highlights: splitLines(d.highlightsText) } : {}),
+        ...(splitLines(d.itineraryText).length > 0 ? { itinerary: splitLines(d.itineraryText) } : {}),
+        ...(splitLines(d.includesText).length > 0 ? { includes: splitLines(d.includesText) } : {}),
+        ...(splitLines(d.excludesText).length > 0 ? { excludes: splitLines(d.excludesText) } : {}),
+        ...(parseFaqLines(d.faqText).length > 0 ? { faq: parseFaqLines(d.faqText) } : {}),
+      };
+    };
+
+    const enEntry = buildLocalizedEntry('en');
+    const zhEntry = buildLocalizedEntry('zh');
+    const translationsPayload: Partial<Record<'id' | 'en' | 'zh', LocalizedTourContent>> = {
+      id: {
+        name: name.trim(),
+        duration: formattedDuration,
+        description: description.trim() || `Paket wisata privat ${name.trim()} bersama Smart Journey.`,
+        highlights: cleanHighlights,
+        itinerary: structuredItinerary as any,
+        includes: cleanIncludes,
+        excludes: cleanExcludes,
+        facilities: cleanFacilities,
+        faq: cleanFaqs,
+      },
+      ...(Object.keys(enEntry).length > 0 ? { en: enEntry } : {}),
+      ...(Object.keys(zhEntry).length > 0 ? { zh: zhEntry } : {}),
+    };
+
     return {
       ...(initialTour || {}),
       id: initialTour?.id || `tour-${Date.now()}`,
@@ -672,6 +815,7 @@ export default function ServiceWizard({
       additionalInfo: additionalInfo.trim() || undefined,
       bookingInfo: bookingInfo.trim() || undefined,
       faq: cleanFaqs,
+      translations: translationsPayload,
       pricingConfig: shouldApplyDynamicPricing
         ? { ...pricingConfig, isPricingDraft: publishStatus !== 'published' }
         : undefined,
@@ -998,10 +1142,243 @@ export default function ServiceWizard({
       {/* ================================================================= */}
       {step === 1 && (
         <div className="space-y-6">
-          {/* Core Identity */}
+          {/* Tri-language content selector & completeness notice */}
+          <div className={`p-4 sm:p-5 rounded-2xl border ${surface} space-y-3`}>
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-bold flex items-center gap-2">
+                  <Globe className="h-4 w-4 text-amber-500" />
+                  Bahasa Konten Paket Tour (ID / EN / ZH)
+                </h3>
+                <p className={`text-xs mt-0.5 ${mutedText}`}>
+                  Standar pembuatan tour baru mendukung Bahasa Indonesia, English, dan Chinese (Simplified). Data harga &amp; kendaraan tetap satu sumber (IDR).
+                </p>
+              </div>
+              <div className="flex items-center gap-1.5 flex-wrap" data-testid="admin-tour-lang-tabs">
+                {(['id', 'en', 'zh'] as const).map((lng) => {
+                  const missingCount = translationMissingReport[lng].length;
+                  const active = contentLang === lng;
+                  const label = lng === 'id' ? 'Indonesia (ID)' : lng === 'en' ? 'English (EN)' : '中文 (ZH)';
+                  return (
+                    <button
+                      key={lng}
+                      type="button"
+                      data-testid={`admin-lang-tab-${lng}`}
+                      onClick={() => setContentLang(lng)}
+                      className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition-colors cursor-pointer flex items-center gap-1.5 ${
+                        active
+                          ? 'bg-[#315B4F] text-white border-[#315B4F]'
+                          : isDark
+                            ? 'bg-neutral-800 border-neutral-700 text-neutral-300 hover:bg-neutral-700'
+                            : 'bg-neutral-50 border-neutral-200 text-neutral-700 hover:bg-neutral-100'
+                      }`}
+                    >
+                      <span>{label}</span>
+                      <span
+                        className={`inline-block w-2 h-2 rounded-full ${
+                          missingCount === 0 ? 'bg-emerald-400' : 'bg-amber-400'
+                        }`}
+                        title={missingCount === 0 ? 'Lengkap' : `${missingCount} bagian belum diisi`}
+                      />
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {(translationMissingReport.id.length > 0 ||
+              translationMissingReport.en.length > 0 ||
+              translationMissingReport.zh.length > 0) && (
+              <div
+                data-testid="admin-translation-warning"
+                className={`p-3 rounded-xl border text-xs flex items-start gap-2.5 ${
+                  isDark
+                    ? 'border-amber-500/30 bg-amber-950/25 text-amber-200'
+                    : 'border-amber-200 bg-amber-50 text-amber-900'
+                }`}
+              >
+                <AlertTriangle className="h-4 w-4 text-amber-600 shrink-0 mt-0.5" />
+                <div className="space-y-1">
+                  <p className="font-semibold">Peringatan Kelengkapan Terjemahan:</p>
+                  <ul className="space-y-0.5 text-[11px]">
+                    {translationMissingReport.id.length > 0 && (
+                      <li><strong>ID:</strong> Belum lengkap ({translationMissingReport.id.join(', ')})</li>
+                    )}
+                    {translationMissingReport.en.length > 0 && (
+                      <li><strong>EN:</strong> Belum lengkap ({translationMissingReport.en.join(', ')})</li>
+                    )}
+                    {translationMissingReport.zh.length > 0 && (
+                      <li><strong>ZH:</strong> Belum lengkap ({translationMissingReport.zh.join(', ')})</li>
+                    )}
+                  </ul>
+                </div>
+              </div>
+            )}
+
+            {contentLang !== 'id' && (
+              <div
+                data-testid={`admin-translation-editor-${contentLang}`}
+                className={`pt-3 mt-1 border-t ${isDark ? 'border-neutral-800' : 'border-neutral-200'} space-y-4`}
+              >
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div className="md:col-span-1">
+                    <label className={labelCls}>
+                      {contentLang === 'en' ? 'Tour Title (English)' : '行程标题（简体中文）'}
+                    </label>
+                    <input
+                      type="text"
+                      value={translationsDraft[contentLang].name}
+                      onChange={(e) =>
+                        setTranslationsDraft((prev) => ({
+                          ...prev,
+                          [contentLang]: { ...prev[contentLang], name: e.target.value }
+                        }))
+                      }
+                      placeholder={
+                        contentLang === 'en'
+                          ? 'e.g. Bromo Sunrise Private Tour from Malang'
+                          : '例如：玛琅出发布罗莫火山日出私人游'
+                      }
+                      className={`w-full px-3.5 py-2.5 rounded-xl border text-sm focus:outline-none ${inputCls}`}
+                    />
+                  </div>
+                  <div>
+                    <label className={labelCls}>
+                      {contentLang === 'en' ? 'Duration Label (English)' : '行程时长标签（中文）'}
+                    </label>
+                    <input
+                      type="text"
+                      value={translationsDraft[contentLang].duration}
+                      onChange={(e) =>
+                        setTranslationsDraft((prev) => ({
+                          ...prev,
+                          [contentLang]: { ...prev[contentLang], duration: e.target.value }
+                        }))
+                      }
+                      placeholder={contentLang === 'en' ? 'e.g. 1 Day / 2 Days 1 Night' : '例如：1天 / 2天1晚'}
+                      className={`w-full px-3.5 py-2.5 rounded-xl border text-sm focus:outline-none ${inputCls}`}
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className={labelCls}>
+                    {contentLang === 'en' ? 'Description (English)' : '行程介绍（中文）'}
+                  </label>
+                  <textarea
+                    rows={3}
+                    value={translationsDraft[contentLang].description}
+                    onChange={(e) =>
+                      setTranslationsDraft((prev) => ({
+                        ...prev,
+                        [contentLang]: { ...prev[contentLang], description: e.target.value }
+                      }))
+                    }
+                    className={`w-full px-3.5 py-2.5 rounded-xl border text-sm focus:outline-none ${inputCls}`}
+                  />
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div>
+                    <label className={labelCls}>
+                      {contentLang === 'en' ? 'Highlights (1 per line)' : '行程亮点（每行一条）'}
+                    </label>
+                    <textarea
+                      rows={4}
+                      value={translationsDraft[contentLang].highlightsText}
+                      onChange={(e) =>
+                        setTranslationsDraft((prev) => ({
+                          ...prev,
+                          [contentLang]: { ...prev[contentLang], highlightsText: e.target.value }
+                        }))
+                      }
+                      className={`w-full px-3.5 py-2 rounded-xl border text-xs focus:outline-none ${inputCls}`}
+                    />
+                  </div>
+                  <div>
+                    <label className={labelCls}>
+                      {contentLang === 'en'
+                        ? 'Itinerary (Day 1 - Title | 08:00 | Stop | Desc)'
+                        : '行程安排（Day 1 - 标题 | 08:00 | 站点 | 描述）'}
+                    </label>
+                    <textarea
+                      rows={4}
+                      value={translationsDraft[contentLang].itineraryText}
+                      onChange={(e) =>
+                        setTranslationsDraft((prev) => ({
+                          ...prev,
+                          [contentLang]: { ...prev[contentLang], itineraryText: e.target.value }
+                        }))
+                      }
+                      placeholder="Day 1 - Bromo Sunrise | 00:30 | Hotel Pickup | Private AC vehicle"
+                      className={`w-full px-3.5 py-2 rounded-xl border text-xs focus:outline-none ${inputCls}`}
+                    />
+                  </div>
+                  <div>
+                    <label className={labelCls}>
+                      {contentLang === 'en' ? 'Included (1 per line)' : '费用包含（每行一条）'}
+                    </label>
+                    <textarea
+                      rows={3}
+                      value={translationsDraft[contentLang].includesText}
+                      onChange={(e) =>
+                        setTranslationsDraft((prev) => ({
+                          ...prev,
+                          [contentLang]: { ...prev[contentLang], includesText: e.target.value }
+                        }))
+                      }
+                      className={`w-full px-3.5 py-2 rounded-xl border text-xs focus:outline-none ${inputCls}`}
+                    />
+                  </div>
+                  <div>
+                    <label className={labelCls}>
+                      {contentLang === 'en' ? 'Excluded (1 per line)' : '费用不含（每行一条）'}
+                    </label>
+                    <textarea
+                      rows={3}
+                      value={translationsDraft[contentLang].excludesText}
+                      onChange={(e) =>
+                        setTranslationsDraft((prev) => ({
+                          ...prev,
+                          [contentLang]: { ...prev[contentLang], excludesText: e.target.value }
+                        }))
+                      }
+                      className={`w-full px-3.5 py-2 rounded-xl border text-xs focus:outline-none ${inputCls}`}
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className={labelCls}>
+                    {contentLang === 'en'
+                      ? 'FAQ (Question || Answer, 1 per line)'
+                      : '常见问题（问题 || 回答，每行一条）'}
+                  </label>
+                  <textarea
+                    rows={3}
+                    value={translationsDraft[contentLang].faqText}
+                    onChange={(e) =>
+                      setTranslationsDraft((prev) => ({
+                        ...prev,
+                        [contentLang]: { ...prev[contentLang], faqText: e.target.value }
+                      }))
+                    }
+                    placeholder={
+                      contentLang === 'en'
+                        ? 'Is entrance ticket included? || Yes, all official park tickets are included.'
+                        : '是否包含门票？ || 是的，已包含所有官方景区门票。'
+                    }
+                    className={`w-full px-3.5 py-2 rounded-xl border text-xs focus:outline-none ${inputCls}`}
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Core Identity (Primary / Bahasa Indonesia) */}
           <div className={`p-5 sm:p-6 rounded-2xl border ${surface} space-y-5`}>
             <div>
-              <h3 className="text-sm font-bold">Informasi Dasar Servis</h3>
+              <h3 className="text-sm font-bold">Informasi Dasar Servis (Bahasa Utama / ID)</h3>
               <p className={`text-xs mt-0.5 ${mutedText}`}>
                 Informasi utama yang tampil pada halaman katalog dan detail layanan di website pelanggan.
               </p>

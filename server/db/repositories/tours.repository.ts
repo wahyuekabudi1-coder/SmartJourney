@@ -40,6 +40,18 @@ export interface TourEntity {
   additionalInfo?: string;
   bookingInfo?: string;
   faq?: Array<{ question: string; answer: string; q?: string; a?: string }>;
+  translations?: Partial<Record<'id' | 'en' | 'zh', {
+    name?: string;
+    description?: string;
+    duration?: string;
+    category?: string;
+    highlights?: string[];
+    itinerary?: any[];
+    includes?: string[];
+    excludes?: string[];
+    facilities?: string[];
+    faq?: Array<{ question: string; answer: string; q?: string; a?: string }>;
+  }>>;
   pricingConfig?: ServicePricingConfig | null;
   status: 'published' | 'draft' | 'unpublished' | 'archived';
   slug?: string;
@@ -133,6 +145,7 @@ function docToTour(doc: any): TourEntity {
     additionalInfo: doc.additionalInfo || undefined,
     bookingInfo: doc.bookingInfo || undefined,
     faq: asArray<any>(doc.faq),
+    translations: asObject(doc.translations) || undefined,
     pricingConfig: asObject<ServicePricingConfig>(doc.pricingConfig),
     status: normalizedStatus,
     slug: doc.slug || doc.id,
@@ -238,6 +251,7 @@ export class ToursRepository {
       additionalInfo: tour.additionalInfo || undefined,
       bookingInfo: tour.bookingInfo || undefined,
       faq: asArray<any>(tour.faq),
+      translations: asObject(tour.translations) || undefined,
       pricingConfig: tour.pricingConfig ?? null,
       status,
       isDeleted: Boolean(tour.isDeleted),
@@ -334,6 +348,10 @@ export class ToursRepository {
         tour.additionalInfo !== undefined ? tour.additionalInfo : existing.additionalInfo,
       bookingInfo: tour.bookingInfo !== undefined ? tour.bookingInfo : existing.bookingInfo,
       faq: tour.faq !== undefined ? asArray(tour.faq) : existing.faq || [],
+      translations:
+        tour.translations !== undefined
+          ? asObject(tour.translations) || undefined
+          : existing.translations,
       pricingConfig: nextPricingConfig ?? null,
       status,
       isArchived: status === 'archived' || (tour.isArchived !== undefined ? Boolean(tour.isArchived) : existing.isArchived),

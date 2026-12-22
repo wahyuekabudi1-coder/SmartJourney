@@ -50,6 +50,7 @@ export const PDF_THEME = {
         'public/fonts/NotoSansSC-Regular.ttf',
         'public/fonts/NotoSansSC-Regular.otf',
         'public/fonts/NotoSans-Regular.ttf',
+        '/usr/share/fonts/opentype/unifont/unifont.otf',
       ],
     },
   },
@@ -178,8 +179,8 @@ function findFirstExistingFontFile(relativeCandidates: readonly string[]): strin
   const cwd = getSafeCwd();
   for (const relPath of relativeCandidates) {
     if (!relPath) continue;
-    const candidates = [path.join(cwd, relPath)];
-    if (typeof __dirname === 'string') {
+    const candidates = path.isAbsolute(relPath) ? [relPath] : [path.join(cwd, relPath)];
+    if (!path.isAbsolute(relPath) && typeof __dirname === 'string') {
       candidates.push(
         path.resolve(__dirname, '..', relPath),
         path.resolve(__dirname, '..', '..', relPath),

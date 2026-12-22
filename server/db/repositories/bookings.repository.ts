@@ -33,6 +33,12 @@ export interface BookingEntity {
   uniqueCode: number;
   paymentAmount: number;
   currency: string;
+  language?: 'id' | 'en' | 'zh' | string;
+  baseCurrency?: 'IDR';
+  exchangeRate?: number;
+  exchangeRateSnapshot?: any;
+  convertedUnitPrice?: number;
+  convertedTotalAmount?: number;
   createdAt: string;
   details?: any;
   tourSnapshot?: any;
@@ -153,7 +159,28 @@ export function docToBooking(doc: any): BookingEntity {
     finalPaymentAmount: effectiveTotalPayment,
     totalPaid: effectiveTotalPayment,
     invoiceNumber: `INV-${String(doc.bookingCode ?? doc.id ?? '')}`,
-    currency: doc.currency || 'IDR',
+    currency: doc.currency || parsedDetails.currency || 'IDR',
+    language: doc.language || parsedDetails.language || undefined,
+    baseCurrency: (doc.baseCurrency || parsedDetails.baseCurrency || 'IDR') as 'IDR',
+    exchangeRate:
+      doc.exchangeRate !== undefined && Number.isFinite(Number(doc.exchangeRate))
+        ? Number(doc.exchangeRate)
+        : (parsedDetails.exchangeRate !== undefined && Number.isFinite(Number(parsedDetails.exchangeRate))
+            ? Number(parsedDetails.exchangeRate)
+            : undefined),
+    exchangeRateSnapshot: doc.exchangeRateSnapshot || parsedDetails.exchangeRateSnapshot || undefined,
+    convertedUnitPrice:
+      doc.convertedUnitPrice !== undefined && Number.isFinite(Number(doc.convertedUnitPrice))
+        ? Number(doc.convertedUnitPrice)
+        : (parsedDetails.convertedUnitPrice !== undefined && Number.isFinite(Number(parsedDetails.convertedUnitPrice))
+            ? Number(parsedDetails.convertedUnitPrice)
+            : undefined),
+    convertedTotalAmount:
+      doc.convertedTotalAmount !== undefined && Number.isFinite(Number(doc.convertedTotalAmount))
+        ? Number(doc.convertedTotalAmount)
+        : (parsedDetails.convertedTotalAmount !== undefined && Number.isFinite(Number(parsedDetails.convertedTotalAmount))
+            ? Number(parsedDetails.convertedTotalAmount)
+            : undefined),
     createdAt: toIsoOrStr(doc.createdAt) || new Date().toISOString(),
     details: parsedDetails,
     tourSnapshot: asObject<any>(doc.tourSnapshot, {}),
@@ -276,6 +303,27 @@ export class BookingsRepository {
       uniqueCode: Number(booking.uniqueCode) || 0,
       paymentAmount: Number(booking.paymentAmount || booking.totalPrice) || 0,
       currency: booking.currency || 'IDR',
+      language: booking.language || details.language || undefined,
+      baseCurrency: (booking.baseCurrency || details.baseCurrency || 'IDR') as 'IDR',
+      exchangeRate:
+        booking.exchangeRate !== undefined && Number.isFinite(Number(booking.exchangeRate))
+          ? Number(booking.exchangeRate)
+          : (details.exchangeRate !== undefined && Number.isFinite(Number(details.exchangeRate))
+              ? Number(details.exchangeRate)
+              : undefined),
+      exchangeRateSnapshot: booking.exchangeRateSnapshot || details.exchangeRateSnapshot || undefined,
+      convertedUnitPrice:
+        booking.convertedUnitPrice !== undefined && Number.isFinite(Number(booking.convertedUnitPrice))
+          ? Number(booking.convertedUnitPrice)
+          : (details.convertedUnitPrice !== undefined && Number.isFinite(Number(details.convertedUnitPrice))
+              ? Number(details.convertedUnitPrice)
+              : undefined),
+      convertedTotalAmount:
+        booking.convertedTotalAmount !== undefined && Number.isFinite(Number(booking.convertedTotalAmount))
+          ? Number(booking.convertedTotalAmount)
+          : (details.convertedTotalAmount !== undefined && Number.isFinite(Number(details.convertedTotalAmount))
+              ? Number(details.convertedTotalAmount)
+              : undefined),
       createdAt: booking.createdAt || now,
       details,
       tourSnapshot: booking.tourSnapshot || {},

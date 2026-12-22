@@ -25,6 +25,12 @@ import type {
   PublicDateAvailabilityItem,
   QuotaUnit
 } from './seasonalPricingEngine';
+import {
+  DEFAULT_EXCHANGE_RATES,
+  ExchangeRatesConfig,
+  convertFromIDR,
+  formatCurrencyValue,
+} from './exchangeRates';
 
 export const EXCHANGE_RATE_USD_TO_IDR = 16000;
 export const EXCHANGE_RATE_USD_TO_CNY = 7.2;
@@ -924,52 +930,31 @@ export async function fetchPublicDateAvailability(
 
 /**
  * Universal safe currency formatter.
- * 
- * Automatically detects whether amount is in USD or IDR.
- * - If amount >= 10,000, it treats the amount as IDR.
- * - If amount < 10,000, it treats the amount as USD.
- * This completely prevents accidental double-conversion (e.g. 5,408,000 * 16,000).
+ *
+ * Converts directly from base IDR using centralized exchange rates (never chained IDR -> USD -> CNY).
+ * - If amount >= 10,000, treats the amount as IDR.
+ * - If amount < 10,000, treats the amount as legacy USD and normalizes to IDR using active rate first.
  */
 export function formatCurrencyAmount(
   amount: number,
-  targetCurrency: 'USD' | 'IDR' | 'CNY' = 'USD'
+  targetCurrency: 'USD' | 'IDR' | 'CNY' = 'USD',
+  rates?: Pick<ExchangeRatesConfig, 'idrPerUsd' | 'idrPerCny'> | null
 ): string {
   if (isNaN(amount) || amount === null || amount === undefined) return '';
 
-  let amountUSD: number;
+  const activeRates = rates === undefined ? DEFAULT_EXCHANGE_RATES : rates;
   let amountIDR: number;
 
   if (amount >= 10000) {
-    // Input is already in IDR
-    amountIDR = amount;
-    amountUSD = Math.round(amount / EXCHANGE_RATE_USD_TO_IDR);
+    amountIDR = Math.round(amount);
   } else {
-    // Input is in USD
-    amountUSD = amount;
-    amountIDR = Math.round(amount * EXCHANGE_RATE_USD_TO_IDR);
+    const idrPerUsd = activeRates && activeRates.idrPerUsd > 0 ? activeRates.idrPerUsd : DEFAULT_EXCHANGE_RATES.idrPerUsd;
+    amountIDR = Math.round(amount * idrPerUsd);
   }
 
-  if (targetCurrency === 'IDR') {
-    return new Intl.NumberFormat('id-ID', {
-      style: 'currency',
-      currency: 'IDR',
-      minimumFractionDigits: 0,
-      maximumFractionDigits: 0
-    }).format(Math.round(amountIDR)).replace('Rp', 'Rp ');
-  } else if (targetCurrency === 'CNY') {
-    const cnyValue = amountUSD * EXCHANGE_RATE_USD_TO_CNY;
-    return new Intl.NumberFormat('zh-CN', {
-      style: 'currency',
-      currency: 'CNY',
-      minimumFractionDigits: 0,
-      maximumFractionDigits: 1
-    }).format(cnyValue);
-  } else {
-    return new Intl.NumberFormat('en-US', {
-      style: 'currency',
-      currency: 'USD',
-      minimumFractionDigits: 0,
-      maximumFractionDigits: 0
-    }).format(Math.round(amountUSD));
+  const converted = convertFromIDR(amountIDR, targetCurrency, activeRates);
+  if (!converted.valid) {
+    return `${formatCurrencyValue(amountIDR, 'IDR')} (${converted.error})`;
   }
+  return converted.formatted;
 }

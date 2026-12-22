@@ -6,7 +6,8 @@
 // ==============================================================================
 
 import { MongoClient, type Db, type ClientSession, type TransactionOptions } from 'mongodb';
-import { getMongoEnv, redactMongoSecrets, type AppEnvironment } from '../env';
+import { getAppEnvironment, getExpectedMongoDbName, getMongoEnv, isVercelRuntime, redactMongoSecrets, resolveMongoUri, type AppEnvironment } from '../env';
+import { createInMemoryMongoContext, seedInMemoryFromDbJson } from './inMemoryMongo';
 
 interface MongoGlobalCache {
   __smartJourneyMongoClient?: MongoClient | null;
@@ -15,15 +16,21 @@ interface MongoGlobalCache {
   __smartJourneyMongoEnv?: AppEnvironment | null;
   __smartJourneyMongoInitPromise?: Promise<{ client: MongoClient; db: Db; dbName: string; environment: AppEnvironment }> | null;
   __smartJourneyMongoIndexesReadyFor?: string | null;
+  __smartJourneyMongoIsInMemory?: boolean;
 }
 
 const mongoCache = globalThis as unknown as MongoGlobalCache;
+
+export function isInMemoryMongoActive(): boolean {
+  return Boolean(mongoCache.__smartJourneyMongoIsInMemory);
+}
 
 export interface MongoConnectionContext {
   client: MongoClient;
   db: Db;
   dbName: string;
   environment: AppEnvironment;
+  isInMemory?: boolean;
 }
 
 export function sanitizeMongoError(err: unknown): Error {
@@ -38,10 +45,47 @@ export function sanitizeMongoError(err: unknown): Error {
 
 /**
  * Returns the cached pooled MongoDB Atlas connection for the active environment.
- * Strictly validates STORAGE_MONGODB_URI / MONGODB_URI and MONGODB_DB_NAME isolation rules.
- * Never logs or exposes credentials or connection strings.
+ * Falls back to an ephemeral in-memory MongoDB adapter when no MongoDB URI is
+ * configured in non-Vercel environments (e.g. AI Studio preview).
  */
 export async function connectMongo(): Promise<MongoConnectionContext> {
+  const resolved = resolveMongoUri();
+  if (!resolved && !isVercelRuntime()) {
+    const environment = getAppEnvironment();
+    const dbName = getExpectedMongoDbName(environment);
+
+    if (mongoCache.__smartJourneyMongoClient && mongoCache.__smartJourneyMongoDb && mongoCache.__smartJourneyMongoIsInMemory) {
+      return {
+        client: mongoCache.__smartJourneyMongoClient,
+        db: mongoCache.__smartJourneyMongoDb,
+        dbName,
+        environment,
+        isInMemory: true,
+      };
+    }
+
+    if (mongoCache.__smartJourneyMongoInitPromise) {
+      return mongoCache.__smartJourneyMongoInitPromise;
+    }
+
+    const memPromise = (async (): Promise<MongoConnectionContext> => {
+      console.warn(
+        `[MongoDB] No STORAGE_MONGODB_URI / MONGODB_URI configured — using ephemeral in-memory database "${dbName}" for preview. Data resets on restart.`
+      );
+      const { client, db } = createInMemoryMongoContext(dbName);
+      mongoCache.__smartJourneyMongoClient = client;
+      mongoCache.__smartJourneyMongoDb = db;
+      mongoCache.__smartJourneyMongoDbName = dbName;
+      mongoCache.__smartJourneyMongoEnv = environment;
+      mongoCache.__smartJourneyMongoIsInMemory = true;
+      await seedInMemoryFromDbJson(db);
+      return { client, db, dbName, environment, isInMemory: true };
+    })();
+
+    mongoCache.__smartJourneyMongoInitPromise = memPromise;
+    return memPromise;
+  }
+
   const config = getMongoEnv();
 
   // Reuse warm connection if it strictly matches the active environment & database
@@ -56,6 +100,7 @@ export async function connectMongo(): Promise<MongoConnectionContext> {
       db: mongoCache.__smartJourneyMongoDb,
       dbName: config.dbName,
       environment: config.environment,
+      isInMemory: Boolean(mongoCache.__smartJourneyMongoIsInMemory),
     };
   }
 
@@ -76,6 +121,7 @@ export async function connectMongo(): Promise<MongoConnectionContext> {
     mongoCache.__smartJourneyMongoEnv = null;
     mongoCache.__smartJourneyMongoInitPromise = null;
     mongoCache.__smartJourneyMongoIndexesReadyFor = null;
+    mongoCache.__smartJourneyMongoIsInMemory = false;
   }
 
   if (mongoCache.__smartJourneyMongoInitPromise) {
@@ -104,6 +150,7 @@ export async function connectMongo(): Promise<MongoConnectionContext> {
       mongoCache.__smartJourneyMongoDb = db;
       mongoCache.__smartJourneyMongoDbName = config.dbName;
       mongoCache.__smartJourneyMongoEnv = config.environment;
+      mongoCache.__smartJourneyMongoIsInMemory = false;
 
       console.log(
         `[MongoDB] ✅ Connected to Atlas database "${config.dbName}" (env=${config.environment}, source=${config.uriSource}, runtime=${config.isVercel ? 'vercel-serverless' : 'node-server'}, maxPoolSize=${config.maxPoolSize})`
@@ -114,10 +161,30 @@ export async function connectMongo(): Promise<MongoConnectionContext> {
         db,
         dbName: config.dbName,
         environment: config.environment,
+        isInMemory: false,
       };
     } catch (err) {
       await client.close().catch(() => {});
       const safeErr = sanitizeMongoError(err);
+      if (!isVercelRuntime()) {
+        console.warn(
+          `[MongoDB] Could not connect to "${config.dbName}" (${safeErr.message}) — falling back to ephemeral in-memory database for preview.`
+        );
+        const { client: memClient, db: memDb } = createInMemoryMongoContext(config.dbName);
+        mongoCache.__smartJourneyMongoClient = memClient;
+        mongoCache.__smartJourneyMongoDb = memDb;
+        mongoCache.__smartJourneyMongoDbName = config.dbName;
+        mongoCache.__smartJourneyMongoEnv = config.environment;
+        mongoCache.__smartJourneyMongoIsInMemory = true;
+        await seedInMemoryFromDbJson(memDb);
+        return {
+          client: memClient,
+          db: memDb,
+          dbName: config.dbName,
+          environment: config.environment,
+          isInMemory: true,
+        };
+      }
       console.error(
         `[MongoDB Fatal] Failed to connect to database "${config.dbName}" (env=${config.environment}): ${safeErr.message}`
       );

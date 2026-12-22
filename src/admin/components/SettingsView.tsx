@@ -132,6 +132,82 @@ export default function SettingsView({
   };
 
   // ---------------------------------------------------------------------------
+  // 2B. CENTRALIZED EXCHANGE RATES (IDR -> USD / CNY DIRECT CONVERSION)
+  // ---------------------------------------------------------------------------
+  const [exchangeRatesForm, setExchangeRatesForm] = useState({
+    idrPerUsd: '16000',
+    idrPerCny: '2222',
+    updatedAt: '',
+    source: 'default',
+  });
+  const [isSavingRates, setIsSavingRates] = useState(false);
+  const [ratesError, setRatesError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch('/api/exchange-rates', { cache: 'no-store' });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (cancelled) return;
+        if (data && Number(data.idrPerUsd) > 0 && Number(data.idrPerCny) > 0) {
+          setExchangeRatesForm({
+            idrPerUsd: String(data.idrPerUsd),
+            idrPerCny: String(data.idrPerCny),
+            updatedAt: data.updatedAt || '',
+            source: data.source || 'admin_config',
+          });
+          setRatesError(null);
+        }
+      } catch {
+        // Ignore transient network error
+      }
+    })();
+    return () => { cancelled = true; };
+  }, []);
+
+  const handleSaveExchangeRates = async () => {
+    if (!canManageSettings) {
+      triggerToast('Akses ditolak: Izin manageSettings diperlukan untuk mengubah kurs mata uang.');
+      return;
+    }
+    const idrPerUsd = Number(exchangeRatesForm.idrPerUsd);
+    const idrPerCny = Number(exchangeRatesForm.idrPerCny);
+    if (!Number.isFinite(idrPerUsd) || idrPerUsd < 1000 || idrPerUsd > 1000000) {
+      setRatesError('Kurs 1 USD dalam IDR harus berada di antara 1.000 dan 1.000.000.');
+      return;
+    }
+    if (!Number.isFinite(idrPerCny) || idrPerCny < 100 || idrPerCny > 100000) {
+      setRatesError('Kurs 1 CNY dalam IDR harus berada di antara 100 dan 100.000.');
+      return;
+    }
+    setRatesError(null);
+    setIsSavingRates(true);
+    try {
+      const res = await fetch('/api/exchange-rates', {
+        method: 'PUT',
+        headers: getAdminHeaders(),
+        body: JSON.stringify({ idrPerUsd, idrPerCny }),
+      });
+      const data = await handleAdminResponse(res, 'Gagal menyimpan konfigurasi kurs mata uang.');
+      setExchangeRatesForm({
+        idrPerUsd: String(data.idrPerUsd),
+        idrPerCny: String(data.idrPerCny),
+        updatedAt: data.updatedAt || new Date().toISOString(),
+        source: data.source || 'admin_config',
+      });
+      try { window.dispatchEvent(new CustomEvent('sj-exchange-rates-updated')); } catch {}
+      triggerToast('Kurs mata uang terpusat berhasil diperbarui. Invoice lama tetap memakai snapshot kurs sebelumnya.');
+    } catch (err: any) {
+      setRatesError(err.message || 'Gagal menyimpan kurs mata uang.');
+      triggerToast(err.message || 'Gagal menyimpan kurs mata uang.');
+    } finally {
+      setIsSavingRates(false);
+    }
+  };
+
+  // ---------------------------------------------------------------------------
   // 3. STAFF ROLES & RBAC MATRIX ACTIONS
   // ---------------------------------------------------------------------------
   const togglePermission = (roleIndex: number, permissionKey: keyof RolePermissions['permissions']) => {
@@ -590,6 +666,85 @@ export default function SettingsView({
           {/* =================================================================== */}
           {activeTab === 'general' && (
             <div className="space-y-6">
+              {/* Centralized Exchange Rates Card */}
+              <div className={`${theme.card} border rounded-2xl p-6 space-y-5`}>
+                <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3 border-b border-neutral-850 pb-4">
+                  <div>
+                    <h4 className="text-xs font-black uppercase tracking-widest font-mono text-amber-500 flex items-center gap-2">
+                      <DollarSign className="h-4 w-4" />
+                      <span>Centralized Exchange Rates (Kurs Mata Uang Terpusat)</span>
+                    </h4>
+                    <p className={`text-xs mt-0.5 ${theme.textSecondary}`}>
+                      Basis perhitungan resmi adalah <strong>IDR</strong>. Konversi USD dan CNY dihitung langsung dari IDR (tanpa konversi berantai). Perubahan kurs tidak mengubah invoice yang sudah diterbitkan.
+                    </p>
+                  </div>
+                  <span className="text-[10px] font-mono bg-emerald-500/10 text-emerald-400 px-2.5 py-1 rounded-lg border border-emerald-500/20 font-bold">
+                    {exchangeRatesForm.source === 'admin_config' ? 'Admin Config Aktif' : 'Default Sistem'}
+                  </span>
+                </div>
+
+                {ratesError && (
+                  <div className="rounded-xl bg-rose-500/10 border border-rose-500/30 p-3 text-xs text-rose-400">
+                    {ratesError}
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div className={`p-4 rounded-xl border ${theme.innerCard} space-y-2`}>
+                    <label className={`text-xs font-bold block ${isDark ? 'text-neutral-200' : 'text-slate-900'}`}>
+                      1 USD = ... IDR
+                    </label>
+                    <input
+                      type="number"
+                      min={1000}
+                      max={1000000}
+                      step="1"
+                      value={exchangeRatesForm.idrPerUsd}
+                      onChange={(e) => setExchangeRatesForm((prev) => ({ ...prev, idrPerUsd: e.target.value }))}
+                      className={`w-full ${theme.input} border rounded-xl px-3 py-2.5 text-sm font-mono font-bold focus:outline-none focus:border-amber-500`}
+                    />
+                    <p className={`text-[11px] ${theme.textSecondary}`}>
+                      Contoh: 16000 → Rp 1.600.000 tampil sebagai $100
+                    </p>
+                  </div>
+
+                  <div className={`p-4 rounded-xl border ${theme.innerCard} space-y-2`}>
+                    <label className={`text-xs font-bold block ${isDark ? 'text-neutral-200' : 'text-slate-900'}`}>
+                      1 CNY = ... IDR
+                    </label>
+                    <input
+                      type="number"
+                      min={100}
+                      max={100000}
+                      step="0.01"
+                      value={exchangeRatesForm.idrPerCny}
+                      onChange={(e) => setExchangeRatesForm((prev) => ({ ...prev, idrPerCny: e.target.value }))}
+                      className={`w-full ${theme.input} border rounded-xl px-3 py-2.5 text-sm font-mono font-bold focus:outline-none focus:border-amber-500`}
+                    />
+                    <p className={`text-[11px] ${theme.textSecondary}`}>
+                      Contoh: 2222 → Rp 2.222.000 tampil sebagai ¥1,000
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
+                  <p className={`text-[11px] ${theme.textSecondary}`}>
+                    {exchangeRatesForm.updatedAt
+                      ? `Terakhir diperbarui: ${new Date(exchangeRatesForm.updatedAt).toLocaleString('id-ID')}`
+                      : 'Belum pernah diperbarui oleh admin.'}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={handleSaveExchangeRates}
+                    disabled={isSavingRates}
+                    className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-neutral-950 text-xs font-bold cursor-pointer disabled:opacity-50"
+                  >
+                    <Save className="h-3.5 w-3.5" />
+                    <span>{isSavingRates ? 'Menyimpan...' : 'Simpan Kurs Mata Uang'}</span>
+                  </button>
+                </div>
+              </div>
+
               <div className={`${theme.card} border rounded-2xl p-6 space-y-6`}>
                 <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3 border-b border-neutral-850 pb-4">
                   <div>

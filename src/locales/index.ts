@@ -228,20 +228,42 @@ export function translateKey(key: any, language: Language, params?: Record<strin
 }
 
 /**
- * Helper to get a fully localized Tour object
+ * Helper to get a fully localized Tour object.
+ * Priority:
+ * 1. Admin-managed `tour.translations[language]` (single source of truth for new & updated tours)
+ * 2. Legacy `DYNAMIC_TOURS[tour.id]` dictionary
+ * 3. Base tour fields
  */
 export function getLocalizedTour(tour: Tour, language: Language): Tour {
+  const adminTrans = tour.translations?.[language];
   const dynamic = DYNAMIC_TOURS[tour.id];
-  if (!dynamic) return tour;
+
+  const pickStr = (primary?: string, secondary?: string, base?: string) => {
+    if (typeof primary === 'string' && primary.trim()) return primary.trim();
+    if (typeof secondary === 'string' && secondary.trim()) return secondary.trim();
+    return base || '';
+  };
+
+  const pickArr = <T,>(primary?: T[], secondary?: T[], base?: T[]): T[] => {
+    if (Array.isArray(primary) && primary.length > 0) return primary;
+    if (Array.isArray(secondary) && secondary.length > 0) return secondary;
+    return Array.isArray(base) ? base : [];
+  };
+
+  if (!adminTrans && !dynamic) return tour;
 
   return {
     ...tour,
-    name: dynamic.name[language] || dynamic.name['en'] || dynamic.name['id'] || tour.name,
-    description: dynamic.description[language] || dynamic.description['en'] || dynamic.description['id'] || tour.description,
-    duration: dynamic.duration[language] || dynamic.duration['en'] || dynamic.duration['id'] || tour.duration,
-    category: dynamic.category[language] || dynamic.category['en'] || dynamic.category['id'] || tour.category,
-    highlights: dynamic.highlights[language] || dynamic.highlights['en'] || dynamic.highlights['id'] || tour.highlights,
-    itinerary: dynamic.itinerary[language] || dynamic.itinerary['en'] || dynamic.itinerary['id'] || tour.itinerary,
+    name: pickStr(adminTrans?.name, dynamic?.name?.[language] || dynamic?.name?.['en'] || dynamic?.name?.['id'], tour.name),
+    description: pickStr(adminTrans?.description, dynamic?.description?.[language] || dynamic?.description?.['en'] || dynamic?.description?.['id'], tour.description),
+    duration: pickStr(adminTrans?.duration, dynamic?.duration?.[language] || dynamic?.duration?.['en'] || dynamic?.duration?.['id'], tour.duration),
+    category: pickStr(adminTrans?.category, dynamic?.category?.[language] || dynamic?.category?.['en'] || dynamic?.category?.['id'], tour.category),
+    highlights: pickArr(adminTrans?.highlights, dynamic?.highlights?.[language] || dynamic?.highlights?.['en'] || dynamic?.highlights?.['id'], tour.highlights),
+    itinerary: pickArr(adminTrans?.itinerary as any, dynamic?.itinerary?.[language] || dynamic?.itinerary?.['en'] || dynamic?.itinerary?.['id'], tour.itinerary),
+    includes: pickArr(adminTrans?.includes, undefined, tour.includes),
+    excludes: pickArr(adminTrans?.excludes, undefined, tour.excludes),
+    facilities: pickArr(adminTrans?.facilities, undefined, tour.facilities),
+    faq: pickArr(adminTrans?.faq, undefined, tour.faq),
   };
 }
 

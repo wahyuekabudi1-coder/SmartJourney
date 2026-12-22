@@ -22,6 +22,8 @@ import {
   type PublicDateAvailabilityItem,
   type QuotaUnit
 } from '../../utils/seasonalPricingEngine';
+import { useLanguageCurrency } from '../../sharetour/LanguageCurrencyContext';
+import { getBookingCopy, formatBookingDate } from '../../utils/bookingI18n';
 
 export interface SelectableBatchOption {
   id: string;
@@ -167,6 +169,8 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
   tourMeta,
   children
 }) => {
+  const { language, currency, exchangeRatesError } = useLanguageCurrency();
+  const c = useMemo(() => getBookingCopy(language), [language]);
   const [summaryImgFailed, setSummaryImgFailed] = useState(false);
   const [dateInputNotice, setDateInputNotice] = useState<string | null>(null);
   useEffect(() => {
@@ -379,24 +383,24 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
   })();
 
   const l = {
-    step1Title: labels?.step1Title || 'Pilih Tanggal Perjalanan',
-    step1HintPrivate: labels?.step1HintPrivate || 'Pilih tanggal keberangkatan yang Anda inginkan sebelum mengatur jumlah peserta.',
-    step1HintShared: labels?.step1HintShared || 'Pilih jadwal batch keberangkatan aktif yang tersedia dari Smart Journey.',
-    step2Title: labels?.step2Title || 'Pilih Kategori & Jumlah Peserta',
-    step2Hint: labels?.step2Hint || 'Pilih salah satu kategori peserta (WNI atau WNA). Keduanya tidak dapat dipilih bersamaan dalam satu booking.',
-    step3Title: labels?.step3Title || 'Ringkasan Harga Booking',
-    wniTitle: labels?.wniTitle || 'Warga Negara Indonesia (WNI)',
-    wniSubtitle: labels?.wniSubtitle || 'Pemegang KTP / Paspor Indonesia',
-    wnaTitle: labels?.wnaTitle || 'Foreign Nationals (WNA)',
-    wnaSubtitle: labels?.wnaSubtitle || 'Wisatawan mancanegara / Foreign passport',
-    priceUnavailable: labels?.priceUnavailable || 'Harga belum tersedia',
-    publishedUnavailable: labels?.publishedUnavailable || 'Harga publik untuk paket ini belum dipublikasikan oleh Admin. Silakan hubungi tim kami untuk informasi ketersediaan.',
-    noBatchesTitle: labels?.noBatchesTitle || 'Belum Ada Jadwal Keberangkatan Tersedia',
-    noBatchesSubtitle: labels?.noBatchesSubtitle || 'Seluruh jadwal batch sedang penuh atau belum dibuka oleh tim Admin. Silakan cek kembali nanti atau hubungi kami.',
-    totalBookingLabel: labels?.totalBookingLabel || 'Total Booking',
-    proceedButtonLabel: labels?.proceedButtonLabel || 'Lanjutkan Pemesanan',
-    selectDateFirstPrompt: labels?.selectDateFirstPrompt || 'Pilih tanggal perjalanan terlebih dahulu untuk mengaktifkan pilihan kategori peserta.',
-    selectGuestPrompt: labels?.selectGuestPrompt || 'Pilih kategori (WNI atau WNA) dan tambahkan minimal 1 peserta untuk melanjutkan.'
+    step1Title: labels?.step1Title || c.step1SectionTitle,
+    step1HintPrivate: labels?.step1HintPrivate || c.step1SectionSubtitlePrivate,
+    step1HintShared: labels?.step1HintShared || c.step1SectionSubtitleShared,
+    step2Title: labels?.step2Title || c.participantSectionTitle,
+    step2Hint: labels?.step2Hint || c.participantSectionHint,
+    step3Title: labels?.step3Title || c.summaryTitle,
+    wniTitle: labels?.wniTitle || c.wniTitle,
+    wniSubtitle: labels?.wniSubtitle || c.wniSubtitle,
+    wnaTitle: labels?.wnaTitle || c.wnaTitle,
+    wnaSubtitle: labels?.wnaSubtitle || c.wnaSubtitle,
+    priceUnavailable: labels?.priceUnavailable || c.priceUnavailable,
+    publishedUnavailable: labels?.publishedUnavailable || c.publishedUnavailable,
+    noBatchesTitle: labels?.noBatchesTitle || c.soldOutDateLabel,
+    noBatchesSubtitle: labels?.noBatchesSubtitle || c.summaryDateBlocked,
+    totalBookingLabel: labels?.totalBookingLabel || c.summaryTotalBooking,
+    proceedButtonLabel: labels?.proceedButtonLabel || c.proceedToStep2,
+    selectDateFirstPrompt: labels?.selectDateFirstPrompt || c.summarySelectDateFirst,
+    selectGuestPrompt: labels?.selectGuestPrompt || c.summarySelectGuestFirst
   };
 
   const selectedDateInfo = mode === 'private' && selectedDate && isDatePeakOrWeekend
@@ -408,9 +412,47 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
       id="booking-section"
       className="scroll-mt-28 grid grid-cols-1 lg:grid-cols-12 gap-6 items-start"
     >
-      {/* Left Column: Step 1 (Date) + Step 2 (WNI & WNA) + optional detail sections */}
+      {/* Left Column: Step 1 (Date + Participants + Vehicle) + optional detail sections */}
       <div className="lg:col-span-7 xl:col-span-8 space-y-6 min-w-0">
-        {/* LANGKAH 1 — PILIH TANGGAL */}
+        {/* Unified 4-Step Progress Bar (Step 1 Active) */}
+        <nav aria-label={c.steps.stepOf4(1)} className="bg-white rounded-2xl border border-[#E2E8E5] p-3 sm:p-4">
+          <ol className="grid grid-cols-4 gap-1.5 sm:gap-2">
+            {[
+              { num: 1, label: c.steps.step1 },
+              { num: 2, label: c.steps.step2 },
+              { num: 3, label: c.steps.step3 },
+              { num: 4, label: c.steps.step4 },
+            ].map((s) => {
+              const isActive = s.num === 1;
+              return (
+                <li
+                  key={s.num}
+                  className={`flex items-center justify-center sm:justify-start gap-1.5 sm:gap-2 px-2 py-2 rounded-xl text-[11px] sm:text-xs font-semibold ${
+                    isActive ? 'bg-[#315B4F] text-white' : 'text-gray-400 bg-gray-50/70'
+                  }`}
+                >
+                  <span
+                    className={`w-5 h-5 sm:w-6 sm:h-6 rounded-full text-[10px] sm:text-[11px] font-bold flex items-center justify-center shrink-0 tabular-nums ${
+                      isActive ? 'bg-[#FFEC8C] text-[#1A312A]' : 'bg-gray-200/80 text-gray-500'
+                    }`}
+                  >
+                    {s.num}
+                  </span>
+                  <span className="hidden sm:inline truncate">{s.label}</span>
+                </li>
+              );
+            })}
+          </ol>
+        </nav>
+
+        {exchangeRatesError && currency !== 'IDR' && (
+          <div className="rounded-xl bg-amber-50 border border-amber-200 px-4 py-3 text-xs text-amber-900 flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0" />
+            <span>{c.rateUnavailableBanner(currency)}</span>
+          </div>
+        )}
+
+        {/* STEP 1A — DATE SELECTION */}
         <div
           id="booking-step-date"
           className="scroll-mt-28 bg-white rounded-2xl border border-[#E2E8E5] p-5 sm:p-6 shadow-xs"
@@ -418,7 +460,7 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
           <div className="flex items-start justify-between gap-3 mb-4">
             <div className="space-y-1">
               <p className="text-[11px] font-bold uppercase tracking-wider text-[#315B4F]">
-                Langkah 1 dari 2
+                {c.steps.stepOf4(1)}
               </p>
               <h2 className="text-lg sm:text-xl font-bold text-gray-900">
                 {l.step1Title}
@@ -430,7 +472,7 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
             {hasSelectedDate && (
               <span className="inline-flex items-center gap-1 text-xs font-semibold text-[#315B4F] shrink-0 pt-1">
                 <CheckCircle2 className="w-4 h-4" />
-                <span className="hidden sm:inline">Dipilih</span>
+                <span className="hidden sm:inline">{c.selectedBadge}</span>
               </span>
             )}
           </div>
@@ -440,7 +482,7 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
               {/* Direct Native Date Input for fast mobile entry */}
               <div className="flex flex-col sm:flex-row sm:items-center gap-3 pb-4 border-b border-gray-100">
                 <label htmlFor="sj-booking-date-input" className="text-xs font-semibold text-gray-700 whitespace-nowrap">
-                  Input Cepat Tanggal
+                  {c.selectDateLabel}
                 </label>
                 <div className="relative flex-1 max-w-xs">
                   <Calendar className="w-4 h-4 text-[#315B4F] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -457,19 +499,19 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
                         return;
                       }
                       if (val < todayIso) {
-                        setDateInputNotice('Tanggal keberangkatan tidak boleh di masa lalu.');
+                        setDateInputNotice(c.summaryDateBlocked);
                         return;
                       }
                       if (isDateBlackedOut?.(val)) {
-                        setDateInputNotice('Tanggal yang dipilih sedang tidak tersedia.');
+                        setDateInputNotice(c.summaryDateBlocked);
                         return;
                       }
                       const avail = dateAvailabilityMap?.[val];
                       if (avail && (avail.isClosed || avail.status === 'closed' || avail.status === 'sold_out' || !avail.selectable)) {
                         setDateInputNotice(
                           avail.status === 'closed' || avail.isClosed
-                            ? `Tanggal ${val} sedang ditutup (Closed). Silakan pilih tanggal lain.`
-                            : `Kuota tanggal ${val} sudah penuh (Sold Out). Silakan pilih tanggal lain.`
+                            ? c.closedDateLabel
+                            : c.soldOutDateLabel
                         );
                         return;
                       }
@@ -482,7 +524,7 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
                 </div>
                 {selectedDate && (
                   <span className="text-xs font-semibold text-[#315B4F]">
-                    {formatDateReadableID(selectedDate)}
+                    {formatBookingDate(selectedDate, language)}
                   </span>
                 )}
               </div>
@@ -501,18 +543,18 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
                     type="button"
                     onClick={goPrevMonth}
                     disabled={isPrevMonthDisabled}
-                    aria-label="Bulan sebelumnya"
+                    aria-label={c.prevMonth}
                     className="w-10 h-10 rounded-xl border border-gray-200 flex items-center justify-center text-gray-700 hover:bg-gray-50 disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer transition-colors"
                   >
                     <ChevronLeft className="w-4 h-4" />
                   </button>
                   <h3 className="text-sm font-bold text-gray-900">
-                    {MONTH_NAMES_ID[calMonth.month]} {calMonth.year}
+                    {c.months[calMonth.month]} {calMonth.year}
                   </h3>
                   <button
                     type="button"
                     onClick={goNextMonth}
-                    aria-label="Bulan berikutnya"
+                    aria-label={c.nextMonth}
                     className="w-10 h-10 rounded-xl border border-gray-200 flex items-center justify-center text-gray-700 hover:bg-gray-50 cursor-pointer transition-colors"
                   >
                     <ChevronRight className="w-4 h-4" />
@@ -520,7 +562,7 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
                 </div>
 
                 <div className="grid grid-cols-7 gap-1 mb-1">
-                  {WEEKDAY_LABELS_ID.map((w) => (
+                  {c.weekdaysShort.map((w) => (
                     <div key={w} className="text-center text-[11px] font-semibold text-gray-500 py-1">
                       {w}
                     </div>
@@ -591,11 +633,11 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
 
                         {isSoldOut ? (
                           <span className="text-[9px] font-bold leading-none text-rose-600">
-                            Penuh
+                            {c.fullBadge}
                           </span>
                         ) : isClosed ? (
                           <span className="text-[9px] font-bold leading-none text-gray-400">
-                            Tutup
+                            {c.legendClosed}
                           </span>
                         ) : !isDisabled ? (
                           <>
@@ -624,7 +666,7 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
                                   isSelected ? 'text-white/90' : 'text-amber-700'
                                 }`}
                               >
-                                Sisa {avail.remainingSlots}
+                                {avail.remainingSlots}
                               </span>
                             )}
                           </>
@@ -638,16 +680,16 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
 
                 <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 mt-3 pt-3 border-t border-gray-100 text-[11px] text-gray-500">
                   <span className="inline-flex items-center gap-1.5">
-                    <span className="w-3 h-3 rounded bg-[#315B4F]" /> Dipilih
+                    <span className="w-3 h-3 rounded bg-[#315B4F]" /> {c.legendSelected}
                   </span>
                   <span className="inline-flex items-center gap-1.5">
-                    <span className="w-3 h-3 rounded bg-amber-100 border border-amber-300" /> Kuota Terbatas
+                    <span className="w-3 h-3 rounded bg-amber-100 border border-amber-300" /> {c.legendSeasonal}
                   </span>
                   <span className="inline-flex items-center gap-1.5">
-                    <span className="font-bold text-rose-600">Penuh</span> Sold Out
+                    <span className="font-bold text-rose-600">{c.fullBadge}</span> Sold Out
                   </span>
                   <span className="inline-flex items-center gap-1.5">
-                    <span className="line-through text-gray-400">Tutup</span> Closed / Tidak Tersedia
+                    <span className="line-through text-gray-400">{c.legendClosed}</span> {c.closedDateLabel}
                   </span>
                 </div>
               </div>
@@ -694,18 +736,18 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
                       >
                         <div className="min-w-0">
                           <p className={`text-sm font-bold ${isSelected ? 'text-white' : batchDisabled ? 'text-gray-500' : 'text-gray-900'}`}>
-                            {formatDateReadableID(dateKey)}
+                            {formatBookingDate(dateKey, language)}
                           </p>
                           <p className={`text-xs mt-0.5 tabular-nums ${isSelected ? 'text-[#FFEC8C]' : batchDisabled ? 'text-rose-500 font-semibold' : 'text-gray-500'}`}>
                             {batchDisabled
                               ? avail?.isClosed || avail?.status === 'closed'
-                                ? 'Tanggal Ditutup'
-                                : 'Kuota Penuh (Sold Out)'
-                              : `Sisa ${liveRemaining} dari ${avail?.capacity ?? batch.quota} kursi`}
+                                ? c.closedDateLabel
+                                : c.soldOutDateLabel
+                              : c.seatsRemaining(liveRemaining, avail?.capacity ?? batch.quota)}
                           </p>
                           {effPrice && effPrice > 0 && !batchDisabled && (
                             <p className={`text-[11px] font-bold mt-1 tabular-nums ${isSelected ? 'text-white/95' : 'text-[#315B4F]'}`}>
-                              {formatIDR(effPrice)}/org
+                              {formatIDR(effPrice)}{c.perPerson}
                               {avail && avail.seasonType !== 'normal' ? ` · ${avail.seasonLabel}` : ''}
                             </p>
                           )}
@@ -719,7 +761,7 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
                                 : 'bg-[#F4F7F5] text-[#315B4F]'
                           }`}
                         >
-                          {batchDisabled ? 'Penuh' : isSelected ? 'Dipilih' : 'Pilih'}
+                          {batchDisabled ? c.fullBadge : isSelected ? c.selectedBadge : c.chooseBadge}
                         </span>
                       </button>
                     );
@@ -734,25 +776,25 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
                         type="button"
                         onClick={goPrevMonth}
                         disabled={isPrevMonthDisabled}
-                        aria-label="Bulan sebelumnya"
+                        aria-label={c.prevMonth}
                         className="w-9 h-9 rounded-lg border border-gray-200 flex items-center justify-center text-gray-700 hover:bg-gray-50 disabled:opacity-35 cursor-pointer"
                       >
                         <ChevronLeft className="w-4 h-4" />
                       </button>
                       <span className="text-xs font-bold text-gray-800">
-                        {MONTH_NAMES_ID[calMonth.month]} {calMonth.year}
+                        {c.months[calMonth.month]} {calMonth.year}
                       </span>
                       <button
                         type="button"
                         onClick={goNextMonth}
-                        aria-label="Bulan berikutnya"
+                        aria-label={c.nextMonth}
                         className="w-9 h-9 rounded-lg border border-gray-200 flex items-center justify-center text-gray-700 hover:bg-gray-50 cursor-pointer"
                       >
                         <ChevronRight className="w-4 h-4" />
                       </button>
                     </div>
                     <div className="grid grid-cols-7 gap-1">
-                      {WEEKDAY_LABELS_ID.map((w) => (
+                      {c.weekdaysShort.map((w) => (
                         <div key={w} className="text-center text-[10px] font-semibold text-gray-400 py-1">{w}</div>
                       ))}
                       {calendarDays.map((cell, idx) => {
@@ -789,7 +831,7 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
           )}
         </div>
 
-        {/* LANGKAH 2 — PILIH JUMLAH PESERTA WNI & WNA */}
+        {/* STEP 1B — CATEGORY & PARTICIPANTS */}
         <div
           className={`bg-white rounded-2xl border border-[#E2E8E5] p-5 sm:p-6 shadow-xs transition-opacity ${
             hasSelectedDate ? 'opacity-100' : 'opacity-75'
@@ -797,7 +839,7 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
         >
           <div className="space-y-1 mb-4">
             <p className="text-[11px] font-bold uppercase tracking-wider text-[#315B4F]">
-              Langkah 2 dari 2
+              {c.steps.stepOf4(1)}
             </p>
             <h2 className="text-lg sm:text-xl font-bold text-gray-900">
               {l.step2Title}
@@ -861,7 +903,7 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
                         {l.wniTitle}
                       </h3>
                       {isWniActive && (
-                        <span className="text-[11px] font-bold text-[#315B4F] shrink-0">Aktif</span>
+                        <span className="text-[11px] font-bold text-[#315B4F] shrink-0">{c.activeBadge}</span>
                       )}
                     </div>
                     <p className="text-xs text-gray-500 mt-0.5">{l.wniSubtitle}</p>
@@ -875,11 +917,11 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
                         <span className="text-base font-bold text-[#315B4F] tabular-nums">
                           {formatIDR(pricing.wniUnitPriceIDR)}
                         </span>
-                        <span className="text-xs text-gray-500">/orang</span>
+                        <span className="text-xs text-gray-500">{c.perPerson}</span>
                       </div>
                     ) : (
                       <p className="text-xs font-medium text-[#315B4F]">
-                        Tarif WNI tersedia
+                        {c.wniRateAvailable}
                       </p>
                     )
                   ) : (
@@ -897,7 +939,7 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
                 <div className="flex items-center justify-between gap-2">
                   <button
                     type="button"
-                    aria-label="Kurangi peserta WNI"
+                    aria-label={c.decreaseWni}
                     disabled={!isWniActive || wniCount <= 0 || !hasSelectedDate}
                     onClick={() => onChangeWniCount(Math.max(0, wniCount - 1))}
                     className="w-11 h-11 rounded-xl border border-gray-300 bg-white hover:bg-gray-50 disabled:opacity-35 disabled:cursor-not-allowed flex items-center justify-center text-gray-800 cursor-pointer transition-colors"
@@ -914,7 +956,7 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
                   </span>
                   <button
                     type="button"
-                    aria-label="Tambah peserta WNI"
+                    aria-label={c.increaseWni}
                     disabled={!canIncrementWni}
                     onClick={() => {
                       if (!isWniActive) return;
@@ -928,7 +970,7 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
                 </div>
                 <div className="flex items-center justify-between text-xs">
                   <span className="text-gray-500">
-                    {isWnaActive ? 'Nonaktif — klik kartu untuk beralih' : 'Total WNI'}
+                    {isWnaActive ? c.inactiveSwitchHint : c.totalWni}
                   </span>
                   <span className={`font-bold tabular-nums ${isWniActive ? 'text-gray-900' : 'text-gray-400'}`} data-testid="wni-subtotal-value">
                     {isWniActive && wniCount > 0 && pricing.wniAvailable ? formatIDR(pricing.wniSubtotalIDR) : formatIDR(0)}
@@ -979,7 +1021,7 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
                         {l.wnaTitle}
                       </h3>
                       {isWnaActive && (
-                        <span className="text-[11px] font-bold text-[#315B4F] shrink-0">Aktif</span>
+                        <span className="text-[11px] font-bold text-[#315B4F] shrink-0">{c.activeBadge}</span>
                       )}
                     </div>
                     <p className="text-xs text-gray-500 mt-0.5">{l.wnaSubtitle}</p>
@@ -993,11 +1035,11 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
                         <span className="text-base font-bold text-[#315B4F] tabular-nums">
                           {formatIDR(pricing.wnaUnitPriceIDR)}
                         </span>
-                        <span className="text-xs text-gray-500">/orang</span>
+                        <span className="text-xs text-gray-500">{c.perPerson}</span>
                       </div>
                     ) : (
                       <p className="text-xs font-medium text-[#315B4F]">
-                        Tarif WNA tersedia
+                        {c.wnaRateAvailable}
                       </p>
                     )
                   ) : (
@@ -1015,7 +1057,7 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
                 <div className="flex items-center justify-between gap-2">
                   <button
                     type="button"
-                    aria-label="Kurangi peserta WNA"
+                    aria-label={c.decreaseWna}
                     disabled={!isWnaActive || wnaCount <= 0 || !hasSelectedDate}
                     onClick={() => onChangeWnaCount(Math.max(0, wnaCount - 1))}
                     className="w-11 h-11 rounded-xl border border-gray-300 bg-white hover:bg-gray-50 disabled:opacity-35 disabled:cursor-not-allowed flex items-center justify-center text-gray-800 cursor-pointer transition-colors"
@@ -1032,7 +1074,7 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
                   </span>
                   <button
                     type="button"
-                    aria-label="Tambah peserta WNA"
+                    aria-label={c.increaseWna}
                     disabled={!canIncrementWna}
                     onClick={() => {
                       if (!isWnaActive) return;
@@ -1046,7 +1088,7 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
                 </div>
                 <div className="flex items-center justify-between text-xs">
                   <span className="text-gray-500">
-                    {isWniActive ? 'Nonaktif — klik kartu untuk beralih' : 'Total WNA'}
+                    {isWniActive ? c.inactiveSwitchHint : c.totalWna}
                   </span>
                   <span className={`font-bold tabular-nums ${isWnaActive ? 'text-gray-900' : 'text-gray-400'}`} data-testid="wna-subtotal-value">
                     {isWnaActive && wnaCount > 0 && pricing.wnaAvailable ? formatIDR(pricing.wnaSubtotalIDR) : formatIDR(0)}
@@ -1060,7 +1102,7 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
           {isWnaActive && wnaCount > 0 && pricing.wnaAvailable && (
             <div className="mt-4 pt-4 border-t border-gray-100 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
               <span className="text-xs font-medium text-gray-600">
-                Asal / kanal komunikasi peserta WNA:
+                {c.wnaChannelLabel}
               </span>
               <div className="inline-flex rounded-xl border border-gray-200 p-0.5 bg-gray-50">
                 <button
@@ -1072,7 +1114,7 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
                       : 'text-gray-600 hover:text-gray-900'
                   }`}
                 >
-                  International (WhatsApp)
+                  {c.wnaChannelIntl}
                 </button>
                 <button
                   type="button"
@@ -1083,7 +1125,7 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
                       : 'text-gray-600 hover:text-gray-900'
                   }`}
                 >
-                  China (WeChat / RED)
+                  {c.wnaChannelChina}
                 </button>
               </div>
             </div>
@@ -1102,10 +1144,10 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
                 <div className="space-y-0.5">
                   <h3 className="text-sm font-bold text-gray-900 flex items-center gap-2">
                     <Car className="w-4 h-4 text-[#315B4F]" />
-                    <span>Pilih Kendaraan</span>
+                    <span>{c.chooseVehicleTitle}</span>
                   </h3>
                   <p className="text-xs text-gray-500">
-                    Untuk {totalPax} peserta ({isWniActive ? 'WNI' : 'WNA'}), tersedia {pricing.availableVehicleOptions.length} pilihan armada. Pilih kendaraan yang diinginkan untuk menampilkan harga final.
+                    {c.chooseVehicleHint(totalPax, isWniActive ? 'WNI' : 'WNA', pricing.availableVehicleOptions.length)}
                   </p>
                 </div>
 
@@ -1137,12 +1179,12 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
                             <div className="min-w-0">
                               <p className="text-sm font-bold text-gray-900 truncate">{opt.name}</p>
                               <p className="text-[11px] text-gray-500">
-                                Kapasitas {opt.minPax}–{opt.maxPax} peserta
+                                {c.vehicleCapacity(opt.minPax, opt.maxPax)}
                               </p>
                             </div>
                           </div>
                           {isChosen && (
-                            <span className="text-[11px] font-bold text-[#315B4F] shrink-0">Dipilih</span>
+                            <span className="text-[11px] font-bold text-[#315B4F] shrink-0">{c.selectedBadge}</span>
                           )}
                         </div>
                         <div className="pl-6 pt-2 border-t border-gray-200/70 flex items-baseline justify-between gap-2">
@@ -1150,7 +1192,7 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
                             {formatIDR(opt.totalSellingIDR)}
                           </span>
                           <span className="text-[11px] text-gray-500 tabular-nums">
-                            {formatIDR(opt.pricePerPersonIDR)} /orang
+                            {formatIDR(opt.pricePerPersonIDR)} {c.perPerson}
                           </span>
                         </div>
                       </button>
@@ -1163,7 +1205,7 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
           {mode === 'shared' && activeBatch && (
             <p className="mt-3 text-xs text-gray-500 flex items-center gap-1.5">
               <Users className="w-3.5 h-3.5 text-[#315B4F]" />
-              Maksimal {activeBatch.availableSeats} peserta tersisa pada jadwal batch ini.
+              {c.maxBatchRemaining(activeBatch.availableSeats)}
             </p>
           )}
         </div>
@@ -1219,7 +1261,7 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
                   <div className="grid grid-cols-2 gap-2 pt-2 border-t border-gray-100">
                     {tourMeta.wniStartingPriceFormatted && (
                       <div className="min-w-0">
-                        <p className="text-[10px] font-medium text-gray-500">Mulai WNI</p>
+                        <p className="text-[10px] font-medium text-gray-500">{c.startWni}</p>
                         <p className="text-xs font-bold text-[#315B4F] tabular-nums truncate">
                           {tourMeta.wniStartingPriceFormatted}
                         </p>
@@ -1227,7 +1269,7 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
                     )}
                     {tourMeta.wnaStartingPriceFormatted && (
                       <div className="min-w-0">
-                        <p className="text-[10px] font-medium text-gray-500">Mulai WNA</p>
+                        <p className="text-[10px] font-medium text-gray-500">{c.startWna}</p>
                         <p className="text-xs font-bold text-[#315B4F] tabular-nums truncate">
                           {tourMeta.wnaStartingPriceFormatted}
                         </p>
@@ -1254,67 +1296,63 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
                 {l.step3Title}
               </h2>
               <p className="text-xs text-gray-500 mt-0.5">
-                Harga resmi sesuai konfigurasi aktif saat ini.
+                {c.summarySubtitle}
               </p>
             </div>
 
           <dl className="space-y-2.5 text-sm">
             <div className="flex items-start justify-between gap-3">
-              <dt className="text-gray-500 shrink-0">Tanggal</dt>
+              <dt className="text-gray-500 shrink-0">{c.summaryDate}</dt>
               <dd className="font-semibold text-gray-900 text-right">
                 {hasSelectedDate
-                  ? formatDateReadableID(mode === 'shared' ? (activeBatch?.departureDate || selectedDate) : selectedDate)
-                  : 'Belum dipilih'}
+                  ? formatBookingDate(mode === 'shared' ? (activeBatch?.departureDate || selectedDate) : selectedDate, language)
+                  : c.notSelected}
               </dd>
             </div>
 
             {pricing.seasonalPricing?.isSeasonalOverride ? (
               <div className="flex items-center gap-1.5 text-xs text-[#315B4F] bg-[#F4F7F5] border border-[#315B4F]/20 rounded-lg px-2.5 py-1.5">
                 <Info className="w-3.5 h-3.5 shrink-0" />
-                <span>
-                  Tarif musim aktif: <strong>{pricing.seasonalPricing.seasonLabel}</strong> (harga final untuk tanggal pilihan).
-                </span>
+                <span>{c.summarySeasonalActive(pricing.seasonalPricing.seasonLabel)}</span>
               </div>
             ) : selectedDateAvailability && selectedDateAvailability.seasonType !== 'normal' ? (
               <div className="flex items-center gap-1.5 text-xs text-[#315B4F] bg-[#F4F7F5] border border-[#315B4F]/20 rounded-lg px-2.5 py-1.5">
                 <Info className="w-3.5 h-3.5 shrink-0" />
-                <span>
-                  Tarif musim aktif: <strong>{selectedDateAvailability.seasonLabel}</strong>.
-                </span>
+                <span>{c.summarySeasonalActive(selectedDateAvailability.seasonLabel)}</span>
               </div>
             ) : selectedDateInfo?.isSurcharge ? (
               <div className="flex items-center gap-1.5 text-xs text-amber-800 bg-amber-50 rounded-lg px-2.5 py-1.5">
                 <Info className="w-3.5 h-3.5 shrink-0" />
                 <span>
-                  Termasuk penyesuaian {selectedDateInfo.label || 'akhir pekan / peak season'} ({Math.round((selectedDateInfo.multiplier - 1) * 100)}%).
+                  {c.summaryWeekendSurcharge(selectedDateInfo.label || c.legendSeasonal, Math.round((selectedDateInfo.multiplier - 1) * 100))}
                 </span>
               </div>
             ) : null}
 
             {hasSelectedDate && selectedDateRemaining !== null && !isSelectedDateBlocked && (
               <div className="flex items-center justify-between gap-2 text-xs">
-                <span className="text-gray-500">Sisa Ketersediaan</span>
+                <span className="text-gray-500">{c.summaryRemaining}</span>
                 <span
                   className={`font-bold tabular-nums ${
                     selectedDateRemaining <= 2 ? 'text-amber-700' : 'text-[#315B4F]'
                   }`}
                 >
-                  {selectedDateRemaining} {effectiveQuotaUnit === 'per_participant' ? 'kursi' : 'slot booking'} tersisa
+                  {c.availabilityRemaining(selectedDateRemaining, effectiveQuotaUnit === 'per_participant' ? 'seat' : 'slot')}
                 </span>
               </div>
             )}
 
             {hasSelectedDate && isSelectedDateBlocked && (
               <div className="rounded-xl bg-rose-50 border border-rose-200 p-2.5 text-xs text-rose-800 font-semibold">
-                Tanggal ini sudah penuh (Sold Out) atau ditutup. Silakan pilih tanggal lain.
+                {c.summaryDateBlocked}
               </div>
             )}
 
             <div className="pt-2 border-t border-gray-100 space-y-2">
               <div className="flex items-center justify-between gap-3">
-                <dt className="text-gray-500">Kategori Peserta</dt>
+                <dt className="text-gray-500">{c.summaryCategory}</dt>
                 <dd className="font-semibold text-gray-900 text-right">
-                  {isWniActive ? 'WNI' : isWnaActive ? 'WNA' : 'Belum dipilih'}
+                  {isWniActive ? 'WNI' : isWnaActive ? 'WNA' : c.notSelected}
                 </dd>
               </div>
 
@@ -1356,35 +1394,35 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
             </div>
 
             <div className="pt-2 border-t border-gray-100 flex items-center justify-between text-xs text-gray-500">
-              <span>Total Peserta</span>
-              <span className="font-semibold text-gray-800 tabular-nums">{totalPax} orang</span>
+              <span>{c.summaryTotalParticipants}</span>
+              <span className="font-semibold text-gray-800 tabular-nums">{totalPax} {c.paxUnit}</span>
             </div>
 
             {(pricing.selectedVehicleName || pricing.requiresVehicleSelection) && totalPax > 0 && (
               <div className="flex items-center justify-between text-xs text-gray-500 gap-2">
-                <span>Kendaraan</span>
+                <span>{c.summaryVehicle}</span>
                 <span className={`font-semibold text-right ${pricing.requiresVehicleSelection ? 'text-amber-700' : 'text-gray-900'}`}>
                   {pricing.requiresVehicleSelection
-                    ? 'Belum dipilih'
+                    ? c.summaryVehicleUnselected
                     : pricing.selectedVehicleName}
                 </span>
               </div>
             )}
 
             <div className="flex items-center justify-between text-xs text-gray-500">
-              <span>Status Harga</span>
+              <span>{c.summaryPriceStatus}</span>
               <span className={`font-semibold ${pricing.pricingPublished && !hasInvalidSelectedCategory && !pricingError && !pricing.requiresVehicleSelection ? 'text-[#315B4F]' : 'text-amber-700'}`}>
                 {isPricingLoading
-                  ? 'Menghitung...'
+                  ? c.summaryCalculating
                   : pricingError
-                    ? 'Gagal memuat tarif'
+                    ? c.summaryRateLoadError
                     : pricing.requiresVehicleSelection
-                      ? 'Menunggu pilihan kendaraan'
+                      ? c.summaryWaitingVehicle
                       : !pricing.pricingPublished
-                        ? 'Belum dipublikasikan'
+                        ? c.summaryUnpublished
                         : hasInvalidSelectedCategory
-                          ? 'Kategori belum tersedia'
-                          : 'Tersedia'}
+                          ? c.summaryCategoryUnavailable
+                          : c.summaryAvailable}
               </span>
             </div>
           </dl>
@@ -1393,9 +1431,9 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
             <span className="text-sm font-bold text-gray-900">{l.totalBookingLabel}</span>
             <span className="text-xl sm:text-2xl font-bold text-[#315B4F] tabular-nums" data-testid="total-booking-value">
               {isPricingLoading
-                ? 'Menghitung...'
+                ? c.summaryCalculating
                 : pricing.requiresVehicleSelection
-                  ? 'Pilih kendaraan'
+                  ? c.chooseVehicleTitle
                   : pricing.totalPriceIDR > 0
                     ? formatIDR(pricing.totalPriceIDR)
                     : formatIDR(0)}
@@ -1417,7 +1455,7 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
           {hasSelectedDate && totalPax > 0 && pricing.requiresVehicleSelection && (
             <div className="rounded-xl bg-slate-50 border border-slate-200 p-3 text-xs text-slate-700 flex items-start gap-2">
               <Info className="w-4 h-4 text-[#315B4F] shrink-0 mt-0.5" />
-              <span>Pilih kendaraan yang diinginkan pada bagian <strong>Pilih Kendaraan</strong> untuk menghitung harga final dan melanjutkan pemesanan.</span>
+              <span>{c.summarySelectVehiclePrompt}</span>
             </div>
           )}
           {hasSelectedDate && pricing.unavailableReasons.length > 0 && (
@@ -1439,7 +1477,7 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
           </button>
 
           <p className="text-[11px] text-gray-400 text-center">
-            Harga final akan diverifikasi ulang oleh server saat pesanan dibuat.
+            {c.summaryServerVerifyNote}
           </p>
           </div>
         </div>
@@ -1465,16 +1503,16 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
                 </div>
                 <div>
                   <h3 id="switch-category-modal-title" className="text-base font-bold text-gray-900">
-                    Ganti Kategori Peserta?
+                    {c.switchModalTitle}
                   </h3>
                   <p className="text-xs sm:text-sm text-gray-600 mt-1 leading-relaxed">
-                    Perubahan kategori dari <strong>{pendingSwitch.from}</strong> ke <strong>{pendingSwitch.to}</strong> akan menghapus jumlah peserta <strong>{pendingSwitch.from}</strong> ({pendingSwitch.previousCount} orang) menjadi 0.
+                    {c.switchModalBody(pendingSwitch.from, pendingSwitch.to, pendingSwitch.previousCount)}
                   </p>
                 </div>
               </div>
               <button
                 type="button"
-                aria-label="Tutup dialog"
+                aria-label={c.stickyClose}
                 onClick={() => setPendingSwitch(null)}
                 className="w-8 h-8 rounded-lg hover:bg-gray-100 flex items-center justify-center text-gray-500 cursor-pointer shrink-0"
               >
@@ -1489,7 +1527,7 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
                 onClick={() => setPendingSwitch(null)}
                 className="min-h-[42px] px-4 py-2 rounded-xl border border-gray-300 text-xs sm:text-sm font-semibold text-gray-700 hover:bg-gray-50 cursor-pointer"
               >
-                Batal
+                {c.switchModalCancel}
               </button>
               <button
                 type="button"
@@ -1497,7 +1535,7 @@ export const BookingConfigurator: React.FC<BookingConfiguratorProps> = ({
                 onClick={() => applyCategorySwitch(pendingSwitch.to)}
                 className="min-h-[42px] px-4 py-2 rounded-xl bg-[#315B4F] hover:bg-[#24453c] text-white text-xs sm:text-sm font-bold cursor-pointer"
               >
-                Ya, Ganti ke {pendingSwitch.to}
+                {c.switchModalConfirm(pendingSwitch.to)}
               </button>
             </div>
           </div>

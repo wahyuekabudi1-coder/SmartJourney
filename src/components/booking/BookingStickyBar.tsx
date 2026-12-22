@@ -1,5 +1,7 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useState, useMemo } from 'react';
 import { ArrowRight, Check, ChevronUp, Compass, X } from 'lucide-react';
+import { useLanguageCurrency } from '../../sharetour/LanguageCurrencyContext';
+import { getBookingCopy } from '../../utils/bookingI18n';
 
 export interface BookingStickySummaryDetails {
   tourName: string;
@@ -26,7 +28,7 @@ export interface BookingStickyBarProps {
 }
 
 export const BookingStickyBar: React.FC<BookingStickyBarProps> = ({
-  totalLabel = 'Total Booking',
+  totalLabel,
   totalFormatted,
   summaryText,
   ctaLabel,
@@ -34,6 +36,9 @@ export const BookingStickyBar: React.FC<BookingStickyBarProps> = ({
   disabled = false,
   summaryDetails
 }) => {
+  const { language } = useLanguageCurrency();
+  const c = useMemo(() => getBookingCopy(language), [language]);
+  const resolvedTotalLabel = totalLabel || c.summaryTotalBooking;
   const [isSheetOpen, setIsSheetOpen] = useState(false);
   const [imgFailed, setImgFailed] = useState(false);
 
@@ -76,11 +81,11 @@ export const BookingStickyBar: React.FC<BookingStickyBarProps> = ({
 
             <div className="px-5 pt-2 pb-3 border-b border-gray-100 flex items-center justify-between gap-3 shrink-0">
               <h2 id="mobile-tour-summary-title" className="text-sm font-bold text-gray-900">
-                Ringkasan Tour
+                {c.stickyTourSummary}
               </h2>
               <button
                 type="button"
-                aria-label="Tutup ringkasan"
+                aria-label={c.stickyClose}
                 onClick={() => setIsSheetOpen(false)}
                 className="min-h-[40px] min-w-[40px] rounded-xl hover:bg-[#F4F7F5] text-gray-600 flex items-center justify-center cursor-pointer transition-colors"
               >
@@ -124,7 +129,7 @@ export const BookingStickyBar: React.FC<BookingStickyBarProps> = ({
                 <div className="grid grid-cols-2 gap-3 pt-3 border-t border-gray-100">
                   {summaryDetails.wniStartingPriceFormatted && (
                     <div>
-                      <p className="text-[11px] text-gray-500">Harga Mulai WNI</p>
+                      <p className="text-[11px] text-gray-500">{c.startWni}</p>
                       <p className="text-sm font-bold text-[#315B4F] tabular-nums">
                         {summaryDetails.wniStartingPriceFormatted}
                       </p>
@@ -132,7 +137,7 @@ export const BookingStickyBar: React.FC<BookingStickyBarProps> = ({
                   )}
                   {summaryDetails.wnaStartingPriceFormatted && (
                     <div>
-                      <p className="text-[11px] text-gray-500">Harga Mulai WNA</p>
+                      <p className="text-[11px] text-gray-500">{c.startWna}</p>
                       <p className="text-sm font-bold text-[#315B4F] tabular-nums">
                         {summaryDetails.wnaStartingPriceFormatted}
                       </p>
@@ -144,20 +149,20 @@ export const BookingStickyBar: React.FC<BookingStickyBarProps> = ({
               {/* Active selection details */}
               <dl className="space-y-2 pt-3 border-t border-gray-100 text-xs sm:text-sm">
                 <div className="flex items-center justify-between gap-3">
-                  <dt className="text-gray-500">Tanggal</dt>
+                  <dt className="text-gray-500">{c.summaryDate}</dt>
                   <dd className="font-semibold text-gray-900 text-right">
-                    {summaryDetails.dateLabel || 'Belum dipilih'}
+                    {summaryDetails.dateLabel || c.notSelected}
                   </dd>
                 </div>
                 <div className="flex items-center justify-between gap-3">
-                  <dt className="text-gray-500">Peserta</dt>
+                  <dt className="text-gray-500">{c.summaryTotalParticipants}</dt>
                   <dd className="font-semibold text-gray-900 text-right">
                     {summaryDetails.participantLabel || summaryText}
                   </dd>
                 </div>
                 {summaryDetails.statusLabel && (
                   <div className="flex items-center justify-between gap-3">
-                    <dt className="text-gray-500">Status Harga</dt>
+                    <dt className="text-gray-500">{c.summaryPriceStatus}</dt>
                     <dd className="font-semibold text-[#315B4F] text-right">
                       {summaryDetails.statusLabel}
                     </dd>
@@ -168,7 +173,7 @@ export const BookingStickyBar: React.FC<BookingStickyBarProps> = ({
               {/* Highlights */}
               {Array.isArray(summaryDetails.highlights) && summaryDetails.highlights.length > 0 && (
                 <div className="pt-3 border-t border-gray-100 space-y-2">
-                  <p className="text-xs font-bold text-[#315B4F]">Highlight Utama</p>
+                  <p className="text-xs font-bold text-[#315B4F]">{c.tourDetailHeadingHighlights}</p>
                   <ul className="space-y-1.5">
                     {summaryDetails.highlights.slice(0, 4).map((item, idx) => (
                       <li key={idx} className="flex items-start gap-2 text-xs text-gray-700 leading-snug">
@@ -184,7 +189,7 @@ export const BookingStickyBar: React.FC<BookingStickyBarProps> = ({
             {/* Pinned Sheet Footer CTA */}
             <div className="px-5 pt-3 border-t border-[#E2E8E5] bg-[#F8FAF9] pb-[calc(0.875rem+env(safe-area-inset-bottom))] flex items-center justify-between gap-3 shrink-0">
               <div className="min-w-0">
-                <p className="text-[11px] text-gray-500 truncate">{totalLabel}</p>
+                <p className="text-[11px] text-gray-500 truncate">{resolvedTotalLabel}</p>
                 <p className="text-base font-bold text-[#315B4F] tabular-nums leading-tight truncate">
                   {totalFormatted}
                 </p>
@@ -217,14 +222,14 @@ export const BookingStickyBar: React.FC<BookingStickyBarProps> = ({
               type="button"
               onClick={() => setIsSheetOpen(true)}
               aria-expanded={isSheetOpen}
-              aria-label="Lihat ringkasan lengkap tour"
+              aria-label={c.stickyTourSummary}
               className="min-w-0 min-h-[44px] flex-1 text-left flex items-center gap-2 rounded-xl -ml-1.5 pl-1.5 pr-2 hover:bg-[#F4F7F5] transition-colors cursor-pointer"
             >
               <div className="min-w-0">
                 <p className="text-[11px] text-gray-500 truncate flex items-center gap-1">
-                  <span className="truncate">{summaryText || totalLabel}</span>
+                  <span className="truncate">{summaryText || resolvedTotalLabel}</span>
                   <span className="text-[#315B4F] font-semibold inline-flex items-center gap-0.5 shrink-0">
-                    · Ringkasan
+                    · {c.stickyTourSummary}
                     <ChevronUp className="w-3.5 h-3.5 shrink-0" />
                   </span>
                 </p>
@@ -235,7 +240,7 @@ export const BookingStickyBar: React.FC<BookingStickyBarProps> = ({
             </button>
           ) : (
             <div className="min-w-0 flex-1">
-              <p className="text-[11px] text-gray-500 truncate">{summaryText || totalLabel}</p>
+              <p className="text-[11px] text-gray-500 truncate">{summaryText || resolvedTotalLabel}</p>
               <p className="text-base font-bold text-[#315B4F] tabular-nums leading-tight truncate">
                 {totalFormatted}
               </p>
