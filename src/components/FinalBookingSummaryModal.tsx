@@ -1,6 +1,7 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { useApp } from '../AppContext';
 import { idrToUSD } from '../utils/pricingUtils';
+import { downloadInvoicePdf } from '../utils/invoicePdfDownload';
 import { 
   X, 
   Printer, 
@@ -78,16 +79,23 @@ interface FinalBookingSummaryModalProps {
 
 export default function FinalBookingSummaryModal({ isOpen, onClose, data }: FinalBookingSummaryModalProps) {
   const { currency, formatPrice } = useApp();
+  const [downloadingPdf, setDownloadingPdf] = useState(false);
+  const [pdfError, setPdfError] = useState<string | null>(null);
   if (!isOpen || !data) return null;
 
-  const handleDownloadActualPdf = () => {
-    const pdfUrl = `/api/private-tour/invoice-pdf/${encodeURIComponent(data.bookingCode)}`;
-    const link = document.createElement('a');
-    link.href = pdfUrl;
-    link.setAttribute('download', `SmartJourney-Final-Booking-${data.bookingCode}.pdf`);
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+  const handleDownloadActualPdf = async () => {
+    if (downloadingPdf) return;
+    setDownloadingPdf(true);
+    setPdfError(null);
+    const result = await downloadInvoicePdf({
+      bookingCode: data.bookingCode,
+      endpoint: `/api/private-tour/invoice-pdf/${encodeURIComponent(data.bookingCode)}`,
+      filename: `SmartJourney-Final-Booking-${data.bookingCode}.pdf`,
+    });
+    if (!result.ok) {
+      setPdfError(result.error || 'Gagal mengunduh invoice PDF.');
+    }
+    setDownloadingPdf(false);
   };
 
   const handlePrint = () => {
@@ -169,11 +177,12 @@ export default function FinalBookingSummaryModal({ isOpen, onClose, data }: Fina
             <button
               id="btn-download-pdf-actual"
               onClick={handleDownloadActualPdf}
-              className="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition-colors cursor-pointer shadow-sm"
+              disabled={downloadingPdf}
+              className="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:bg-emerald-800 disabled:opacity-75 text-white text-xs font-bold transition-colors cursor-pointer shadow-sm"
               title="Unduh Berkas PDF Asli (1 Halaman A4)"
             >
               <Download className="h-4 w-4" />
-              <span>Download PDF</span>
+              <span>{downloadingPdf ? 'Mengunduh...' : 'Download PDF'}</span>
             </button>
             <button
               id="btn-print-summary-modal"
@@ -194,6 +203,11 @@ export default function FinalBookingSummaryModal({ isOpen, onClose, data }: Fina
             </button>
           </div>
         </div>
+        {pdfError && (
+          <div className="bg-red-50 border-b border-red-200 px-4 sm:px-6 py-2.5 text-xs font-semibold text-red-800 print:hidden">
+            {pdfError}
+          </div>
+        )}
 
         {/* Printable Official Document Body (Smooth vertical scroll inside container) */}
         <div className="p-4 sm:p-6 md:p-8 space-y-6 overflow-y-auto overscroll-contain flex-1 print:overflow-visible print:p-0 print:space-y-4 text-neutral-900" id="printable-summary-document">

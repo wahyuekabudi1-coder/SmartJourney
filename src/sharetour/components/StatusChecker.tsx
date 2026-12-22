@@ -10,6 +10,7 @@ import {
   Download
 } from "lucide-react";
 import { useLanguageCurrency } from "../LanguageCurrencyContext";
+import { downloadInvoicePdf } from "../../utils/invoicePdfDownload";
 
 interface StatusCheckerProps {
   prefilledCode?: string;
@@ -28,6 +29,8 @@ export default function StatusChecker({
   trips = []
 }: StatusCheckerProps) {
   const { t, formatPrice, language } = useLanguageCurrency();
+  const [downloadingPdf, setDownloadingPdf] = useState(false);
+  const [pdfError, setPdfError] = useState<string | null>(null);
   const [bookingCode, setBookingCode] = useState(prefilledCode);
   const [searched, setSearched] = useState(false);
   const [foundBooking, setFoundBooking] = useState<Booking | null>(null);
@@ -480,24 +483,48 @@ export default function StatusChecker({
               </div>
 
               {/* Print action footer */}
-              {(foundBooking.status === "Confirmed" || foundBooking.status === "Completed" || (foundBooking as any).bookingStatus === "Confirmed" || (foundBooking as any).bookingStatus === "Completed") && (
-                <div className="pt-8 border-t border-slate-800 flex flex-col md:flex-row justify-between items-center gap-4">
+              {(() => {
+                const payNorm = String((foundBooking as any).paymentStatus || (foundBooking as any).payment_status || '').trim().toLowerCase();
+                const bookNorm = String(foundBooking.status || (foundBooking as any).bookingStatus || (foundBooking as any).booking_status || '').trim().toLowerCase();
+                const canDownloadPdf = payNorm === 'paid' && (bookNorm === 'confirmed' || bookNorm === 'completed');
+                if (!canDownloadPdf) return null;
+                return (
+                <div className="pt-8 border-t border-slate-800 flex flex-col gap-3">
+                  {pdfError && (
+                    <div className="p-3 rounded-xl bg-red-950/60 border border-red-700/60 text-red-200 text-xs font-mono">
+                      {pdfError}
+                    </div>
+                  )}
+                  <div className="flex flex-col md:flex-row justify-between items-center gap-4">
                   <div className="text-[10px] text-slate-500 font-mono tracking-wider text-center md:text-left leading-normal">
                     <span>SECURITY CODES: <b>SMART_JOURNEY//MANIFEST_VERIFIED</b></span>
                     <br />
                     <span>VERIFIED OFFICIAL SMART JOURNEY DEPARTURES</span>
                   </div>
                   <div className="flex flex-col sm:flex-row gap-3 w-full md:w-auto">
-                    <a
+                    <button
+                      type="button"
                       id="btn-download-pdf-status-checker"
-                      href={`/api/private-tour/invoice-pdf/${encodeURIComponent(foundBooking.bookingCode)}`}
-                      download={`SmartJourney-Confirmation-${foundBooking.bookingCode}.pdf`}
-                      className="px-6 py-4 bg-[#10B981] hover:bg-emerald-600 text-slate-950 rounded-xl font-mono font-black text-xs sm:text-sm tracking-wider uppercase transition-all shadow-lg flex items-center justify-center space-x-2 cursor-pointer text-center"
+                      disabled={downloadingPdf}
+                      onClick={async () => {
+                        setDownloadingPdf(true);
+                        setPdfError(null);
+                        const result = await downloadInvoicePdf({
+                          bookingCode: foundBooking.bookingCode,
+                          endpoint: `/api/private-tour/invoice-pdf/${encodeURIComponent(foundBooking.bookingCode)}`,
+                          filename: `SmartJourney-Final-Booking-${foundBooking.bookingCode}.pdf`,
+                        });
+                        if (!result.ok) {
+                          setPdfError(result.error || 'Gagal mengunduh dokumen PDF.');
+                        }
+                        setDownloadingPdf(false);
+                      }}
+                      className="px-6 py-4 bg-[#10B981] hover:bg-emerald-600 disabled:opacity-60 text-slate-950 rounded-xl font-mono font-black text-xs sm:text-sm tracking-wider uppercase transition-all shadow-lg flex items-center justify-center space-x-2 cursor-pointer text-center"
                       title="Download Official PDF Confirmation Document"
                     >
                       <Download className="w-4 h-4 text-slate-950" />
-                      <span>{t("Download PDF Document")}</span>
-                    </a>
+                      <span>{downloadingPdf ? t("Downloading...") : t("Download PDF Document")}</span>
+                    </button>
                     <button
                       type="button"
                       onClick={handlePrint}
@@ -507,8 +534,10 @@ export default function StatusChecker({
                       <span>{t("Print Travel Instructions")}</span>
                     </button>
                   </div>
+                  </div>
                 </div>
-              )}
+                );
+              })()}
             </div>
           </div>
         )}

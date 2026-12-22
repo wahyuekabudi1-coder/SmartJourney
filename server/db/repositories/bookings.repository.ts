@@ -5,6 +5,7 @@
 
 import { COLLECTIONS } from '../collections';
 import { getCollection, assertSafeString, safeEscapeRegex } from '../database';
+import { normalizeBookingStatus, normalizePaymentStatus } from '../../utils/bookingStatus';
 
 export interface BookingEntity {
   id: string;
@@ -91,13 +92,15 @@ export function parseDiscountNumber(val: any): number {
   return 0;
 }
 
-function docToBooking(doc: any): BookingEntity {
+export function docToBooking(doc: any): BookingEntity {
   const parsedDetails = asObject<any>(doc.details, {});
   const verifiedDiscount = parseDiscountNumber(doc.discount);
   const baseAmount = Number(doc.baseAmount) || 0;
   const uniqueCode = Number(doc.uniqueCode) || 0;
   const totalPriceIDR = Number(doc.totalPriceIDR) || 0;
   const rawPaymentAmount = Number(doc.paymentAmount) || 0;
+  const normalizedPaymentStatus = normalizePaymentStatus(doc);
+  const normalizedBookingStatus = normalizeBookingStatus(doc, normalizedPaymentStatus);
   const effectiveTotalPayment =
     rawPaymentAmount > 0
       ? rawPaymentAmount
@@ -125,12 +128,8 @@ function docToBooking(doc: any): BookingEntity {
     participantsCount: Number(doc.participantsCount) || 1,
     participantsNames: asObject<string[]>(doc.participantsNames, []),
     proofOfPayment: doc.proofOfPayment || undefined,
-    status: (doc.status === 'Pending' ? 'Pending Payment' : doc.status || 'Pending Payment') as any,
-    paymentStatus: (
-      doc.paymentStatus === 'Pending Payment' || doc.paymentStatus === 'Unpaid'
-        ? 'Pending'
-        : doc.paymentStatus || 'Pending'
-    ) as any,
+    status: normalizedBookingStatus,
+    paymentStatus: normalizedPaymentStatus,
     totalPrice: Number(doc.totalPrice) || 0,
     totalPriceIDR,
     baseAmount:
@@ -424,7 +423,9 @@ export class BookingsRepository {
   async confirmByAdmin(id: string): Promise<BookingEntity | null> {
     const cleanId = assertSafeString(id, 'id');
     const col = await this.col();
-    await col.updateOne({ id: cleanId }, { $set: { status: 'Confirmed' } });
+    const existing = await this.getById(cleanId);
+    const confirmedAt = existing?.confirmedAt || new Date().toISOString();
+    await col.updateOne({ id: cleanId }, { $set: { status: 'Confirmed', confirmedAt } });
     return this.getById(cleanId);
   }
 

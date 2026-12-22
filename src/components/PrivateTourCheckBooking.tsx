@@ -25,6 +25,7 @@ import FinalBookingSummaryModal, { FinalSummaryData } from './FinalBookingSummar
 import OpenTripDepartureBoard from './OpenTripDepartureBoard';
 import { useApp } from '../AppContext';
 import { idrToUSD } from '../utils/pricingUtils';
+import { downloadInvoicePdf } from '../utils/invoicePdfDownload';
 
 interface PrivateTourBookingResult {
   found: boolean;
@@ -192,33 +193,37 @@ export default function PrivateTourCheckBooking({ initialCode = '', onPayNow, hi
     setTimeout(() => setCopied(false), 2000);
   };
 
-  const handleDownloadPdf = () => {
+  const handleDownloadPdf = async () => {
     if (!booking || !canDownload) return;
     const code = booking.bookingCode || booking.id;
-    const url = `/api/private-tour/invoice-pdf/${encodeURIComponent(code)}`;
-    const link = document.createElement('a');
-    link.href = url;
-    link.setAttribute('download', `SmartJourney-Confirmation-${code}.pdf`);
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+    const result = await downloadInvoicePdf({
+      bookingCode: code,
+      endpoint: `/api/private-tour/invoice-pdf/${encodeURIComponent(code)}`,
+      filename: `SmartJourney-Final-Booking-${code}.pdf`,
+    });
+    if (!result.ok) {
+      setError(result.error || 'Gagal mengunduh invoice PDF.');
+    }
   };
 
   const handleOpenSummaryModal = async () => {
     if (!booking) return;
     setLoadingSummary(true);
+    setError(null);
     try {
-      const res = await fetch(`/api/private-tour/final-summary/${encodeURIComponent(booking.bookingCode)}`);
+      const res = await fetch(`/api/private-tour/final-summary/${encodeURIComponent(booking.bookingCode)}`, {
+        cache: 'no-store',
+      });
       const data = await res.json();
       if (res.ok) {
         setSummaryData(data);
         setIsSummaryModalOpen(true);
       } else {
-        alert(data.error || 'Gagal memuat pratinjau invoice.');
+        setError(data.error || 'Gagal memuat pratinjau invoice.');
       }
     } catch (err) {
       console.error('Error fetching invoice preview:', err);
-      alert('Gagal memuat pratinjau invoice.');
+      setError('Gagal memuat pratinjau invoice.');
     } finally {
       setLoadingSummary(false);
     }
@@ -310,18 +315,15 @@ export default function PrivateTourCheckBooking({ initialCode = '', onPayNow, hi
   };
 
   const currentStep = getStepProgress();
-  const isPaid = (booking?.paymentStatus || '').toLowerCase() === 'paid';
-  const rawBookingStatus = (booking?.bookingStatus || (booking as any)?.status || '').trim();
+  const isPaid = String(booking?.paymentStatus || (booking as any)?.payment_status || '').trim().toLowerCase() === 'paid';
+  const rawBookingStatus = String(
+    booking?.bookingStatus || (booking as any)?.status || (booking as any)?.booking_status || ''
+  ).trim();
+  const normBookingStatusLower = rawBookingStatus.toLowerCase();
   const isStatusConfirmedOrCompleted = Boolean(
     booking && (
-      booking.bookingStatus === 'Confirmed' ||
-      booking.bookingStatus === 'Completed' ||
-      (booking as any).status === 'Confirmed' ||
-      (booking as any).status === 'Completed' ||
-      (booking.bookingStatus || '').toLowerCase() === 'confirmed' ||
-      (booking.bookingStatus || '').toLowerCase() === 'completed' ||
-      ((booking as any).status || '').toLowerCase() === 'confirmed' ||
-      ((booking as any).status || '').toLowerCase() === 'completed'
+      normBookingStatusLower === 'confirmed' ||
+      normBookingStatusLower === 'completed'
     )
   );
 

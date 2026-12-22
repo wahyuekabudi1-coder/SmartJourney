@@ -390,16 +390,12 @@ export default function AdminView() {
       const rawBookingStatus = (b.status || (b as any).bookingStatus || (b as any).booking_status || '').trim();
       const rawBookingLower = rawBookingStatus.toLowerCase();
 
-      const isPaid = 
-        rawPaymentStatus === 'paid' || 
-        rawPaymentStatus === 'settlement' || 
-        rawPaymentStatus === 'success' || 
-        rawPaymentStatus === 'capture' || 
+      const isPaid =
+        rawPaymentStatus === 'paid' ||
+        rawPaymentStatus === 'settlement' ||
+        rawPaymentStatus === 'success' ||
+        rawPaymentStatus === 'capture' ||
         rawPaymentStatus === 'lunas' ||
-        rawBookingLower === 'paid' ||
-        rawBookingLower.includes('pending confirmation') ||
-        rawBookingLower === 'confirmed' || 
-        rawBookingLower === 'completed' ||
         Boolean(b.paidAt || (b as any).paid_at);
 
       let paymentStatus: 'Pending' | 'Paid' = isPaid ? 'Paid' : 'Pending';

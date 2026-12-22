@@ -13,6 +13,15 @@ import { ensureMongoIndexes } from './server/db/indexes';
 import { toursRepo } from './server/db/repositories/tours.repository';
 import { shareToursRepo } from './server/db/repositories/shareTours.repository';
 import { bookingsRepo } from './server/db/repositories/bookings.repository';
+import {
+  normalizePaymentStatus,
+  normalizePaymentStatusValue,
+  normalizeBookingStatus,
+  normalizeBookingStatusValue,
+  evaluateInvoicePdfAccess,
+  sanitizePdfFilenameSegment,
+  isValidPdfBuffer,
+} from './server/utils/bookingStatus';
 import { paymentsRepo } from './server/db/repositories/payments.repository';
 import { invoicesRepo } from './server/db/repositories/invoices.repository';
 import { draftsRepo } from './server/db/repositories/drafts.repository';
@@ -4798,9 +4807,27 @@ app.put('/api/bookings/:id', requireAdminAuth, requirePermission('manageBookings
     const bookingId = originalBooking.id;
     const updates = req.body || {};
 
-    if (updates.status === 'Confirmed') {
-      const effectivePayment = updates.paymentStatus || originalBooking.paymentStatus;
-      if (effectivePayment !== 'Paid') {
+    const normalizedUpdatePayment =
+      updates.paymentStatus !== undefined || updates.payment_status !== undefined
+        ? normalizePaymentStatus(updates)
+        : normalizePaymentStatus(originalBooking);
+    const hasStatusUpdate =
+      updates.status !== undefined ||
+      updates.bookingStatus !== undefined ||
+      updates.booking_status !== undefined;
+    const normalizedUpdateStatus = hasStatusUpdate
+      ? normalizeBookingStatus(updates, normalizedUpdatePayment)
+      : normalizeBookingStatus(originalBooking, normalizedUpdatePayment);
+
+    if (hasStatusUpdate) {
+      updates.status = normalizedUpdateStatus;
+    }
+    if (updates.paymentStatus !== undefined || updates.payment_status !== undefined) {
+      updates.paymentStatus = normalizedUpdatePayment;
+    }
+
+    if (normalizedUpdateStatus === 'Confirmed') {
+      if (normalizedUpdatePayment !== 'Paid') {
         return res.status(400).json({ error: 'Admin hanya boleh konfirmasi booking jika status pembayaran adalah Paid.' });
       }
 
@@ -4825,8 +4852,9 @@ app.put('/api/bookings/:id', requireAdminAuth, requirePermission('manageBookings
       }
     }
 
-    const isNowRejected = updates.status === 'Rejected' || updates.status === 'Cancelled';
-    const wasRejected = (originalBooking.status as string) === 'Rejected' || originalBooking.status === 'Cancelled';
+    const isNowRejected = normalizedUpdateStatus === 'Rejected' || normalizedUpdateStatus === 'Cancelled';
+    const currentOriginalStatus = normalizeBookingStatus(originalBooking);
+    const wasRejected = currentOriginalStatus === 'Rejected' || currentOriginalStatus === 'Cancelled';
     const batchId = originalBooking.details?.batchId || (originalBooking as any).batchId;
     const participantsCount = originalBooking.participantsCount || 1;
 
@@ -4843,14 +4871,15 @@ app.put('/api/bookings/:id', requireAdminAuth, requirePermission('manageBookings
       await promoCodesRepo.decrementUsage(originalPromo).catch(() => {});
     }
 
-    // Persist to SQL
+    // Persist to DB
     const updated = await bookingsRepo.update(bookingId, updates);
+    const updatedStatus = updated ? normalizeBookingStatus(updated) : normalizedUpdateStatus;
 
-    if (updated?.status === 'Confirmed') {
-      await syncInvoiceForBooking(updated, 'PAID');
+    if (updatedStatus === 'Confirmed' || updatedStatus === 'Completed') {
+      await syncInvoiceForBooking(updated || originalBooking, 'PAID');
     }
 
-    console.log(`[Admin] Booking ${bookingId} updated: status=${updated?.status || updates.status}, paymentStatus=${updated?.paymentStatus || updates.paymentStatus}`);
+    console.log(`[Admin] Booking ${bookingId} updated: status=${updatedStatus}, paymentStatus=${updated?.paymentStatus || normalizedUpdatePayment}`);
     res.json(updated);
   } catch (err: any) {
     console.error('Failed to update booking:', err);
@@ -4873,11 +4902,15 @@ app.all(['/api/bookings/:id/status'], requireAdminAuth, requirePermission('manag
     }
 
     const bookingId = originalBooking.id;
-    const { status, bookingStatus, paymentStatus, adminNotes, rejectReason } = req.body || {};
-    const currentStatus = originalBooking.status;
-    const currentPaymentStatus = originalBooking.paymentStatus;
-    const newBookingStatus = status || bookingStatus || currentStatus;
-    const newPaymentStatus = paymentStatus || currentPaymentStatus;
+    const { status, bookingStatus, booking_status, paymentStatus, payment_status, adminNotes, rejectReason } = req.body || {};
+    const currentPaymentStatus = normalizePaymentStatus(originalBooking);
+    const currentStatus = normalizeBookingStatus(originalBooking, currentPaymentStatus);
+    const rawNewPayment = paymentStatus !== undefined ? paymentStatus : payment_status;
+    const newPaymentStatus =
+      rawNewPayment !== undefined ? normalizePaymentStatusValue(rawNewPayment) : currentPaymentStatus;
+    const rawNewStatus = status !== undefined ? status : (bookingStatus !== undefined ? bookingStatus : booking_status);
+    const newBookingStatus =
+      rawNewStatus !== undefined ? normalizeBookingStatusValue(rawNewStatus, newPaymentStatus) : currentStatus;
 
     if (newBookingStatus === 'Confirmed') {
       if (newPaymentStatus !== 'Paid') {
@@ -4931,8 +4964,8 @@ app.all(['/api/bookings/:id/status'], requireAdminAuth, requirePermission('manag
       rejectReason: rejectReason !== undefined ? rejectReason : (originalBooking?.rejectReason || '')
     });
 
-    if (newBookingStatus === 'Confirmed') {
-      await syncInvoiceForBooking(updated, 'PAID');
+    if (newBookingStatus === 'Confirmed' || newBookingStatus === 'Completed') {
+      await syncInvoiceForBooking(updated || originalBooking, 'PAID');
     }
 
     console.log(`[Admin Status Action] Booking ${bookingId}: bookingStatus=${newBookingStatus}, paymentStatus=${newPaymentStatus}`);
@@ -4985,24 +5018,9 @@ app.get([
     const bookingType = isShared ? 'shared' : 'private';
     const bookingCategory = isShared ? 'OPEN TRIP / SHARE TOUR' : 'PRIVATE TOUR';
 
-    // Standardize statuses
-    // Payment Status: 'Pending' | 'Paid' | 'Failed' | 'Expired'
-    let paymentStatus = booking.paymentStatus || 'Pending';
-    if (paymentStatus === 'Unpaid' || paymentStatus === 'Pending Payment') {
-      paymentStatus = 'Pending';
-    }
-
-    // Booking Status: 'Pending Payment' | 'Pending Confirmation' | 'Confirmed' | 'Cancelled'
-    let bookingStatus = booking.status || 'Pending Payment';
-    if (bookingStatus === 'Pending') {
-      bookingStatus = paymentStatus === 'Paid' ? 'Pending Confirmation' : 'Pending Payment';
-    }
-
-    // CRITICAL: PAID ≠ CONFIRMED check
-    // If paymentStatus is Paid, bookingStatus CANNOT be Confirmed unless Admin has confirmed it
-    if (paymentStatus === 'Paid' && bookingStatus !== 'Confirmed' && bookingStatus !== 'Completed') {
-      bookingStatus = 'Pending Confirmation';
-    }
+    // Standardize statuses using shared authoritative normalizer (supports camelCase/snake_case/whitespace/mixed case)
+    const paymentStatus = normalizePaymentStatus(booking);
+    const bookingStatus = normalizeBookingStatus(booking, paymentStatus);
 
     // Look up shared trip / batch if applicable
     let matchedTrip: any = null;
@@ -5323,25 +5341,11 @@ app.get([
       return res.status(404).json({ error: 'Booking not found. Please check your Booking Code.' });
     }
 
-    // Standardize statuses
-    let paymentStatus = booking.paymentStatus || 'Pending';
-    if (paymentStatus === 'Unpaid' || paymentStatus === 'Pending Payment') {
-      paymentStatus = 'Pending';
-    }
-
-    let bookingStatus = booking.status || 'Pending Payment';
-    if (bookingStatus === 'Pending') {
-      bookingStatus = paymentStatus === 'Paid' ? 'Pending Confirmation' : 'Pending Payment';
-    }
-
-    if (paymentStatus === 'Paid' && bookingStatus !== 'Confirmed' && bookingStatus !== 'Completed') {
-      bookingStatus = 'Pending Confirmation';
-    }
-
-    // Critical Fix #1: Enforce 403 Forbidden if not paid AND confirmed by admin (unless requester is authorized admin)
-    const isConfirmed = bookingStatus === 'Confirmed' || bookingStatus === 'Completed';
-    const isPaid = paymentStatus === 'Paid';
-    if ((!isConfirmed || !isPaid) && !checkIsAdmin(req)) {
+    // Standardize statuses & enforce strict Paid + Confirmed/Completed gate (Admin retains access)
+    const isAdminRequester = checkIsAdmin(req);
+    const access = evaluateInvoicePdfAccess(booking, isAdminRequester);
+    const { paymentStatus, bookingStatus } = access;
+    if (!access.allowed) {
       return res.status(403).json({
         error: 'Dokumen Final Booking Confirmation masih terkunci (403 Forbidden). Dokumen hanya dapat diakses setelah pembayaran lunas dan pemesanan dikonfirmasi resmi oleh admin.',
         bookingStatus,
@@ -5494,8 +5498,12 @@ app.get([
   '/api/bookings/:bookingCode/final-confirmation.pdf',
   '/api/bookings/:bookingCode/invoice.pdf'
 ], async (req, res) => {
+  let diagBookingCode = '';
+  let diagBookingStatus = '';
+  let diagPaymentStatus = '';
   try {
     const rawCode = (req.params.bookingCode || '').trim();
+    diagBookingCode = rawCode;
     if (!rawCode) {
       return res.status(400).json({ error: 'Kode booking wajib diisi' });
     }
@@ -5503,28 +5511,18 @@ app.get([
     const booking: any = await bookingsRepo.getByCode(rawCode);
 
     if (!booking) {
-      return res.status(404).json({ error: 'Booking tidak ditemukan' });
+      return res.status(404).json({ error: `Booking dengan kode "${rawCode}" tidak ditemukan.` });
     }
 
-    let paymentStatus = booking.paymentStatus || 'Pending';
-    if (paymentStatus === 'Unpaid' || paymentStatus === 'Pending Payment') {
-      paymentStatus = 'Pending';
-    }
+    const isAdminRequester = checkIsAdmin(req);
+    const access = evaluateInvoicePdfAccess(booking, isAdminRequester);
+    const { paymentStatus, bookingStatus } = access;
+    diagBookingStatus = bookingStatus;
+    diagPaymentStatus = paymentStatus;
+    diagBookingCode = booking.bookingCode || booking.id || rawCode;
 
-    let bookingStatus = booking.status || 'Pending Payment';
-    if (bookingStatus === 'Pending') {
-      bookingStatus = paymentStatus === 'Paid' ? 'Pending Confirmation' : 'Pending Payment';
-    }
-
-    // CRITICAL: PAID ≠ CONFIRMED check
-    if (paymentStatus === 'Paid' && bookingStatus !== 'Confirmed' && bookingStatus !== 'Completed') {
-      bookingStatus = 'Pending Confirmation';
-    }
-
-    // Critical Fix #1: Gate access - PDF download locked (HTTP 403 Forbidden) until Paid AND Confirmed by Admin
-    const isConfirmed = bookingStatus === 'Confirmed' || bookingStatus === 'Completed';
-    const isPaid = paymentStatus === 'Paid';
-    if ((!isConfirmed || !isPaid) && !checkIsAdmin(req)) {
+    // Gate access: PDF download locked (HTTP 403 Forbidden) until Paid AND Confirmed/Completed (Admins retain access)
+    if (!access.allowed) {
       return res.status(403).json({
         error: 'Dokumen Final Booking Confirmation masih terkunci (403 Forbidden). Dokumen hanya dapat diunduh setelah pembayaran berstatus Lunas (Paid) dan pemesanan telah dikonfirmasi resmi oleh Admin Pusat.',
         bookingStatus,
@@ -5569,7 +5567,12 @@ app.get([
       const codeClean = (booking.bookingCode || booking.id).replace(/[^A-Za-z0-9]/g, '').toUpperCase();
       const seed = (booking.confirmedAt || booking.createdAt || booking.id || 'SJ').replace(/[^A-Za-z0-9]/g, '').slice(-8).toUpperCase();
       booking.verificationHash = `SJ-VERIFIED-${codeClean}-${seed}`;
-      await bookingsRepo.update(booking.id, { verificationHash: booking.verificationHash });
+      await bookingsRepo.update(booking.id, { verificationHash: booking.verificationHash }).catch((hashErr: any) => {
+        console.warn('[PDF VerificationHash Persist Notice]:', {
+          bookingCode: booking.bookingCode || booking.id,
+          message: hashErr?.message || String(hashErr),
+        });
+      });
     }
     const verificationHash = booking.verificationHash;
     const bookingCode = booking.bookingCode || booking.id;
@@ -5655,13 +5658,28 @@ app.get([
       }
     });
 
+    if (!isValidPdfBuffer(pdfBuffer)) {
+      const actualLen = Buffer.isBuffer(pdfBuffer) ? (pdfBuffer as Buffer).length : 0;
+      throw new Error(`Invalid PDF binary output (length=${actualLen})`);
+    }
+
+    const safeFileCode = sanitizePdfFilenameSegment(bookingCode);
     res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Content-Disposition', `attachment; filename="SmartJourney-Final-Booking-${bookingCode}.pdf"`);
-    res.setHeader('Content-Length', pdfBuffer.length);
-    return res.end(pdfBuffer);
+    res.setHeader('Content-Disposition', `attachment; filename="SmartJourney-Final-Booking-${safeFileCode}.pdf"`);
+    res.setHeader('Content-Length', String(pdfBuffer.length));
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    return res.status(200).end(pdfBuffer);
   } catch (error: any) {
-    console.error('Error generating PDF:', error);
-    return res.status(500).json({ error: 'Gagal menghasilkan dokumen PDF', details: error.message });
+    console.error('[Invoice PDF Error]', {
+      route: req.originalUrl || req.path,
+      bookingCode: diagBookingCode || req.params.bookingCode,
+      bookingStatus: diagBookingStatus || 'unknown',
+      paymentStatus: diagPaymentStatus || 'unknown',
+      message: error?.message || String(error),
+      stack: error?.stack,
+    });
+    return res.status(500).json({ error: 'Gagal menghasilkan dokumen PDF', details: error?.message || 'Internal PDF error' });
   }
 });
 
@@ -5680,24 +5698,9 @@ app.get('/api/private-tour/invoice-html/:bookingCode', async (req, res) => {
       return res.status(404).send('<h1>404 Not Found: Booking tidak ditemukan</h1>');
     }
 
-    let paymentStatus = booking.paymentStatus || 'Pending';
-    if (paymentStatus === 'Unpaid' || paymentStatus === 'Pending Payment') {
-      paymentStatus = 'Pending';
-    }
-
-    let bookingStatus = booking.status || 'Pending Payment';
-    if (bookingStatus === 'Pending') {
-      bookingStatus = paymentStatus === 'Paid' ? 'Pending Confirmation' : 'Pending Payment';
-    }
-
-    if (paymentStatus === 'Paid' && bookingStatus !== 'Confirmed' && bookingStatus !== 'Completed') {
-      bookingStatus = 'Pending Confirmation';
-    }
-
-    // Critical Fix #1: Gate access - HTML print service locked (HTTP 403 Forbidden) until Paid AND Confirmed by Admin
-    const isConfirmed = bookingStatus === 'Confirmed' || bookingStatus === 'Completed';
-    const isPaid = paymentStatus === 'Paid';
-    if ((!isConfirmed || !isPaid) && !checkIsAdmin(req)) {
+    const access = evaluateInvoicePdfAccess(booking, checkIsAdmin(req));
+    const { paymentStatus, bookingStatus } = access;
+    if (!access.allowed) {
       return res.status(403).send('<h1>403 Forbidden: Dokumen Final Booking Confirmation masih terkunci. Pembayaran harus lunas dan pemesanan harus dikonfirmasi oleh Admin.</h1>');
     }
 
@@ -6212,9 +6215,12 @@ async function syncInvoiceForBooking(booking: any, status: 'PAID' | 'UNPAID' | '
     const uniqueCode = Number(booking.uniqueCode) || 0;
     const totalPayment = Number(booking.paymentAmount) || Math.max(0, baseAmount - verifiedDiscount + uniqueCode);
 
-    const existingInv = await invoicesRepo.getByInvoiceNumber(invoiceNumber);
+    let existingInv = await invoicesRepo.getByInvoiceNumber(invoiceNumber);
+    if (!existingInv && booking.id && booking.id !== invoiceNumber) {
+      existingInv = await invoicesRepo.getByInvoiceNumber(booking.id);
+    }
     if (existingInv) {
-      await invoicesRepo.updateInvoice(invoiceNumber, {
+      await invoicesRepo.updateInvoice(existingInv.invoiceNumber, {
         status,
         amount: totalPayment,
         customerName: booking.customerName || booking.fullName,
@@ -6352,9 +6358,10 @@ app.post(['/api/private-tour/bookings/:id/confirm', '/api/bookings/:id/confirm']
     }
 
     // STRICT VALIDATION: Booking must be Paid before it can be confirmed
-    if (currentBooking.paymentStatus !== 'Paid') {
+    const currentPaymentStatus = normalizePaymentStatus(currentBooking);
+    if (currentPaymentStatus !== 'Paid') {
       return res.status(400).json({ 
-        error: 'Booking belum dibayar (Payment Status: ' + (currentBooking.paymentStatus || 'Pending') + '). Pembayaran harus berstatus "Paid" sebelum dapat dikonfirmasi.' 
+        error: 'Booking belum dibayar (Payment Status: ' + currentPaymentStatus + '). Pembayaran harus berstatus "Paid" sebelum dapat dikonfirmasi.' 
       });
     }
 

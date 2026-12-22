@@ -7,6 +7,7 @@ import {
   Users, Car, Plane, Compass, ExternalLink, HelpCircle
 } from 'lucide-react';
 import { UnifiedBookingDetail } from '../../components/admin/BookingDetailModal';
+import { downloadInvoicePdf } from '../../utils/invoicePdfDownload';
 
 interface FinanceViewProps {
   bookings: UnifiedBookingDetail[];
@@ -887,9 +888,10 @@ export default function FinanceView({
                     </tr>
                   ) : (
                     filteredInvoices.map((item) => {
-                      const isPaid = (item.paymentStatus || '').toLowerCase() === 'paid';
-                      const isConfirmed = item.bookingStatus === 'Confirmed' || item.bookingStatus === 'Completed';
-                      const isCancelled = item.bookingStatus === 'Cancelled';
+                      const isPaid = (item.paymentStatus || (item as any).payment_status || '').trim().toLowerCase() === 'paid';
+                      const normStatus = (item.bookingStatus || (item as any).status || (item as any).booking_status || '').trim().toLowerCase();
+                      const isConfirmed = normStatus === 'confirmed' || normStatus === 'completed';
+                      const isCancelled = normStatus === 'cancelled' || normStatus === 'canceled';
                       const badge = getServiceBadge(item.serviceType);
 
                       return (
@@ -950,11 +952,21 @@ export default function FinanceView({
                               >
                                 Lihat Slip
                               </button>
-                              <a
-                                href={`/api/bookings/${item.bookingCode}/invoice.pdf`}
-                                target="_blank"
-                                rel="noreferrer"
-                                className={`p-1 rounded-lg border ${
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  const code = (item.bookingCode || item.id || '').trim();
+                                  const res = await downloadInvoicePdf({
+                                    bookingCode: code,
+                                    endpoint: `/api/bookings/${encodeURIComponent(code)}/invoice.pdf`,
+                                    filename: `SmartJourney-Final-Booking-${code}.pdf`,
+                                    includeAdminAuth: true,
+                                  });
+                                  if (!res.ok) {
+                                    triggerToast(res.error || 'Gagal mengunduh invoice PDF.');
+                                  }
+                                }}
+                                className={`p-1 rounded-lg border cursor-pointer ${
                                   isDark 
                                     ? 'border-neutral-700/60 hover:bg-neutral-800 text-neutral-300 hover:text-white' 
                                     : 'border-slate-300 hover:bg-slate-100 text-slate-700 hover:text-slate-900 bg-white'
@@ -962,7 +974,7 @@ export default function FinanceView({
                                 title="Unduh PDF Resmi"
                               >
                                 <Download className="h-3.5 w-3.5" />
-                              </a>
+                              </button>
                             </div>
                           </td>
                         </tr>
